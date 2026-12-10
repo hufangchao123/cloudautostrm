@@ -688,25 +688,20 @@ def _run_drama_tasks_body() -> None:
                     logger.debug("构建追剧通知分段略过: %s", sec_exc)
                 try:
                     if should_trigger_linked_sync_for_drama_execution(execution):
-                        uid = str(getattr(task, "task_uid", "") or "").strip()
+                        from app.services.drama_linked_pipeline import resolve_drama_linked_account_id
+
+                        tid_val = int(getattr(task, "id", 0) or 0)
+                        uid = str(getattr(task, "task_uid", "") or "").strip() or (f"task-{tid_val}" if tid_val > 0 else "")
                         task_data = getattr(execution, "_runtime_task_data", None)
-                        adapter = getattr(execution, "_runtime_adapter", None)
                         tree = getattr(execution, "_runtime_tree", None)
-                        account_name = str(
-                            (task_data or {}).get("account_name") or getattr(adapter, "account_name", "") or ""
-                        ).strip()
                         savepath = str((task_data or {}).get("savepath") or getattr(task, "savepath", "") or "").strip()
                         changed_dirs = getattr(tree, "_changed_relative_dirs", None)
                         normalized_changed_dirs = [
                             str(item or "").strip() for item in (changed_dirs or []) if str(item or "").strip()
                         ]
-                        account_id = 0
-                        if account_name:
-                            with SessionLocal() as ldb:
-                                found_id = (
-                                    ldb.execute(select(DriveAccount.id).where(DriveAccount.name == account_name)).scalars().first()
-                                )
-                            account_id = int(found_id or 0)
+                        with SessionLocal() as ldb:
+                            found_id = resolve_drama_linked_account_id(ldb, task=task, execution=execution)
+                        account_id = int(found_id or 0)
                         if uid and account_id > 0 and savepath:
                             linked_candidates.append(
                                 DramaLinkedBatchItem(

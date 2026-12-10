@@ -6,6 +6,17 @@ import { fetchSyncExecutionLatest, fetchSyncExecutionFiles, fetchSyncExecutions,
 import type { SyncExecutionItem } from '@/types/syncTasks'
 import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
+import {
+  displayFilePath,
+  fileProgressPercent,
+  formatElapsed,
+  formatSize,
+  formatSpeed,
+  isActiveSyncStatus,
+  isTerminalSyncStatus,
+  transferModeMeta,
+  type SyncFileEvent,
+} from '@/lib/syncFile'
 
 interface Props {
   visible: boolean
@@ -63,9 +74,9 @@ function stopElapsedTicker() {
     elapsedTimer = null
   }
 }
-const fileEventsMap = ref(new Map<string, { ts: string; action: string; status: string; path: string; size: number | null; message: string | null }>())
+
+const fileEventsMap = ref(new Map<string, SyncFileEvent>())
 const rawLogs = ref<string[]>([])
-// 浏览器侧日志行数上限，超出后丢弃最早的行，避免长任务拖垮 DOM/内存
 const MAX_RAW_LOG_LINES = 5000
 const trimmedLogLines = ref(0)
 const stage = ref('')
@@ -74,6 +85,151 @@ const activeTab = ref<'files' | 'logs'>('files')
 
 const logContainerRef = ref<HTMLDivElement | null>(null)
 const fileContainerRef = ref<HTMLDivElement | null>(null)
+
+// 竞态序号：切换历史/关闭弹窗时丢弃旧异步响应
+let loadReqSeq = 0
+let pollReqSeq = 0
+
+function upsertFileEvent(
+  incoming: Partial<SyncFileEvent> & { path?: string | null },
+  source: 'sse' | 'poll' | 'history',
+): boolean {
+  const key = String(incoming?.path || '').trim()
+  if (!key) return false
+  const existing = fileEventsMap.value.get(key)
+  const incomingStatus = String(incoming.status || existing?.status || 'syncing').trim().toLowerCase()
+  const existingTerminal = existing ? isTerminalSyncStatus(existing.status) : false
+  const incomingTerminal = isTerminalSyncStatus(incomingStatus)
+
+  // 一旦进入终态，严禁回退为非终态
+  if (existingTerminal && !incomingTerminal) {
+    return false
+  }
+
+  const nextSize = incoming.size != null && Number(incoming.size) > 0
+    ? Number(incoming.size)
+    : (existing?.size ?? null)
+
+  let nextDoneBytes: number | null = existing?.done_bytes ?? null
+  let nextPct: number | null = existing?.progress_percent ?? null
+  let nextSpeed: number | null = existing?.speed_bps ?? null
+  let nextElapsed: number | null = existing?.elapsed_s ?? null
+  let nextRelPath = String(incoming.rel_path || existing?.rel_path || '').trim() || undefined
+  let nextTransferMode = String(incoming.transfer_mode || existing?.transfer_mode || '').trim() || undefined
+  let nextStageLabel = String(incoming.stage_label || existing?.stage_label || '').trim() || undefined
+  let nextMessage: string | null = incoming.message ?? existing?.message ?? null
+
+  if (incomingTerminal) {
+    // 终态锁定并收口进度
+    if (['success', 'done', 'copied'].includes(incomingStatus)) {
+      nextPct = 100
+      nextDoneBytes = nextSize ?? incoming.done_bytes ?? existing?.done_bytes ?? null
+    } else if (incoming.done_bytes != null) {
+      nextDoneBytes = Number(incoming.done_bytes)
+    }
+    if (incoming.speed_bps != null && Number(incoming.speed_bps) > 0) {
+      nextSpeed = Number(incoming.speed_bps)
+    }
+    if (incoming.elapsed_s != null && Number(incoming.elapsed_s) > 0) {
+      nextElapsed = Number(incoming.elapsed_s)
+    }
+  } else if (source === 'poll' && existing && isActiveSyncStatus(existing.status)) {
+    // 活跃态下 DB 轮询行绝不擦除内存里更高精度的实时进度字段
+    if (incoming.done_bytes != null && Number(incoming.done_bytes) > Number(existing.done_bytes || 0)) {
+      nextDoneBytes = Number(incoming.done_bytes)
+    }
+    if (incoming.progress_percent != null && Number.isFinite(Number(incoming.progress_percent))) {
+      const incPct = Number(incoming.progress_percent)
+      const exPct = existing.progress_percent != null ? Number(existing.progress_percent) : -1
+      if (incPct >= exPct) nextPct = incPct
+    }
+    if (incoming.speed_bps != null && Number(incoming.speed_bps) > 0) {
+      nextSpeed = Number(incoming.speed_bps)
+    }
+    if (incoming.elapsed_s != null && Number(incoming.elapsed_s) > Number(existing.elapsed_s || 0)) {
+      nextElapsed = Number(incoming.elapsed_s)
+    }
+    if (!incoming.message && existing.message) {
+      nextMessage = existing.message
+    }
+  } else {
+    if (incoming.done_bytes != null && Number.isFinite(Number(incoming.done_bytes))) {
+      nextDoneBytes = Math.max(Number(existing?.done_bytes || 0), Number(incoming.done_bytes))
+    }
+    if (incoming.progress_percent != null && Number.isFinite(Number(incoming.progress_percent))) {
+      nextPct = Number(incoming.progress_percent)
+    }
+    if (incoming.speed_bps != null && Number.isFinite(Number(incoming.speed_bps))) {
+      nextSpeed = Number(incoming.speed_bps)
+    }
+    if (incoming.elapsed_s != null && Number.isFinite(Number(incoming.elapsed_s))) {
+      nextElapsed = Number(incoming.elapsed_s)
+    }
+  }
+
+  const merged: SyncFileEvent = {
+    ...(existing || {}),
+    ...incoming,
+    path: key,
+    rel_path: nextRelPath,
+    action: String(incoming.action || existing?.action || 'copy'),
+    status: incomingStatus,
+    size: nextSize,
+    done_bytes: nextDoneBytes,
+    progress_percent: nextPct,
+    speed_bps: nextSpeed,
+    elapsed_s: nextElapsed,
+    transfer_mode: nextTransferMode,
+    stage: incoming.stage ?? existing?.stage,
+    stage_label: nextStageLabel,
+    message: nextMessage,
+    ts: String(incoming.ts || existing?.ts || ''),
+  }
+  fileEventsMap.value.set(key, merged)
+  return true
+}
+
+function ingestEventBatch(
+  events: unknown,
+  source: 'sse' | 'poll' | 'history',
+): boolean {
+  if (!Array.isArray(events) || events.length === 0) return false
+  let changed = false
+  for (const item of events) {
+    if (item && typeof item === 'object' && 'path' in item) {
+      if (upsertFileEvent(item as Partial<SyncFileEvent> & { path: string }, source)) {
+        changed = true
+      }
+    }
+  }
+  return changed
+}
+
+function flushFileEventsMap() {
+  fileEventsMap.value = new Map(fileEventsMap.value)
+}
+
+function finalizeRemainingActiveEvents(finalStatus: string) {
+  const normFinal = String(finalStatus || '').trim().toLowerCase()
+  const targetStatus = normFinal === 'failed'
+    ? 'failed'
+    : normFinal === 'aborted' || normFinal === 'cancelled'
+      ? 'aborted'
+      : 'success'
+  let changed = false
+  for (const [key, ev] of fileEventsMap.value) {
+    if (isActiveSyncStatus(ev.status)) {
+      fileEventsMap.value.set(key, {
+        ...ev,
+        status: targetStatus,
+        progress_percent: targetStatus === 'success' ? 100 : ev.progress_percent,
+        done_bytes: targetStatus === 'success' ? (ev.size ?? ev.done_bytes ?? null) : ev.done_bytes,
+      })
+      changed = true
+    }
+  }
+  if (changed) flushFileEventsMap()
+}
 
 // --- SSE ---
 const { start, stop, isConnected } = useStreamLog({
@@ -84,10 +240,8 @@ const { start, stop, isConnected } = useStreamLog({
     switch (type) {
       case 'init':
         status.value = 'running'
-        // 记录当前执行ID，用于轮询时验证
         if (data.execution_id) {
           setCurrentExecutionId(data.execution_id)
-          // 新执行开始，清空旧文件数据
           fileEventsMap.value.clear()
           fileEventsMap.value = new Map()
           stats.total = 0
@@ -116,55 +270,39 @@ const { start, stop, isConnected } = useStreamLog({
       case 'stage':
         stage.value = data.stage || ''
         break
-      case 'progress':
+      case 'progress': {
         stats.total = data.total_files ?? stats.total
         stats.done = data.done_files ?? stats.done
-        stats.copied = data.copied_files ?? stats.copied
+        stats.copied = data.copied_files ?? data.success_files ?? stats.copied
         stats.deleted = data.deleted_files ?? stats.deleted
         stats.skipped = data.skipped_files ?? stats.skipped
         stats.failed = data.failed_files ?? stats.failed
         if (data.total_bytes != null) stats.totalBytes = Number(data.total_bytes) || 0
         if (data.done_bytes != null) stats.doneBytes = Math.max(stats.doneBytes, Number(data.done_bytes) || 0)
         if (data.source_deleted_files != null) stats.sourceDeleted = Number(data.source_deleted_files) || 0
+
+        let changed = false
+        if (ingestEventBatch(data.recent_events, 'sse')) changed = true
+        if (ingestEventBatch(data.active_files, 'sse')) changed = true
         if (data.event && data.event.path) {
-          const key = data.event.path
-          const existing = fileEventsMap.value.get(key)
-          const terminalStatuses = ['success', 'done', 'failed', 'skipped', 'aborted']
-          // 如果文件已经是终态（来自轮询/数据库的权威数据），不允许 SSE 将其回退到非终态
-          const incomingStatus = data.event.status || 'syncing'
-          if (existing && terminalStatuses.includes(existing.status) && !terminalStatuses.includes(incomingStatus)) {
-            // 跳过此次更新，保留终态
-            break
-          }
-          const merged = {
-            ...(existing || {}),
-            ...data.event,
-            size: data.event.size ?? existing?.size ?? null,
-            message: data.event.message ?? existing?.message ?? null,
-          }
-          fileEventsMap.value.set(key, merged)
-          fileEventsMap.value = new Map(fileEventsMap.value)
-          nextTick(() => scrollFilesToBottom())
+          if (upsertFileEvent(data.event, 'sse')) changed = true
+        }
+        if (changed) {
+          flushFileEventsMap()
         }
         break
+      }
       case 'done':
         status.value = data.status === 'failed' ? 'error' : 'done'
         resultMessage.value = data.message || ''
         if (!finishedAt.value) finishedAt.value = new Date().toISOString()
         stopElapsedTicker()
-        // 将所有仍为 syncing 的文件标记为完成（done了但文件没单独报错说明成功了）
-        if (data.status !== 'failed') {
-          for (const [key, ev] of fileEventsMap.value) {
-            if (ev.status === 'syncing' || ev.status === 'SYNC') {
-              fileEventsMap.value.set(key, { ...ev, status: 'success' })
-            }
-          }
-          fileEventsMap.value = new Map(fileEventsMap.value)
-        }
+        finalizeRemainingActiveEvents(String(data.status || 'success'))
         break
       case 'error':
         status.value = 'error'
         resultMessage.value = data.message || '发生错误'
+        stopElapsedTicker()
         break
     }
   },
@@ -172,10 +310,12 @@ const { start, stop, isConnected } = useStreamLog({
     if (status.value !== 'error') {
       status.value = 'done'
     }
+    stopElapsedTicker()
     emit('done')
   },
   onError(err: Error) {
     status.value = 'error'
+    stopElapsedTicker()
     rawLogs.value.push(`[ERROR] ${err.message}`)
   },
 })
@@ -183,11 +323,6 @@ const { start, stop, isConnected } = useStreamLog({
 // --- Helpers ---
 function scrollLogsToBottom() {
   const el = logContainerRef.value
-  if (el) el.scrollTop = el.scrollHeight
-}
-
-function scrollFilesToBottom() {
-  const el = fileContainerRef.value
   if (el) el.scrollTop = el.scrollHeight
 }
 
@@ -228,8 +363,13 @@ async function handleStop() {
         await cancelSyncExecution(taskId, exec.id)
       }
     }
-  } catch {}
+  } catch {
+    // ignore stop race
+  }
   stop()
+  stopPolling()
+  stopElapsedTicker()
+  finalizeRemainingActiveEvents('aborted')
   status.value = 'done'
   emit('done')
 }
@@ -237,7 +377,7 @@ async function handleStop() {
 // --- File table sort, filter & pagination + 历史报告切换 ---
 const fileSortBy = ref<'ts' | 'status'>('ts')
 const fileSortOrder = ref<'desc' | 'asc'>('desc')
-const fileStatusFilter = ref<'all' | 'failed' | 'success' | 'skipped'>('all')
+const fileStatusFilter = ref<'all' | 'syncing' | 'success' | 'skipped' | 'failed'>('all')
 const filePage = ref(1)
 const filePageSize = ref(50)
 
@@ -246,13 +386,28 @@ const selectedHistoryId = ref<number | null>(null)
 const viewingHistory = ref(false)
 const activeExecutionIdRef = ref<number>(0)
 
+const activeTransfers = computed(() =>
+  [...fileEventsMap.value.values()].filter((ev) => isActiveSyncStatus(ev.status)),
+)
+
 const failedFileEvents = computed(() =>
   [...fileEventsMap.value.values()].filter((ev) => String(ev.status || '').toLowerCase() === 'failed'),
+)
+
+const successFileEvents = computed(() =>
+  [...fileEventsMap.value.values()].filter((ev) => ['success', 'done', 'copied'].includes(String(ev.status || '').toLowerCase())),
+)
+
+const skippedFileEvents = computed(() =>
+  [...fileEventsMap.value.values()].filter((ev) => String(ev.status || '').toLowerCase() === 'skipped'),
 )
 
 const filteredFileEvents = computed(() => {
   const all = [...fileEventsMap.value.values()]
   if (fileStatusFilter.value === 'all') return all
+  if (fileStatusFilter.value === 'syncing') {
+    return all.filter((ev) => isActiveSyncStatus(ev.status))
+  }
   if (fileStatusFilter.value === 'failed') {
     return all.filter((ev) => String(ev.status || '').toLowerCase() === 'failed')
   }
@@ -264,21 +419,39 @@ const filteredFileEvents = computed(() => {
 
 const sortedFileEvents = computed(() => {
   const items = [...filteredFileEvents.value]
-  if (fileSortBy.value === 'ts') {
-    items.sort((a, b) => fileSortOrder.value === 'desc'
-      ? (b.ts || '').localeCompare(a.ts || '')
-      : (a.ts || '').localeCompare(b.ts || ''))
-  } else if (fileSortBy.value === 'status') {
-    const order: Record<string, number> = { failed: 0, syncing: 1, pending: 2, success: 3, done: 3, skipped: 4, aborted: 5 }
-    items.sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9))
+  const statusOrder: Record<string, number> = {
+    syncing: 0,
+    running: 0,
+    pending: 1,
+    failed: 2,
+    success: 3,
+    done: 3,
+    copied: 3,
+    skipped: 4,
+    aborted: 5,
   }
+  items.sort((a, b) => {
+    // 活跃文件默认置顶，方便一眼定位正在传输项
+    const aActive = isActiveSyncStatus(a.status) ? 0 : 1
+    const bActive = isActiveSyncStatus(b.status) ? 0 : 1
+    if (aActive !== bActive) return aActive - bActive
+
+    if (fileSortBy.value === 'ts') {
+      return fileSortOrder.value === 'desc'
+        ? (b.ts || '').localeCompare(a.ts || '')
+        : (a.ts || '').localeCompare(b.ts || '')
+    }
+    const oa = statusOrder[String(a.status || '').toLowerCase()] ?? 9
+    const ob = statusOrder[String(b.status || '').toLowerCase()] ?? 9
+    return fileSortOrder.value === 'desc' ? oa - ob : ob - oa
+  })
   return items
 })
 
 function formatExecOptionLabel(ex: SyncExecutionItem): string {
   const d = parseServerDate(ex.started_at)
   const ts = d ? d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : ex.started_at
-  const stMap: Record<string, string> = { running: '运行中', success: '成功', failed: '部分失败', cancelled: '已取消' }
+  const stMap: Record<string, string> = { running: '运行中', success: '成功', failed: '部分失败', aborted: '已停止', cancelled: '已取消' }
   const failedCnt = Number(ex.stats?.failed_files || 0)
   return `#${ex.id} · ${ts} · ${stMap[ex.status] || ex.status}${failedCnt > 0 ? ` (失败 ${failedCnt})` : ''}`
 }
@@ -286,16 +459,21 @@ function formatExecOptionLabel(ex: SyncExecutionItem): string {
 async function loadHistoryList() {
   const tid = resolveTaskId()
   if (!tid) return
+  const seq = ++loadReqSeq
   try {
-    historyList.value = await fetchSyncExecutions(tid)
+    const list = await fetchSyncExecutions(tid)
+    if (seq !== loadReqSeq || !props.visible) return
+    historyList.value = list
   } catch {
-    historyList.value = []
+    if (seq === loadReqSeq) historyList.value = []
   }
 }
 
 async function loadHistoryExecution(execId: number) {
   const tid = resolveTaskId()
   if (!tid) return
+  const seq = ++loadReqSeq
+  pollReqSeq += 1
   stop()
   stopPolling()
   viewingHistory.value = true
@@ -322,22 +500,33 @@ async function loadHistoryExecution(execId: number) {
   rawLogs.value = found?.run_log ? String(found.run_log).split('\n') : []
   fileEventsMap.value = new Map()
   filePage.value = 1
+  if (Array.isArray(st.recent_events)) {
+    ingestEventBatch(st.recent_events, 'history')
+  }
+  if (found?.status === 'running' && st.active_files) {
+    const activeList = Array.isArray(st.active_files) ? st.active_files : Object.values(st.active_files || {})
+    ingestEventBatch(activeList, 'history')
+  }
+  flushFileEventsMap()
   try {
     const pageData = await fetchSyncExecutionFiles(tid, execId, { limit: 1000, offset: 0 })
-    const nextMap = new Map<string, any>()
+    if (seq !== loadReqSeq || !props.visible) return
     for (const f of pageData.items || []) {
-      nextMap.set(f.path, {
-        ts: f.updated_at || f.created_at || '',
-        action: f.action,
-        status: f.status,
-        path: f.path,
-        size: f.size ?? null,
-        message: f.message ?? null,
-      })
+      upsertFileEvent(
+        {
+          ts: f.updated_at || f.created_at || '',
+          action: f.action,
+          status: f.status,
+          path: f.path,
+          size: f.size ?? null,
+          message: f.message ?? null,
+        },
+        'history',
+      )
     }
-    fileEventsMap.value = nextMap
+    flushFileEventsMap()
   } catch {
-    toast.error('加载历史执行文件明细失败')
+    if (seq === loadReqSeq) toast.error('加载历史执行文件明细失败')
   }
 }
 
@@ -356,23 +545,50 @@ function handleHistoryChange(ev: Event) {
   }
 }
 
+async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text) return false
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // 局域网 HTTP 环境下 clipboard API 可能受限，回退 execCommand('copy')
+    }
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    ta.style.left = '-9999px'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
 async function copyFailedList() {
   const lines = failedFileEvents.value.map((f) => `${f.path}\t${f.message || '未知原因'}`)
   if (!lines.length) return
-  try {
-    await navigator.clipboard.writeText(lines.join('\n'))
+  const ok = await copyTextSafe(lines.join('\n'))
+  if (ok) {
     toast.success(`已复制 ${lines.length} 条失败文件与原因`)
-  } catch {
+  } else {
     toast.error('复制失败，请手动查看失败列表')
   }
 }
 
 async function copyRawLogs() {
   if (!rawLogs.value.length) return
-  try {
-    await navigator.clipboard.writeText(rawLogs.value.join('\n'))
+  const ok = await copyTextSafe(rawLogs.value.join('\n'))
+  if (ok) {
     toast.success(`已复制 ${rawLogs.value.length} 行执行日志`)
-  } catch {
+  } else {
     toast.error('复制失败')
   }
 }
@@ -424,6 +640,8 @@ const effectiveDoneBytes = computed(() => {
     const st = String(ev.status || '').toLowerCase()
     if (['success', 'done', 'copied'].includes(st) && ev.size && ev.size > 0) {
       sum += Number(ev.size)
+    } else if (isActiveSyncStatus(st) && ev.done_bytes && ev.done_bytes > 0) {
+      sum += Number(ev.done_bytes)
     }
   }
   return sum
@@ -521,10 +739,11 @@ function resolveTaskId(): number | null {
 
 function startPolling() {
   if (pollTimer) return
-  scheduleNextPoll(0) // 立即执行第一次
+  scheduleNextPoll(0)
 }
 
 function stopPolling() {
+  pollReqSeq += 1
   if (pollTimer) {
     clearTimeout(pollTimer)
     pollTimer = null
@@ -532,76 +751,67 @@ function stopPolling() {
 }
 
 function scheduleNextPoll(delayMs: number) {
-  stopPolling()
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
   pollTimer = setTimeout(async () => {
+    if (!props.visible || viewingHistory.value) return
     if (pollInFlight) {
-      // 上一次还没完成，延迟重试
       scheduleNextPoll(5000)
       return
     }
     pollInFlight = true
     const startTime = Date.now()
+    const seq = ++pollReqSeq
 
     try {
-      await pollOnce()
+      await pollOnce(seq)
     } finally {
       pollInFlight = false
       const elapsed = Date.now() - startTime
 
-      // 自适应退避
       let nextDelay = 3000
       if (elapsed > 2500) nextDelay = 8000
-      else if (elapsed > 1500) nextDelay = 5000
       else if (elapsed > 800) nextDelay = 5000
       else nextDelay = 3000
 
       pollDelayMs = nextDelay
 
-      // 如果还在运行中，安排下一次
-      if (status.value === 'running' || status.value === 'connecting') {
+      if (props.visible && !viewingHistory.value && (status.value === 'running' || status.value === 'connecting')) {
         scheduleNextPoll(pollDelayMs)
       }
     }
   }, delayMs)
 }
 
-async function pollOnce() {
+async function pollOnce(seq: number) {
   const taskId = resolveTaskId()
   if (!taskId) return
   try {
     const exe = await fetchSyncExecutionLatest(taskId, { max_log_chars: 200 })
-    if (!exe) return
+    if (!exe || seq !== pollReqSeq || !props.visible || viewingHistory.value) return
 
     const exeId = exe.id || 0
 
-    // 如果 SSE 已经告知了当前 execution_id，只处理匹配的执行记录
     if (currentExecutionId > 0 && exeId > 0 && exeId !== currentExecutionId) {
-      // latest 返回的不是当前正在运行的执行
       if (exeId > currentExecutionId) {
-        // 是更新的执行（理论上不应发生），更新追踪
         setCurrentExecutionId(exeId)
       } else {
-        // 是旧的已完成执行，忽略其文件数据
         return
       }
     }
 
-    // 如果还没有 currentExecutionId（SSE 还没收到 init），谨慎处理
     if (currentExecutionId === 0 && exeId > 0) {
       if (exe.status === 'running') {
-        // 确实是正在运行的执行，可以锁定
         setCurrentExecutionId(exeId)
       } else if (isConnected.value || status.value === 'connecting' || status.value === 'running') {
-        // SSE 正在连接或已连接但还没收到 init，而 latest 返回的是已完成的旧执行
-        // 新执行可能还没持久化到数据库，忽略此次轮询结果
         return
       } else {
-        // 非实时模式（纯轮询查看历史），可以采用
         setCurrentExecutionId(exeId)
       }
     }
 
-    // Update stats from backend
     const s = exe.stats || {}
     stats.total = s.total_files ?? stats.total
     const doneFiles = (s.copied_files ?? 0) + (s.deleted_files ?? 0) + (s.skipped_files ?? 0) + (s.failed_files ?? 0)
@@ -622,37 +832,49 @@ async function pollOnce() {
       startElapsedTicker()
     }
 
-    // Fetch file details - 只有确认是当前执行时才拉取文件
+    let changed = false
+    if (ingestEventBatch(s.recent_events, 'poll')) changed = true
+    if ((exe.status === 'running' || exe.status === 'pending') && s.active_files) {
+      const activeArr = Array.isArray(s.active_files) ? s.active_files : Object.values(s.active_files || {})
+      if (ingestEventBatch(activeArr, 'poll')) changed = true
+    }
+
     if (currentExecutionId > 0 && exeId === currentExecutionId) {
       const filesData = await fetchSyncExecutionFiles(taskId, currentExecutionId, { offset: 0, limit: 500 })
+      if (seq !== pollReqSeq || !props.visible || viewingHistory.value) return
       if (filesData && Array.isArray(filesData.items)) {
         for (const f of filesData.items) {
           if (f.path) {
-            fileEventsMap.value.set(f.path, {
-              path: f.path,
-              status: f.status || 'syncing',
-              action: f.action || 'copy',
-              size: f.size ?? null,
-              message: f.message || null,
-              ts: f.updated_at || '',
-            })
+            if (
+              upsertFileEvent(
+                {
+                  path: f.path,
+                  status: f.status || 'syncing',
+                  action: f.action || 'copy',
+                  size: f.size ?? null,
+                  message: f.message || null,
+                  ts: f.updated_at || '',
+                },
+                'poll',
+              )
+            ) {
+              changed = true
+            }
           }
         }
-        fileEventsMap.value = new Map(fileEventsMap.value)
       }
     }
+    if (changed) flushFileEventsMap()
 
-    // Check if execution finished
-    if (exe.status && exe.status !== 'running') {
+    if (exe.status && exe.status !== 'running' && exe.status !== 'pending') {
+      finalizeRemainingActiveEvents(exe.status)
       if (!isConnected.value) {
-        // SSE 已断开，轮询是唯一数据源，可以设置终态
         stopPolling()
         if (status.value === 'running' || status.value === 'connecting') {
           status.value = exe.status === 'failed' ? 'error' : 'done'
           resultMessage.value = exe.message || ''
         }
       }
-      // else: SSE 仍在连接中，让 SSE 的 done 事件来设置终态，轮询继续保持以同步文件明细
     }
   } catch (e) {
     console.warn('[SyncLogDialog] poll failed:', e)
@@ -666,6 +888,7 @@ watch(
     if (val) {
       fileStatusFilter.value = 'all'
       await loadHistoryList()
+      if (!props.visible) return
       if (initExecId && initExecId > 0) {
         await loadHistoryExecution(initExecId)
       } else {
@@ -676,6 +899,7 @@ watch(
       }
       document.body.style.overflow = 'hidden'
     } else {
+      loadReqSeq += 1
       stop()
       stopPolling()
       stopElapsedTicker()
@@ -685,6 +909,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  loadReqSeq += 1
   stop()
   stopPolling()
   stopElapsedTicker()
@@ -774,6 +999,73 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
+          <!-- 顶部「正在传输」类 CASX 实时进度焦点区 -->
+          <div
+            v-if="activeTransfers.length > 0 && (status === 'running' || status === 'connecting')"
+            class="mx-5 mb-2.5 rounded-xl border border-sky-500/30 bg-sky-500/[0.06] px-3.5 py-2.5"
+          >
+            <div class="mb-2 flex items-center justify-between gap-2 text-xs">
+              <div class="flex items-center gap-2 font-medium text-sky-700 dark:text-sky-300">
+                <span class="h-2 w-2 animate-pulse rounded-full bg-sky-500" />
+                <span>正在传输 ({{ activeTransfers.length }})</span>
+              </div>
+              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">实时单文件字节进度</span>
+            </div>
+            <div class="max-h-32 space-y-2 overflow-y-auto pr-0.5">
+              <div
+                v-for="item in activeTransfers"
+                :key="item.path"
+                class="rounded-lg border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--background)/0.75)] px-2.5 py-1.5 text-xs"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                    <span
+                      class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium"
+                      :class="transferModeMeta(item.transfer_mode, item.action, item.status).className"
+                    >
+                      {{ item.stage_label || transferModeMeta(item.transfer_mode, item.action, item.status).label }}
+                    </span>
+                    <span class="min-w-0 flex-1 truncate font-medium text-[hsl(var(--foreground))]" :title="item.path">
+                      {{ displayFilePath(item) }}
+                    </span>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+                    <span class="text-[hsl(var(--muted-foreground))]">
+                      <template v-if="item.size && item.size > 0">
+                        {{ formatSize(Math.min(Number(item.done_bytes || 0), Number(item.size))) }} / {{ formatSize(item.size) }}
+                      </template>
+                      <template v-else-if="item.done_bytes && item.done_bytes > 0">
+                        {{ formatSize(item.done_bytes) }}
+                      </template>
+                    </span>
+                    <span v-if="formatSpeed(item.speed_bps)" class="font-medium text-emerald-600 dark:text-emerald-400">
+                      {{ formatSpeed(item.speed_bps) }}
+                    </span>
+                    <span v-if="formatElapsed(item.elapsed_s)" class="text-[hsl(var(--muted-foreground))]">
+                      {{ formatElapsed(item.elapsed_s) }}
+                    </span>
+                  </div>
+                </div>
+                <div class="mt-1.5 flex items-center gap-2">
+                  <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-[hsl(var(--muted))]">
+                    <div
+                      v-if="fileProgressPercent(item) !== null"
+                      class="h-full rounded-full bg-gradient-to-r from-[hsl(var(--primary))] to-sky-500 transition-all duration-300"
+                      :style="{ width: `${fileProgressPercent(item)}%` }"
+                    />
+                    <div
+                      v-else
+                      class="h-full w-1/3 animate-pulse rounded-full bg-sky-500/75"
+                    />
+                  </div>
+                  <span class="w-11 shrink-0 text-right font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                    {{ fileProgressPercent(item) !== null ? `${fileProgressPercent(item)!.toFixed(1)}%` : '预检' }}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- 结构化运行摘要条（耗时、传输体积、平均吞吐、已删源与失败原因汇总） -->
           <div class="mx-5 mb-3 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] px-3.5 py-2.5 space-y-2">
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -829,24 +1121,24 @@ onBeforeUnmount(() => {
           <!-- Tabs + 筛选 -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5">
             <div class="flex items-center gap-0">
-            <button
-              class="relative px-4 py-2 text-sm font-medium transition-colors"
-              :class="activeTab === 'files' ? 'text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-              @click="activeTab = 'files'"
-            >
-              文件明细
-              <span v-if="fileEventsMap.size" class="ml-1 text-[10px] opacity-60">({{ fileEventsMap.size }})</span>
-              <span v-if="activeTab === 'files'" class="absolute bottom-0 left-0 right-0 h-0.5 bg-[hsl(var(--primary))]" />
-            </button>
-            <button
-              class="relative px-4 py-2 text-sm font-medium transition-colors"
-              :class="activeTab === 'logs' ? 'text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
-              @click="activeTab = 'logs'"
-            >
-              原始日志
-              <span v-if="rawLogs.length" class="ml-1 text-[10px] opacity-60">({{ rawLogs.length }})</span>
-              <span v-if="activeTab === 'logs'" class="absolute bottom-0 left-0 right-0 h-0.5 bg-[hsl(var(--primary))]" />
-            </button>
+              <button
+                class="relative px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                :class="activeTab === 'files' ? 'text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+                @click="activeTab = 'files'"
+              >
+                文件明细
+                <span v-if="fileEventsMap.size" class="ml-1 text-[10px] opacity-60">({{ fileEventsMap.size }})</span>
+                <span v-if="activeTab === 'files'" class="absolute bottom-0 left-0 right-0 h-0.5 bg-[hsl(var(--primary))]" />
+              </button>
+              <button
+                class="relative px-4 py-2 text-sm font-medium transition-colors cursor-pointer"
+                :class="activeTab === 'logs' ? 'text-[hsl(var(--foreground))]' : 'text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+                @click="activeTab = 'logs'"
+              >
+                原始日志
+                <span v-if="rawLogs.length" class="ml-1 text-[10px] opacity-60">({{ rawLogs.length }})</span>
+                <span v-if="activeTab === 'logs'" class="absolute bottom-0 left-0 right-0 h-0.5 bg-[hsl(var(--primary))]" />
+              </button>
             </div>
             <div v-if="activeTab === 'files'" class="flex flex-wrap items-center gap-1.5 py-1.5 text-xs">
               <button
@@ -860,10 +1152,10 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="rounded-full px-2.5 py-0.5 transition cursor-pointer"
-                :class="fileStatusFilter === 'failed' ? 'bg-red-500 text-white' : 'bg-red-500/12 text-red-600 dark:text-red-400'"
-                @click="fileStatusFilter = 'failed'; filePage = 1"
+                :class="fileStatusFilter === 'syncing' ? 'bg-sky-600 text-white' : 'bg-sky-500/12 text-sky-700 dark:text-sky-300'"
+                @click="fileStatusFilter = 'syncing'; filePage = 1"
               >
-                仅失败 ({{ failedFileEvents.length }})
+                进行中 ({{ activeTransfers.length }})
               </button>
               <button
                 type="button"
@@ -871,7 +1163,23 @@ onBeforeUnmount(() => {
                 :class="fileStatusFilter === 'success' ? 'bg-emerald-600 text-white' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
                 @click="fileStatusFilter = 'success'; filePage = 1"
               >
-                已同步
+                已同步 ({{ successFileEvents.length }})
+              </button>
+              <button
+                type="button"
+                class="rounded-full px-2.5 py-0.5 transition cursor-pointer"
+                :class="fileStatusFilter === 'skipped' ? 'bg-amber-600 text-white' : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'"
+                @click="fileStatusFilter = 'skipped'; filePage = 1"
+              >
+                已跳过 ({{ skippedFileEvents.length }})
+              </button>
+              <button
+                type="button"
+                class="rounded-full px-2.5 py-0.5 transition cursor-pointer"
+                :class="fileStatusFilter === 'failed' ? 'bg-red-500 text-white' : 'bg-red-500/12 text-red-600 dark:text-red-400'"
+                @click="fileStatusFilter = 'failed'; filePage = 1"
+              >
+                仅失败 ({{ failedFileEvents.length }})
               </button>
               <button
                 v-if="failedFileEvents.length > 0"
@@ -887,22 +1195,34 @@ onBeforeUnmount(() => {
           <!-- Tab Content -->
           <div class="flex-1 overflow-hidden">
             <!-- Files Tab -->
-            <div v-show="activeTab === 'files'" class="h-full flex flex-col">
-              <!-- Table Header -->
-              <div class="grid grid-cols-[70px_60px_1fr_80px_140px] gap-1 px-4 py-2 text-xs font-medium text-[hsl(var(--muted-foreground))] border-b border-[hsl(var(--border))]">
-                <span class="cursor-pointer select-none" @click="toggleSort('status')">状态 {{ fileSortBy === 'status' ? (fileSortOrder === 'desc' ? '↓' : '↑') : '' }}</span>
-                <span>动作</span>
-                <span>路径</span>
-                <span>大小</span>
-                <span class="cursor-pointer select-none" @click="toggleSort('ts')">信息/时间 {{ fileSortBy === 'ts' ? (fileSortOrder === 'desc' ? '↓' : '↑') : '' }}</span>
+            <div v-show="activeTab === 'files'" class="flex h-full flex-col">
+              <!-- Sort Toolbar -->
+              <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.18)] px-4 py-1.5 text-xs text-[hsl(var(--muted-foreground))]">
+                <div class="flex items-center gap-3">
+                  <button
+                    type="button"
+                    class="cursor-pointer select-none hover:text-[hsl(var(--foreground))]"
+                    @click="toggleSort('status')"
+                  >
+                    按状态排序 {{ fileSortBy === 'status' ? (fileSortOrder === 'desc' ? '↓' : '↑') : '' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="cursor-pointer select-none hover:text-[hsl(var(--foreground))]"
+                    @click="toggleSort('ts')"
+                  >
+                    按时间排序 {{ fileSortBy === 'ts' ? (fileSortOrder === 'desc' ? '↓' : '↑') : '' }}
+                  </button>
+                </div>
+                <span class="text-[11px]">活跃传输自动置顶 · 悬停文件名查看完整目标路径</span>
               </div>
-              <!-- Table Body -->
+              <!-- File Rows -->
               <div ref="fileContainerRef" class="flex-1 overflow-y-auto">
                 <div
-                  v-if="fileEventsMap.size === 0"
+                  v-if="sortedFileEvents.length === 0"
                   class="flex h-full items-center justify-center text-sm text-[hsl(var(--muted-foreground))] opacity-60"
                 >
-                  {{ status === 'connecting' ? '正在连接...' : '暂无文件事件' }}
+                  {{ status === 'connecting' ? '正在连接...' : fileEventsMap.size === 0 ? '暂无文件事件' : '当前筛选条件下无匹配文件' }}
                 </div>
                 <SyncFileRow
                   v-for="(ev, idx) in filePageItems"
@@ -911,25 +1231,25 @@ onBeforeUnmount(() => {
                 />
               </div>
               <!-- Pagination -->
-              <div v-if="sortedFileEvents.length > 0" class="flex items-center justify-between px-3 py-2 border-t border-[hsl(var(--border))] text-xs">
+              <div v-if="sortedFileEvents.length > 0" class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-3 py-2 text-xs">
                 <div class="text-[hsl(var(--muted-foreground))]">
                   {{ (filePage - 1) * filePageSize + 1 }}-{{ Math.min(filePage * filePageSize, sortedFileEvents.length) }} / 共 {{ sortedFileEvents.length }} 条
                 </div>
                 <div class="flex items-center gap-2">
-                  <select v-model.number="filePageSize" @change="filePage = 1" class="rounded border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-1 py-0.5 text-xs text-[hsl(var(--foreground))]">
+                  <select v-model.number="filePageSize" class="rounded border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-1 py-0.5 text-xs text-[hsl(var(--foreground))]" @change="filePage = 1">
                     <option :value="50">50条/页</option>
                     <option :value="100">100条/页</option>
                     <option :value="200">200条/页</option>
                   </select>
-                  <button :disabled="filePage <= 1" @click="filePage--" class="px-1.5 disabled:opacity-30">◀</button>
+                  <button :disabled="filePage <= 1" class="px-1.5 disabled:opacity-30 cursor-pointer" @click="filePage--">◀</button>
                   <span>{{ filePage }} / {{ fileTotalPages }}</span>
-                  <button :disabled="filePage >= fileTotalPages" @click="filePage++" class="px-1.5 disabled:opacity-30">▶</button>
+                  <button :disabled="filePage >= fileTotalPages" class="px-1.5 disabled:opacity-30 cursor-pointer" @click="filePage++">▶</button>
                 </div>
               </div>
             </div>
 
             <!-- Logs Tab -->
-            <div v-show="activeTab === 'logs'" class="h-full flex flex-col bg-[#0d1117]">
+            <div v-show="activeTab === 'logs'" class="flex h-full flex-col bg-[#0d1117]">
               <div class="flex items-center justify-between border-b border-white/10 bg-[#161b22] px-4 py-1.5 text-[11px] text-slate-400">
                 <div class="flex items-center gap-2">
                   <span class="inline-flex gap-1">
@@ -977,8 +1297,8 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Footer -->
-          <div class="flex items-center justify-between border-t border-[hsl(var(--border))] px-5 py-3">
-            <div class="text-xs text-[hsl(var(--muted-foreground))]">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[hsl(var(--border))] px-5 py-3">
+            <div class="min-w-0 truncate text-xs text-[hsl(var(--muted-foreground))]">
               <template v-if="resultMessage">{{ resultMessage }}</template>
               <template v-else-if="stage">阶段: {{ stage }}</template>
             </div>
@@ -992,7 +1312,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 v-if="status === 'running'"
-                class="inline-flex items-center gap-1.5 rounded-md bg-[hsl(var(--destructive))] px-3 py-1.5 text-xs font-medium text-[hsl(var(--destructive-foreground))] transition-colors hover:bg-[hsl(var(--destructive))]/90"
+                class="inline-flex items-center gap-1.5 rounded-md bg-[hsl(var(--destructive))] px-3 py-1.5 text-xs font-medium text-[hsl(var(--destructive-foreground))] transition-colors hover:bg-[hsl(var(--destructive))]/90 cursor-pointer"
                 @click="handleStop"
               >
                 <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1002,7 +1322,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 v-else
-                class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))]"
+                class="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))] cursor-pointer"
                 @click="close"
               >
                 关闭

@@ -465,6 +465,7 @@ class SyncExecutor:
             logger.debug("sync execution created sync_task_id=%s sync_execution_id=%s", int(task.id), int(execution.id))
 
         cancel_checker = _CancelChecker(int(execution.id))
+        stats: dict[str, Any] = dict(initial_stats)
 
         def persist_execution_state(*, stats_payload: dict[str, Any] | None = None, message: str | None = None) -> None:
             values: dict[str, Any] = {
@@ -751,6 +752,13 @@ class SyncExecutor:
                 pending_file_updates[str(path)] = payload
 
             def emit_progress(event: dict[str, Any] | None = None) -> None:
+                raw_active = stats.get("active_files")
+                if isinstance(raw_active, dict):
+                    active_list = [dict(v) for v in list(raw_active.values())[:32] if isinstance(v, dict)]
+                elif isinstance(raw_active, list):
+                    active_list = [dict(v) for v in raw_active[:32] if isinstance(v, dict)]
+                else:
+                    active_list = []
                 payload: dict[str, Any] = {
                     "execution_id": int(execution.id),
                     "total_files": int(stats.get("total_files") or 0),
@@ -759,6 +767,9 @@ class SyncExecutor:
                     "deleted_files": int(stats.get("deleted_files") or 0),
                     "skipped_files": int(stats.get("skipped_files") or 0),
                     "failed_files": int(stats.get("failed_files") or 0),
+                    "total_bytes": int(stats.get("total_bytes") or 0),
+                    "done_bytes": int(stats.get("done_bytes") or 0),
+                    "active_files": active_list,
                 }
                 if event is not None:
                     payload["event"] = event
@@ -909,6 +920,7 @@ class SyncExecutor:
             execution.status = "success"
             execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
             execution.stage = log.stage
+            stats["active_files"] = {}
             execution.stats_json = json.dumps(stats, ensure_ascii=False)
             execution.run_log = log.render()
             execution.message = "success"
@@ -937,9 +949,12 @@ class SyncExecutor:
                 )
                 w.commit()
 
+            final_abort_stats = dict(stats)
+            final_abort_stats["active_files"] = {}
             execution.status = "aborted"
             execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
             execution.stage = log.stage
+            execution.stats_json = json.dumps(final_abort_stats, ensure_ascii=False)
             execution.run_log = log.render()
             execution.message = f"aborted: {message}"
             execution.heartbeat_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -953,10 +968,30 @@ class SyncExecutor:
             log.section("异常")
             log.line(message)
 
+            try:
+                with SessionLocal() as w:
+                    w.execute(
+                        update(SyncExecutionFile)
+                        .where(
+                            SyncExecutionFile.sync_execution_id == int(execution.id),
+                            SyncExecutionFile.status.in_(["pending", "syncing"]),
+                        )
+                        .values(
+                            status="failed",
+                            message=str(message or "failed").strip()[:240] or "failed",
+                            updated_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                        )
+                    )
+                    w.commit()
+            except Exception as row_exc:
+                logger.debug("sync_executor fail-close inflight rows skipped execution_id=%s err=%s", execution.id, row_exc)
+
+            final_err_stats = dict(stats)
+            final_err_stats["active_files"] = {}
             execution.status = "failed"
             execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
             execution.stage = log.stage
-            execution.stats_json = json.dumps({}, ensure_ascii=False)
+            execution.stats_json = json.dumps(final_err_stats, ensure_ascii=False)
             execution.run_log = log.render()
             execution.message = message
             execution.heartbeat_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1535,13 +1570,37 @@ class SyncExecutor:
                 else:
                     stats["failed_files"] = int(stats.get("failed_files") or 0) + 1
 
+            active_map = stats.get("active_files")
+            if not isinstance(active_map, dict):
+                active_map = {}
+                stats["active_files"] = active_map
+            ev_path = str(path or "").strip()
+            if ev_path:
+                if status in ("syncing", "pending", "running"):
+                    active_map[ev_path] = dict(evt)
+                    while len(active_map) > 32:
+                        oldest_key = next(iter(active_map))
+                        active_map.pop(oldest_key, None)
+                else:
+                    active_map.pop(ev_path, None)
+
             recent = stats.get("recent_events")
             if not isinstance(recent, list):
                 recent = []
-                stats["recent_events"] = recent
+            if ev_path:
+                recent = [
+                    it
+                    for it in recent
+                    if not (
+                        isinstance(it, dict)
+                        and str(it.get("path") or "").strip() == ev_path
+                        and str(it.get("status") or "").strip().lower() in ("syncing", "pending", "running")
+                    )
+                ]
             recent.append(evt)
             if len(recent) > int(max_events):
                 del recent[: len(recent) - int(max_events)]
+            stats["recent_events"] = recent
 
             if terminal:
                 if status == "success":

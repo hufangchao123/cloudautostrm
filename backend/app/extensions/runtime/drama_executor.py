@@ -523,6 +523,8 @@ class DramaTaskExecutor:
         file_size: Any,
         context_label: str = "",
         existing_metas: list[Any] | None = None,
+        parent_path: str = "",
+        context_hint: str = "",
     ) -> Any:
         """只读预判画质硬过滤（枪版/超体积/纯DV）、自动洗版四道护栏及本轮已转存同集跳过，不写 pending_episodes。"""
         if self.quality_policy is None or not self.quality_policy.enabled:
@@ -533,6 +535,7 @@ class DramaTaskExecutor:
 
         size_int = self._coerce_quality_file_size(file_size)
         has_existing = bool(existing_metas)
+        eff_ctx_hint = str(context_hint or self.task_data.get("taskname") or "")
         decision = evaluate_episode_quality_decision(
             origin_name,
             file_size=size_int,
@@ -545,6 +548,8 @@ class DramaTaskExecutor:
             force_bypass_quality_wait=bool(self.task_data.get("force_bypass_quality_wait")),
             media_type=self.task_data.get("tmdb_media_type"),
             taskname=str(self.task_data.get("taskname") or ""),
+            parent_path=parent_path or None,
+            context_hint=eff_ctx_hint or None,
             mutate_state=False,
         )
         label = context_label or origin_name
@@ -612,6 +617,8 @@ class DramaTaskExecutor:
         origin_name: str,
         file_size: Any,
         context_label: str = "",
+        parent_path: str = "",
+        context_hint: str = "",
     ) -> bool:
         """对择优后的单集候选提交等待态或放行（返回 True=继续转存，False=挂起/跳过）。"""
         if decision is None:
@@ -636,6 +643,7 @@ class DramaTaskExecutor:
             from app.services.drama_quality_policy import evaluate_episode_quality_decision
 
             size_int = self._coerce_quality_file_size(file_size)
+            eff_ctx_hint = str(context_hint or self.task_data.get("taskname") or "")
             evaluate_episode_quality_decision(
                 origin_name,
                 file_size=size_int,
@@ -647,6 +655,8 @@ class DramaTaskExecutor:
                 ep_key=decision.ep_key,
                 media_type=self.task_data.get("tmdb_media_type"),
                 taskname=str(self.task_data.get("taskname") or ""),
+                parent_path=parent_path or None,
+                context_hint=eff_ctx_hint or None,
                 mutate_state=True,
             )
             self.quality_state_dirty = True
@@ -664,12 +674,16 @@ class DramaTaskExecutor:
         origin_name: str,
         file_size: Any,
         context_label: str = "",
+        parent_path: str = "",
+        context_hint: str = "",
     ) -> Any:
         """v2.59.0 Stage 1: 对候选视频执行枪版/体积/纯DV过滤与等待高画质窗口判定。"""
         decision = self._precheck_quality_gate(
             origin_name=origin_name,
             file_size=file_size,
             context_label=context_label,
+            parent_path=parent_path,
+            context_hint=context_hint,
         )
         if decision is None:
             return None
@@ -678,6 +692,8 @@ class DramaTaskExecutor:
             origin_name=origin_name,
             file_size=file_size,
             context_label=context_label,
+            parent_path=parent_path,
+            context_hint=context_hint,
         )
         return decision
 
@@ -1574,9 +1590,25 @@ class DramaTaskExecutor:
         dir_label: str | None = None,
         dir_node_id: str | None = None,
         bypass_library_dedup: bool = False,
+        share_relative_path: str = "",
     ) -> None:
         if depth > 3:
             return
+        cur_share_rel = str(share_relative_path or share_dir_name or "").strip("/")
+        clean_share_title = str(getattr(self, "_share_title", "") or "").replace("\\", "/").replace("/", " ").strip()
+        if clean_share_title:
+            if not cur_share_rel:
+                effective_share_parent = clean_share_title
+            else:
+                first_seg = cur_share_rel.split("/", 1)[0].strip()
+                effective_share_parent = (
+                    cur_share_rel
+                    if first_seg.lower() == clean_share_title.lower()
+                    else f"{clean_share_title}/{cur_share_rel}"
+                )
+        else:
+            effective_share_parent = cur_share_rel
+        share_ctx_hint = str(self.task_data.get("taskname") or "")
         # R2-132: 防止子目录全失败/网络卡死导致任务挂住 >10 分钟不落执行记录
         deadline_mono = getattr(self, "_run_deadline_mono", None)
         if deadline_mono is not None and time.monotonic() > float(deadline_mono):
@@ -1709,6 +1741,8 @@ class DramaTaskExecutor:
                 file_size=raw.get("size"),
                 context_label=f"{share_dir_name}/{name}",
                 existing_metas=existing_metas or None,
+                parent_path=effective_share_parent,
+                context_hint=share_ctx_hint,
             )
             if q_decision is not None and q_decision.action in (
                 "skip_cam_blocked",
@@ -1754,6 +1788,8 @@ class DramaTaskExecutor:
                 origin_name=name,
                 file_size=raw.get("size"),
                 context_label=f"{share_dir_name}/{name}",
+                parent_path=effective_share_parent,
+                context_hint=share_ctx_hint,
             ):
                 continue
             if self.partial_reason == "quota_exhausted":
@@ -1864,6 +1900,7 @@ class DramaTaskExecutor:
                 dir_label=f"📁{name}",
                 dir_node_id=child_node_id,
                 bypass_library_dedup=bypass_library_dedup,
+                share_relative_path=self._join_relative_dir(cur_share_rel, name),
             )
 
     def _compile_subdir_file_pattern(self) -> re.Pattern[str] | None:
@@ -2122,12 +2159,15 @@ class DramaTaskExecutor:
                 if mr.is_exists(file_name_re, dest_filename_list, ignore_extension and not _is_dir(raw)):
                     self._line(f"跳过: 目标目录已存在同名文件 {file_name_re}")
                     continue
+            flat_parent_hint = str(getattr(self, "_share_title", "") or "").replace("\\", "/").replace("/", " ").strip()
             q_decision = (
                 self._precheck_quality_gate(
                     origin_name=origin_name,
                     file_size=raw.get("size"),
                     context_label=origin_name,
                     existing_metas=existing_metas or None,
+                    parent_path=flat_parent_hint,
+                    context_hint=taskname,
                 )
                 if selected_fids is None and not _is_dir(raw)
                 else None
@@ -2172,12 +2212,15 @@ class DramaTaskExecutor:
                 label_fn=lambda item: str(item.get("file_name") or ""),
             )
             committed_candidates: list[dict[str, Any]] = []
+            flat_parent_hint = str(getattr(self, "_share_title", "") or "").replace("\\", "/").replace("/", " ").strip()
             for item in candidates:
                 if self._commit_quality_decision(
                     item.get("q_decision"),
                     origin_name=str(item.get("file_name") or ""),
                     file_size=item.get("size"),
                     context_label=str(item.get("file_name") or ""),
+                    parent_path=flat_parent_hint,
+                    context_hint=taskname,
                 ):
                     committed_candidates.append(item)
             candidates = committed_candidates
@@ -2385,6 +2428,7 @@ class DramaTaskExecutor:
         if not stoken:
             message = (token_response or {}).get("message") or "获取分享 token 失败"
             raise RuntimeError(str(message))
+        self._share_title = str(((token_response or {}).get("data") or {}).get("title") or "").strip()
         self._line("OK: stoken 获取成功")
         self._run_deadline_mono = time.monotonic() + float(getattr(settings, "drama_task_max_run_seconds", 300.0) or 300.0)
 

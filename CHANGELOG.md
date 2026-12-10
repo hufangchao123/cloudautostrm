@@ -5,6 +5,26 @@
 
 ---
 
+## [v2.61.1] - 2026-12-10（4K 画质等待识别与立刻转存后置联动全链修复 + 跨盘同步类 CASX 单文件实时进度细节闭环 + `:8097` HTTPS Brotli / 115 空 UA 防 403 / 零配置 STRM 自适应路径与客户端兼容加固，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261208_mysql_dedup_unique_indexes`**，`Base.metadata` 双库零差异；OpenAPI 升级至 **`v2.61.1`** / **`511`** 条路径；6 道本地静态/换行门禁全 `0`〔含 `NO_SHELL_IMPORT_CORE=0`〕；`scripts/sync_public_oss.py --dry-run --version v2.61.1` 8/8 防泄露门禁全绿；12 套隔离库联跑回归全绿〔含 `test_v2611_quality_sync_and_proxy.py` 17 项全绿〕；前端 `gen-types`〔`511` paths〕+ `vue-tsc -b` + `vite build` **`0`** 错误；`Dockerfile` 与 `Dockerfile.oss` `BUILD_TAG=v2.61.1`，PWA `sw.js` 升级至 `cloudautostrm-shell-v2.61.1`）。
+>
+> 1. **4K 画质等待识别全面加固与预演/执行完全对齐（`services/drama_quality_policy.py` + `extensions/runtime/drama_executor.py` + `services/task_transfer_plan.py`）**：
+>    - **连写/中文超高清词 + 就近父目录优先 + 否决继承**：扩展识别 `4KHDR`、`4K60FPS`、`2160P60`、`4K高码`、`臻彩超高清` 等连写与中文分辨率标签（严格排除 `4kids`、`2024k` 等负例）；父目录解析改为自底向上就近优先，子目录显式分辨率（如 `/剧名 4K/1080P/EP01.mp4`）不被祖先 4K 反盖，子目录或文件名含「非杜比 / SDR」时自动否决祖先 DV/HDR 继承；统一将分享标题（`share_title`）规范前置进父路径，并补齐任务名上下文兜底，确保子目录场景下分享预演与真实执行判定 100% 一致；
+>    - **无标识单集体积保守兜底（零假 4K 洗版）**：等待窗口内仅当文件分辨率为 `unknown`（无任何文本分辨率标识）且单集体积达到保守阈值（TV ≥ 2.0 GiB、Movie ≥ 8.0 GiB）时直接放行转存，显式标为 `1080p` 的大文件仍正常等待，且自动洗版路径绝不将无标识大文件误判为 4K 洗版。
+> 2. **「⚡ 立刻转存」与全部追剧后置联动全链修通（`services/{task_drama_ops,drama_linked_pipeline,tasks}.py` + `extensions/runtime/task_executor.py`）**：
+>    - `should_trigger_linked_sync_for_drama_execution` 放行 `status == "partial"` 且存在真实新增转存文件（`_has_new_files=True`）的任务；统一抽取账号解析逻辑支持 `task.account_name == ""` 自动回退默认启用账号，彻底解决「立刻转存」后未触发目录缓存刷新、关联同步、STRM 更新与 Emby 刷库的问题；
+>    - `drama_linked_pipeline.run_cas_strm_stage` 遇 `rebuild_dl302_strm` 返回 `reason="strm_sync_running"` 时自动转入 `PostIngestPipeline.enqueue` 排队衔接，杜绝 STRM 并发占锁时静默丢弃后置刷新。
+> 3. **跨盘同步类 CASX 单文件实时进度全栈闭环（`services/{sync_executor_dl302,sync_executor,sync_stream_runner}.py` + `frontend/src/lib/syncFile.ts` + `SyncFileRow.vue` + `SyncLogDialog.vue`）**：
+>    - **后端统一主键、实时节流与中止收口**：原生同步与 `SyncExecutionFile` 统一以 `full_dst` 为唯一键并携带 `rel_path`、`done_bytes`、`progress_percent`、`speed_bps`、`elapsed_s`、`transfer_mode`、`stage_label`；进度流以 `active_files` + 去重 `recent_events` 防大量进度事件挤掉已完成项，传输中节流短事务落库、中止/异常保留已完成计数并强制清空 `active_files` 与收口残留 `syncing` 行，原生同步中途停止仍精准刷出已成功目录缓存；`GET /log/stream` 首帧即时推送消除 2s 空等；
+>    - **前端类 CASX 实时进度详情 UI**：`SyncLogDialog.vue` 双源融合 SSE 与轮询（不让 DB 轮询擦除活跃态高精度字节/速率/百分比，终态锁定收口），新增顶部「正在传输」实时进度焦点区与「进行中」筛选胶囊（活跃项置顶），补齐 `reqSeq` 竞态防回写、`onBeforeUnmount` 清理与局域网 HTTP `execCommand('copy')` 复制回退；`SyncFileRow.vue` 升级为移动端零横向溢出的响应式双行卡片。
+> 4. **`:8097` HTTPS Brotli 反代 P0 根治 + 115 空 UA 防 403 + 零配置 STRM 自适应路径与全客户端加固（`core/playback_contract.py` + `extensions/adapters/cloud115_adapter.py` + `routes/dl2.py` + `services/{dl2_redirect,dl2_redirect_parts/primitives,dl2_reverse_proxy,dl2_stream_proxy,webdav_service}.py` + `Dl302ReverseProxyPanel.vue` + `DocsPage.vue`）**：
+>    - **HTTPS Brotli / 304 / HEAD / 多值响应头 / Emby 双前缀与 Cython `.so` Starlette 路由根治**：修复 `v2.61.0` Cython 编译后 `cython_function_or_method` 使 Starlette `Route`/`WebSocketRoute` 内部 `inspect.isfunction()` 判 `False` 引发 `:8097` 500 `TypeError` 的 P0 缺陷（以 `_AsgiAppWrapper(request_response/websocket_session)` 统一纯 Python 与 `.so` 包装行为，并在 `core/setup_cython.py --verify` 补齐真实 `:8097` ASGI 冒烟铁闸）；动态计算运行时 `httpx` 可解压编码集并在转发 `Accept-Encoding` 时收敛为受支持编码（Alpine 无 `brotli` 下自动收敛为 `gzip, deflate`，根治 HTTPS 经反代打开 Emby 网页黑屏与播放异常）；若上游强返未安装解码器的编码则完整保留 `Content-Encoding` 不剥头防裸吐乱码；改用 `multi_items()` + `resp.headers.append` 完整保留多条 `Set-Cookie` / `Vary`；`204`/`304` 及透传 `HEAD` 均直出空体 `Response`（保留未压缩真实 `Content-Length`、避免压缩 `HEAD` 伪造 0 长度与 HTTP/2 异常分块）；清理重复 `Date`/`Server` 头；兼容 `/emby/emby/` 与 `/jellyfin/jellyfin/` 双前缀 302 劫持及透传归一化防 404；
+>    - **115 空/缺失 `User-Agent` 全入口防 403 + 流式代理 `Accept-Encoding: identity`**：统一 `DEFAULT_115_DOWNLOAD_UA` 单一真相源，`/dl2/115/`、`:8097`、`/dav/` 与 `HEAD` 探测遇到空/缺失 UA（如原生 Emby `:8096` 内置 `CoreHttpClientManager` 拉 `.strm`）自动切换单跳流式代理并携带与签发一致的 `User-Agent` 回源防 115 阿里云 OSS `403`（正常带 UA 客户端 100% 保持真 `302` 不变）；`dl2_stream_proxy` 出站默认显式声明 `Accept-Encoding: identity` 防 CDN 压缩破坏 Range 偏移；
+>    - **零配置全自动自适应 `strm_path_map` + 原生客户端白名单补齐 + 脱敏/手册同步**：`map_emby_strm_path()` 在 `fallback_strm_root` 沙箱内（严守 `Path.resolve()` + `is_path_within` 防穿越与软链逃逸）新增有界 O(1) 前缀学习缓存、最长后缀逐级剥离（如 Emby 挂 `/media/strm/cloudautostrm/115/...` 自动命中 `/strm/115/...`）、填偏显式映射自动兜底以及单盘子目录偏移匹配（多盘同名冲突保守拒猜），真正留空即可开箱即用；`_NATIVE_PLAYER_UA_TOKENS` 补齐 `Yamby`/`Hills`/`Forward`/`HamHub`/`OKEmby`/`Swiftfin`/`Findroid`/`Streamyfin`/`AppleCoreMedia`/`AVFoundation`/`libmpv`/`media3`/`okhttp`/`MXPlayer`/`DanDanPlay` 防误拉回服务器中转；同步更新 `Dl302ReverseProxyPanel.vue`（脱敏提示与零配置路径说明）与 `DocsPage.vue`（全量 `307→302`、Lucky 禁改 UA、零配置映射及画质等待/排除关键词/同步实时进度条目）。
+
+---
+
 ## [v2.61.0] - 2026-12-09（Open-Core 核心边车解耦 + Cython 原生 .so 编译保护 + 纯开源壳独立构建 + 自动化防泄露双仓发布流水线，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261208_mysql_dedup_unique_indexes`**，`Base.metadata` 双库零差异；OpenAPI 升级至 **`v2.61.0`** / **`511`** 条路径，全部内部与兜底路由 `include_in_schema=False`；6 道本地静态/换行门禁全 `0`〔含新增硬零架构红线 `NO_SHELL_IMPORT_CORE=0`〕；`scripts/sync_public_oss.py --dry-run --version v2.61.0` 8/8 防泄露门禁全绿；前端 `gen-types`〔`511` paths〕+ `vue-tsc -b` + `vite build` **`0`** 错误；`Dockerfile` 与 `Dockerfile.oss` `BUILD_TAG=v2.61.0`，PWA `sw.js` 升级至 `cloudautostrm-shell-v2.61.0`）。

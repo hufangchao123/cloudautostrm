@@ -130,6 +130,29 @@ DL2_DRIVE_TYPE_TO_KEY: dict[str, str] = {spec.drive_type: spec.drive_key for spe
 # 保留字典常量向后兼容（v2.31.0 起 quark/uc/guangya 均已通过流式反代原生接入 /dl2/）
 DL2_NON_REDIRECTABLE: dict[str, tuple[str, str]] = {}
 
+# v2.61.1: 115 空/缺失 User-Agent 签链统一默认 UA 单一真相源（adapter / redirect / dl2 / :8097 / webdav 共用）
+DEFAULT_115_DOWNLOAD_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def ensure_115_upstream_user_agent(
+    headers: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None,
+    *,
+    drive_key: str,
+    user_agent: str = "",
+) -> tuple[tuple[str, str], ...]:
+    """为 115 流式代理请求补齐与签链时完全一致的 User-Agent（空 UA 自动使用 DEFAULT_115_DOWNLOAD_UA），防 115 CDN 403。"""
+    out = [(str(k), str(v)) for k, v in (headers or ()) if str(k or "").strip()]
+    if str(drive_key or "").strip().lower() != "115":
+        return tuple(out)
+    if not any(k.lower() == "user-agent" for k, _ in out):
+        eff_ua = str(user_agent or "").strip() or DEFAULT_115_DOWNLOAD_UA
+        out.append(("User-Agent", eff_ua))
+    return tuple(out)
+
+
 _URL_SCRUB_RE = re.compile(r"(?:https?|socks(?:4a?|5h?))://\S+", re.IGNORECASE)
 _STRM_DL_RE = re.compile(r"/dl2?/([^/]+)/([^?#]+)")
 

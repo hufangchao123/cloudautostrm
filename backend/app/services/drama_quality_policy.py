@@ -42,13 +42,47 @@ QUALITY_LABEL_TO_RANK: dict[str, int] = {
 
 _CUTOFF_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
-_RESOLUTION_4K_RE = re.compile(r"(?<![A-Za-z0-9])(2160p|4k|uhd)(?![A-Za-z0-9])", re.I)
-_RESOLUTION_1080_RE = re.compile(r"(?<![A-Za-z0-9])(1080p|1080i|fhd)(?![A-Za-z0-9])", re.I)
+_RESOLUTION_4K_RE = re.compile(
+    r"(?<![A-Za-z0-9])(2160p|4k|uhd)"
+    r"(?=$|[^A-Za-z0-9]|(?:hdr|dv|dovi|sdr|hlg|remux|web|bd|bluray|hevc|h265|x265|av1|ddp|atmos|dts|aac|max|edr|hq|60fps|120fps|30fps|60p|60(?![A-Za-z0-9])|120(?![A-Za-z0-9])|30(?![A-Za-z0-9])|fps))",
+    re.I,
+)
+_RESOLUTION_4K_CN_WORDS: tuple[str, ...] = (
+    "超高清",
+    "臻彩4k",
+    "4k臻彩",
+    "臻彩超高清",
+    "4k超清",
+    "4k高码",
+    "4k原盘",
+    "4k蓝光",
+    "2160帧",
+)
+_RESOLUTION_1080_RE = re.compile(
+    r"(?<![A-Za-z0-9])(1080p|1080i|fhd)"
+    r"(?=$|[^A-Za-z0-9]|(?:hdr|dv|dovi|sdr|hlg|remux|web|bd|bluray|hevc|h265|x265|av1|ddp|atmos|dts|aac|max|edr|hq|60fps|120fps|30fps|60p|60(?![A-Za-z0-9])|120(?![A-Za-z0-9])|30(?![A-Za-z0-9])|fps))",
+    re.I,
+)
+_RESOLUTION_1080_CN_WORDS: tuple[str, ...] = ("全高清",)
 _RESOLUTION_720_RE = re.compile(r"(?<![A-Za-z0-9])(720p|hd)(?![A-Za-z0-9])", re.I)
 _RESOLUTION_SD_RE = re.compile(r"(?<![A-Za-z0-9])(480p|576p|360p|sd)(?![A-Za-z0-9])", re.I)
 
-_DV_RE = re.compile(r"(?<![A-Za-z0-9])(dovi|dolby[.\s_-]?vision|dv)(?![A-Za-z0-9])", re.I)
-_HDR_RE = re.compile(r"(?<![A-Za-z0-9])(hdr10\+|hdr10|hdr|hlg)(?![A-Za-z0-9])", re.I)
+_DV_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])|(?<![A-Za-z0-9])(?:2160p|4k|uhd|1080p|hdr10\+?|hdr))"
+    r"(dovi|dolby[.\s_-]?vision|dv)(?=$|[^A-Za-z0-9]|(?:hdr|hdr10|60fps|60p|fps))",
+    re.I,
+)
+_HDR_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])|(?<![A-Za-z0-9])(?:2160p|4k|uhd|1080p))"
+    r"(hdr10\+|hdr10|hdr|hlg)(?=$|[^A-Za-z0-9]|(?:dv|dovi|60fps|60p|fps))",
+    re.I,
+)
+_STRUCTURAL_DIR_SEG_RE = re.compile(
+    r"^(?:season[\s._-]*\d+|s\d{1,3}|第[\s0-9一二三四五六七八九十百]+季|specials?|extras?|ova|sp|bonus|featurettes|蓝光原盘|原盘|合集|全集|剧集|正片)$",
+    re.I,
+)
+_NEG_DV_TOKENS: tuple[str, ...] = ("非杜比", "无杜比", "去杜比", "非dv", "无dv", "去dv", "非dovi", "无dovi")
+_NEG_HDR_TOKENS: tuple[str, ...] = ("非hdr", "无hdr", "去hdr")
 
 _CAM_TS_UNAMBIGUOUS_EN_RE = re.compile(
     r"(?<![A-Za-z0-9])(hdcam|camrip|hdts|hdtc|telesync|telecine|dvdscr|workprint)(?![A-Za-z0-9])",
@@ -125,6 +159,7 @@ class MediaQualityInfo:
     is_cam_ts: bool
     cam_matched: str
     file_size: int | None = None
+    quality_source: str = "filename"
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,9 +215,10 @@ class QualityDecision:
 def detect_resolution_rank(text: str | None) -> tuple[int, str]:
     """统一分辨率等级（4K/2160p=4, 1080p=3, 720p=2, unknown=1, SD=0）。"""
     raw = str(text or "")
-    if _RESOLUTION_4K_RE.search(raw):
+    low = raw.lower()
+    if _RESOLUTION_4K_RE.search(raw) or any(w in low for w in _RESOLUTION_4K_CN_WORDS):
         return 4, "4K"
-    if _RESOLUTION_1080_RE.search(raw):
+    if _RESOLUTION_1080_RE.search(raw) or any(w in low for w in _RESOLUTION_1080_CN_WORDS):
         return 3, "1080p"
     if _RESOLUTION_720_RE.search(raw):
         return 2, "720p"
@@ -237,15 +273,68 @@ def quality_candidate_sort_key(
     return (int(quality.rank), int(prefer_bonus), int(quality.file_size or 0))
 
 
-def parse_media_quality(name: str | None, *, file_size: int | None = None) -> MediaQualityInfo:
-    """统一解析媒体文件名画质、HDR/DV 形态与枪版/TS 标记（剥离扩展名防 `.ts` 误伤）。"""
-    raw_full = str(name or "").strip()
+def _split_clean_parent_segments(parent_path: str | None, embedded_parent: str | None) -> list[str]:
+    segs: list[str] = []
+    for raw_p in (parent_path, embedded_parent):
+        if not raw_p:
+            continue
+        for part in str(raw_p).replace("\\", "/").split("/"):
+            clean = part.strip()
+            if not clean or clean in (".", ".."):
+                continue
+            if _STRUCTURAL_DIR_SEG_RE.match(clean):
+                continue
+            segs.append(clean)
+    return segs
+
+
+def parse_media_quality(
+    name: str | None,
+    *,
+    file_size: int | None = None,
+    parent_path: str | None = None,
+    context_hint: str | None = None,
+) -> MediaQualityInfo:
+    """统一解析媒体文件名画质、HDR/DV 形态与枪版/TS 标记（自底向上就近优先，剥离扩展名防 `.ts` 误伤）。"""
+    raw_full = str(name or "").strip().replace("\\", "/")
     base = posixpath.basename(raw_full)
+    embedded_parent = posixpath.dirname(raw_full)
     stem = os.path.splitext(base)[0] if "." in base else base
     rank, label = detect_resolution_rank(stem)
+    quality_source = "filename" if rank != 1 else "unknown"
+    winning_parent_seg = ""
+    closer_parent_segs: list[str] = []
 
-    has_dv = bool(_DV_RE.search(stem))
-    has_hdr = bool(_HDR_RE.search(stem))
+    if rank == 1:
+        parent_segs = _split_clean_parent_segments(parent_path, embedded_parent)
+        for idx in range(len(parent_segs) - 1, -1, -1):
+            seg = parent_segs[idx]
+            seg_rank, seg_label = detect_resolution_rank(seg)
+            if seg_rank != 1:
+                rank, label = seg_rank, seg_label
+                quality_source = "parent_dir"
+                winning_parent_seg = seg
+                closer_parent_segs = parent_segs[idx + 1 :]
+                break
+
+    if rank == 1 and context_hint:
+        ctx_rank, ctx_label = detect_resolution_rank(context_hint)
+        if ctx_rank != 1:
+            rank, label = ctx_rank, ctx_label
+            quality_source = "context"
+
+    stem_low = stem.lower()
+    has_dv = bool(_DV_RE.search(stem)) and not any(tok in stem_low for tok in _NEG_DV_TOKENS)
+    has_hdr = bool(_HDR_RE.search(stem)) and not any(tok in stem_low for tok in _NEG_HDR_TOKENS)
+    if not has_dv and not has_hdr and quality_source == "parent_dir" and winning_parent_seg:
+        veto_texts = [stem_low, *(s.lower() for s in closer_parent_segs), winning_parent_seg.lower()]
+        dv_vetoed = any(tok in txt for txt in veto_texts for tok in _NEG_DV_TOKENS)
+        hdr_vetoed = any(tok in txt for txt in veto_texts for tok in _NEG_HDR_TOKENS)
+        if not dv_vetoed and _DV_RE.search(winning_parent_seg):
+            has_dv = True
+        if not hdr_vetoed and _HDR_RE.search(winning_parent_seg):
+            has_hdr = True
+
     is_dv_only = bool(has_dv and not has_hdr)
     if has_hdr and has_dv:
         hdr_tag = "hdr_dv"
@@ -277,6 +366,7 @@ def parse_media_quality(name: str | None, *, file_size: int | None = None) -> Me
         is_cam_ts=bool(cam_matched),
         cam_matched=cam_matched,
         file_size=size_val,
+        quality_source=quality_source,
     )
 
 
@@ -1340,13 +1430,20 @@ def evaluate_episode_quality_decision(
     ep_key: str | None = None,
     media_type: str | None = None,
     taskname: str = "",
+    parent_path: str | None = None,
+    context_hint: str | None = None,
     mutate_state: bool = True,
     tz: tzinfo | None = None,
 ) -> QualityDecision:
     """统一画质策略判定引擎（供预演与执行期共享，涵盖硬过滤、等待窗口与四道护栏洗版判定）。"""
     now = _ensure_utc(now_utc)
     local_tz = tz or resolve_local_timezone()
-    q = parse_media_quality(filename, file_size=file_size)
+    q = parse_media_quality(
+        filename,
+        file_size=file_size,
+        parent_path=parent_path,
+        context_hint=context_hint,
+    )
     key = ep_key or derive_episode_key(filename, media_type=media_type or ("movie" if policy.profile == "movie" else "tv"), taskname=taskname)
     state = quality_state if isinstance(quality_state, dict) else normalize_quality_state(None)
     pending_map = state.setdefault("pending_episodes", {})
@@ -1419,6 +1516,47 @@ def evaluate_episode_quality_decision(
             ep_key=key,
             quality=q,
         )
+
+    # v2.61.1 FB-1a: 仅等待窗口内、无库内旧文件且文件名/父目录/上下文均无画质标识（unknown）时，启用保守单集体积直放兜底
+    if q.label == "unknown" and q.file_size is not None and q.file_size > 0:
+        threshold_mb = 0
+        target_tag = policy.target_quality.upper()
+        if target_rank >= 4:
+            if policy.profile == "movie":
+                base_4k_mb = int(policy.upgrade_min_bytes_4k_mb) if (policy.upgrade_min_bytes_4k_mb and int(policy.upgrade_min_bytes_4k_mb) > 0) else 4096
+                threshold_mb = max(8192, 2 * base_4k_mb)
+            else:
+                base_4k_mb = int(policy.upgrade_min_bytes_4k_mb) if (policy.upgrade_min_bytes_4k_mb and int(policy.upgrade_min_bytes_4k_mb) > 0) else 800
+                threshold_mb = max(2048, 2 * base_4k_mb)
+            target_tag = "4K"
+        elif target_rank == 3:
+            threshold_mb = 2560 if policy.profile == "movie" else 800
+            target_tag = "1080p"
+
+        if threshold_mb > 0 and q.file_size >= threshold_mb * 1024 * 1024:
+            if mutate_state:
+                pending_map.pop(key, None)
+                state["miss_high_streak"] = 0
+            size_gib = q.file_size / (1024**3)
+            thresh_gib = threshold_mb / 1024.0
+            q_fallback = MediaQualityInfo(
+                rank=q.rank,
+                label=q.label,
+                has_hdr=q.has_hdr,
+                has_dv=q.has_dv,
+                is_dv_only=q.is_dv_only,
+                hdr_tag=q.hdr_tag,
+                is_cam_ts=q.is_cam_ts,
+                cam_matched=q.cam_matched,
+                file_size=q.file_size,
+                quality_source="size_fallback",
+            )
+            return QualityDecision(
+                action="save",
+                reason=f"文件名与目录均未标注画质，但单集体积 {size_gib:.2f} GiB >= {thresh_gib:.1f} GiB {target_tag} 兜底阈值，按达标直接放行",
+                ep_key=key,
+                quality=q_fallback,
+            )
 
     existing_pending = pending_map.get(key) if isinstance(pending_map.get(key), Mapping) else None
     first_seen = _parse_utc_iso(existing_pending.get("first_seen_at")) if existing_pending else None

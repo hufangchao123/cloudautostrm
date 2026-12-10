@@ -345,6 +345,7 @@ class Dl302SyncExecutor:
             return list(cached_items)
 
         def persist_execution_state(*, stats_payload: dict[str, Any] | None = None, message: str | None = None) -> None:
+            nonlocal last_stats
             values: dict[str, Any] = {
                 "stage": log.stage,
                 "heartbeat_at": datetime.now(timezone.utc).replace(tzinfo=None),
@@ -355,6 +356,7 @@ class Dl302SyncExecutor:
             if stats_payload is not None:
                 stats_payload = dict(stats_payload)
                 stats_payload["log_version"] = int(log.version)
+                last_stats = dict(stats_payload)
                 values["stats_json"] = json.dumps(stats_payload, ensure_ascii=False)
             if message is not None:
                 values["message"] = str(message)
@@ -398,8 +400,11 @@ class Dl302SyncExecutor:
                     cancel_checker=cancel_checker,
                     initial_stats=initial_stats,
                     persist_execution_state=persist_execution_state,
+                    records=cached_items,
                 )
                 cached_items = native_items
+                native_stats["active_files"] = {}
+                last_stats = dict(native_stats)
                 log.set_stage("done")
                 log.section("同步完成")
                 log.line(
@@ -617,6 +622,7 @@ class Dl302SyncExecutor:
 
             execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
             execution.stage = log.stage
+            final_stats["active_files"] = {}
             final_stats["log_version"] = int(log.version)
             execution.stats_json = json.dumps(final_stats, ensure_ascii=False)
             execution.run_log = log.render()
@@ -647,9 +653,14 @@ class Dl302SyncExecutor:
                 self._trigger_post_sync_lsdir_refresh(target=target, items=aborted_items, log=log)
             except Exception as abort_refresh_exc:
                 logger.debug("aborted sync post-refresh skipped err=%s", abort_refresh_exc)
+            final_abort_stats = dict(last_stats)
+            final_abort_stats["active_files"] = {}
+            final_abort_stats["log_version"] = int(log.version)
+            self._emit_progress(log, final_abort_stats)
             execution.status = "aborted"
             execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
             execution.stage = log.stage
+            execution.stats_json = json.dumps(final_abort_stats, ensure_ascii=False)
             execution.run_log = log.render()
             execution.message = f"aborted: {message}"
             execution.heartbeat_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -669,14 +680,22 @@ class Dl302SyncExecutor:
             log.set_stage("error")
             log.section("异常")
             log.line(message)
-            # 已复制成功的文件仍需刷新目录缓存（尽力而为）
+            # 已复制成功的文件仍需刷新目录缓存并收敛残留 pending/syncing 行（尽力而为）
             try:
-                self._trigger_post_sync_lsdir_refresh(target=target, items=_final_items_for_refresh(), log=log)
+                err_items = _final_items_for_refresh()
+                self._sync_file_rows(int(execution.id), err_items, active_only=False)
+                self._mark_inflight_rows_failed(int(execution.id), message)
+                self._trigger_post_sync_lsdir_refresh(target=target, items=err_items, log=log)
             except Exception as err_refresh_exc:
                 logger.debug("failed sync post-refresh skipped err=%s", err_refresh_exc)
+            final_err_stats = dict(last_stats)
+            final_err_stats["active_files"] = {}
+            final_err_stats["log_version"] = int(log.version)
+            self._emit_progress(log, final_err_stats)
             execution.status = "failed"
             execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
             execution.stage = log.stage
+            execution.stats_json = json.dumps(final_err_stats, ensure_ascii=False)
             execution.run_log = log.render()
             execution.message = message
             execution.heartbeat_at = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -699,6 +718,7 @@ class Dl302SyncExecutor:
         cancel_checker: _CancelChecker,
         initial_stats: dict[str, Any],
         persist_execution_state: Any,
+        records: list[Any] | None = None,
     ) -> tuple[dict[str, Any], list[Any]]:
         """D-37 / v2.41.0: 纯 Python 原生跨盘同步执行器（支持目标 cloud189 / 115 / cloud139 + 删源/假后缀/强制洗码/仅重试失败项）。"""
         from types import SimpleNamespace
@@ -747,11 +767,12 @@ class Dl302SyncExecutor:
         stats["total_bytes"] = int(total_bytes)
         stats["source_deleted_files"] = 0
         stats["recent_events"] = list(stats.get("recent_events") or [])
+        stats["active_files"] = dict(stats.get("active_files") or {}) if isinstance(stats.get("active_files"), dict) else {}
         persist_execution_state(stats_payload=stats, message=f"native:{len(files)} files")
         self._emit_progress(log, stats)
 
         dir_fid_cache: dict[str, str] = {}
-        item_records: list[Any] = []
+        item_records: list[Any] = records if records is not None else []
         cancel_event = threading.Event()
         overwrite = bool(strategy.overwrite)
         done_bytes_base = 0
@@ -776,6 +797,7 @@ class Dl302SyncExecutor:
             return f"{bps / 1024:.1f} KB/s"
 
         def _push_native_event(
+            full_dst_path: str,
             path_rel: str,
             status: str,
             size_val: int,
@@ -783,22 +805,46 @@ class Dl302SyncExecutor:
             msg_text: str | None = None,
             *,
             progress_percent: float | None = None,
+            speed_bps: int = 0,
+            elapsed_s: float = 0.0,
+            transfer_mode: str = "stream",
+            stage_label: str = "",
         ) -> None:
             ev: dict[str, Any] = {
                 "action": "copy",
-                "path": path_rel,
+                "path": full_dst_path,
+                "rel_path": path_rel,
                 "status": status,
                 "size": int(size_val),
                 "done_bytes": int(done_val),
+                "progress_percent": (
+                    round(max(0.0, min(100.0, float(progress_percent))), 1)
+                    if progress_percent is not None
+                    else None
+                ),
+                "speed_bps": max(0, int(speed_bps or 0)),
+                "elapsed_s": round(max(0.0, float(elapsed_s or 0.0)), 1),
+                "transfer_mode": str(transfer_mode or "stream"),
+                "stage_label": str(stage_label or ""),
                 "message": msg_text,
                 "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
-            if progress_percent is not None:
-                ev["progress_percent"] = round(max(0.0, min(100.0, float(progress_percent))), 1)
+            active_map = stats.get("active_files")
+            if not isinstance(active_map, dict):
+                active_map = {}
+                stats["active_files"] = active_map
+            if status in ("syncing", "pending", "running"):
+                active_map[full_dst_path] = dict(ev)
+                while len(active_map) > 32:
+                    oldest_key = next(iter(active_map))
+                    active_map.pop(oldest_key, None)
+            else:
+                active_map.pop(full_dst_path, None)
             self._push_recent_event(stats, ev)
             self._emit_progress(log, stats, event=ev)
 
         def _flush_monotonic_progress(
+            full_dst_path: str,
             rel_path: str,
             file_size: int,
             uploaded_bytes: int,
@@ -819,6 +865,7 @@ class Dl302SyncExecutor:
             pct = (float(up_val) * 100.0 / float(file_size)) if file_size > 0 else 0.0
             pct = max(0.0, min(100.0, pct))
             elapsed_s = max(0.01, now_mono - file_started_mono) if file_started_mono > 0 else 0.0
+            speed_bps = int(float(up_val) / float(elapsed_s)) if (elapsed_s > 0.05 and up_val > 0) else 0
             speed_txt = _fmt_speed(up_val, elapsed_s)
             live_msg = (
                 f"下载并流式上传 {pct:.1f}% · {speed_txt}"
@@ -833,7 +880,31 @@ class Dl302SyncExecutor:
                     milestone_state["bucket"] = max(last_bucket, bucket)
                     milestone_state["log_mono"] = now_mono
                     log.line(f"[传输进度] {rel_path} · {pct:.1f}% ({_fmt_bytes(up_val)}/{_fmt_bytes(file_size)} · {speed_txt})")
-            _push_native_event(rel_path, "syncing", file_size, up_val, live_msg, progress_percent=pct if file_size > 0 else None)
+            _push_native_event(
+                full_dst_path,
+                rel_path,
+                "syncing",
+                file_size,
+                up_val,
+                live_msg,
+                progress_percent=pct if file_size > 0 else None,
+                speed_bps=speed_bps,
+                elapsed_s=elapsed_s,
+                transfer_mode="stream",
+                stage_label="流式上传",
+            )
+            if isinstance(milestone_state, dict):
+                last_row_mono = float(milestone_state.get("row_mono", 0.0))
+                if force or (now_mono - last_row_mono >= 3.0):
+                    milestone_state["row_mono"] = now_mono
+                    self._upsert_single_file_row(
+                        execution_id,
+                        path=full_dst_path,
+                        status="syncing",
+                        size=file_size,
+                        message=live_msg,
+                        swallow_lock=True,
+                    )
             persist_execution_state(stats_payload=stats, message=f"copying:{rel_path} ({pct:.0f}%)")
 
         for item in files:
@@ -853,10 +924,30 @@ class Dl302SyncExecutor:
             apply_wash = force_wash and _is_video_filename(orig_file_name)
             wash_pad = (b"\x00" * 16 + os.urandom(16)) if apply_wash else b""
             file_started_mono = time.monotonic()
-            file_milestone: dict[str, Any] = {"bucket": 0, "log_mono": file_started_mono}
+            file_milestone: dict[str, Any] = {"bucket": 0, "log_mono": file_started_mono, "row_mono": file_started_mono}
 
             log.line(f"[开始传输] {rel} ({_fmt_bytes(size)}) · {source.drive_type} → {target.drive_type}")
-            _push_native_event(rel, "syncing", size, 0, "检查目录/秒传预检...", progress_percent=0.0 if size > 0 else None)
+            _push_native_event(
+                full_dst,
+                rel,
+                "syncing",
+                size,
+                0,
+                "检查目录/秒传预检...",
+                progress_percent=0.0 if size > 0 else None,
+                speed_bps=0,
+                elapsed_s=0.0,
+                transfer_mode="probe",
+                stage_label="秒传预检",
+            )
+            self._upsert_single_file_row(
+                execution_id,
+                path=full_dst,
+                status="syncing",
+                size=size,
+                message="检查目录/秒传预检...",
+                swallow_lock=True,
+            )
             try:
                 already_exists = False
                 with acquire_account_write(
@@ -881,7 +972,26 @@ class Dl302SyncExecutor:
                     done_bytes_base += size
                     stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), done_bytes_base)
                     item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="skipped", size=size, done_bytes=size, message="已存在跳过"))
-                    _push_native_event(rel, "skipped", size, size, "已存在跳过")
+                    _push_native_event(
+                        full_dst,
+                        rel,
+                        "skipped",
+                        size,
+                        size,
+                        "已存在跳过",
+                        progress_percent=100.0 if size > 0 else None,
+                        speed_bps=0,
+                        elapsed_s=max(0.0, time.monotonic() - file_started_mono),
+                        transfer_mode="skip",
+                        stage_label="已存在跳过",
+                    )
+                    self._upsert_single_file_row(
+                        execution_id,
+                        path=full_dst,
+                        status="skipped",
+                        size=size,
+                        message="已存在跳过",
+                    )
                     log.line(f"[已存在跳过] {rel} ({_fmt_bytes(size)})")
                     persist_execution_state(stats_payload=stats)
                     continue
@@ -889,6 +999,7 @@ class Dl302SyncExecutor:
                 def _on_upload_progress(
                     uploaded: int,
                     _expected: int,
+                    _dst: str = full_dst,
                     _rel: str = rel,
                     _sz: int = size,
                     _st: float = file_started_mono,
@@ -896,7 +1007,7 @@ class Dl302SyncExecutor:
                 ) -> None:
                     if cancel_checker.is_cancelled():
                         cancel_event.set()
-                    _flush_monotonic_progress(_rel, _sz, uploaded, file_started_mono=_st, milestone_state=_ms, force=False)
+                    _flush_monotonic_progress(_dst, _rel, _sz, uploaded, file_started_mono=_st, milestone_state=_ms, force=False)
 
                 if target.drive_type == "115":
                     open_resps: list[Any] = []
@@ -1071,31 +1182,59 @@ class Dl302SyncExecutor:
                             ok_msg_parts.append("删源失败")
 
                 file_elapsed = max(0.01, time.monotonic() - file_started_mono)
+                is_rapid = bool(size >= 50 * 1024 * 1024 and file_elapsed < 1.5 and not apply_wash)
                 speed_summary = (
                     "秒传完成"
-                    if (size >= 50 * 1024 * 1024 and file_elapsed < 1.5 and not apply_wash)
+                    if is_rapid
                     else f"耗时 {file_elapsed:.1f}s · 均速 {_fmt_speed(size, file_elapsed)}"
                 )
+                avg_speed_bps = int(float(size) / float(file_elapsed)) if (file_elapsed > 0.05 and size > 0) else 0
                 ok_msg = " · ".join(ok_msg_parts + [speed_summary])
                 stats["done_files"] = int(stats.get("done_files", 0)) + 1
                 stats["copied_files"] = int(stats.get("copied_files", 0)) + 1
                 done_bytes_base += size
                 stats["done_bytes"] = max(int(stats.get("done_bytes", 0) or 0), done_bytes_base)
                 item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="done", size=size, done_bytes=size, message=ok_msg))
-                _push_native_event(rel, "success", size, size, ok_msg, progress_percent=100.0)
+                _push_native_event(
+                    full_dst,
+                    rel,
+                    "success",
+                    size,
+                    size,
+                    ok_msg,
+                    progress_percent=100.0,
+                    speed_bps=avg_speed_bps,
+                    elapsed_s=file_elapsed,
+                    transfer_mode="rapid" if is_rapid else "stream",
+                    stage_label="秒传完成" if is_rapid else "传输完成",
+                )
                 log.line(f"[同步完成] {rel} ({_fmt_bytes(size)} · {speed_summary}) [{ok_msg}]")
             except (
                 cloud189_upload.Cloud189UploadCancelled,
                 cloud115_upload.Cloud115UploadCancelled,
                 cloud139_upload.Cloud139UploadCancelled,
             ):
+                if isinstance(stats.get("active_files"), dict):
+                    stats["active_files"].pop(full_dst, None)
+                persist_execution_state(stats_payload=stats)
                 raise SyncCancelled(cancel_checker.message or "cancelled")
             except Exception as item_exc:
                 stats["done_files"] = int(stats.get("done_files", 0)) + 1
                 stats["failed_files"] = int(stats.get("failed_files", 0)) + 1
                 err_txt = str(getattr(item_exc, "message", None) or str(item_exc) or type(item_exc).__name__).strip()
                 item_records.append(SimpleNamespace(path=rel, dst_path=full_dst, status="failed", size=size, done_bytes=0, message=err_txt))
-                _push_native_event(rel, "failed", size, 0, err_txt)
+                _push_native_event(
+                    full_dst,
+                    rel,
+                    "failed",
+                    size,
+                    0,
+                    err_txt,
+                    speed_bps=0,
+                    elapsed_s=max(0.0, time.monotonic() - file_started_mono),
+                    transfer_mode="error",
+                    stage_label="传输失败",
+                )
                 log.line(f"同步失败: {rel} err={err_txt}")
             self._sync_file_rows(execution_id, item_records, active_only=False)
             persist_execution_state(stats_payload=stats)
@@ -1472,7 +1611,7 @@ class Dl302SyncExecutor:
                 return f"{progress_percent:.1f}%"
             if stage_label:
                 return stage_label
-        return str(getattr(item, "last_error", "") or "").strip()
+        return str(getattr(item, "last_error", "") or getattr(item, "message", "") or "").strip()
 
     def _stage_label(self, stage: str) -> str:
         normalized = str(stage or "").strip()
@@ -1508,12 +1647,32 @@ class Dl302SyncExecutor:
         items = stats.get("recent_events")
         if not isinstance(items, list):
             items = []
-        items.append(dict(event or {}))
+        ev = dict(event or {})
+        ev_path = str(ev.get("path") or "").strip()
+        if ev_path:
+            # v2.61.1 FB-2: 同 path 非终态条目原地替换为最新并移至尾部，防止单文件长传刷爆 100 槽挤掉已完成文件
+            items = [
+                it
+                for it in items
+                if not (
+                    isinstance(it, dict)
+                    and str(it.get("path") or "").strip() == ev_path
+                    and str(it.get("status") or "").strip().lower() in ("syncing", "pending", "running")
+                )
+            ]
+        items.append(ev)
         if len(items) > int(limit):
             items = items[-int(limit) :]
         stats["recent_events"] = items
 
     def _emit_progress(self, log: ExecutionLog, stats: dict[str, Any], event: dict[str, Any] | None = None) -> None:
+        raw_active = stats.get("active_files")
+        if isinstance(raw_active, dict):
+            active_list = [dict(v) for v in list(raw_active.values())[:32] if isinstance(v, dict)]
+        elif isinstance(raw_active, list):
+            active_list = [dict(v) for v in raw_active[:32] if isinstance(v, dict)]
+        else:
+            active_list = []
         payload: dict[str, Any] = {
             "execution_id": int(stats.get("execution_id") or 0),
             "total_files": int(stats.get("total_files") or 0),
@@ -1525,6 +1684,7 @@ class Dl302SyncExecutor:
             "total_bytes": int(stats.get("total_bytes") or 0),
             "done_bytes": int(stats.get("done_bytes") or 0),
             "source_deleted_files": int(stats.get("source_deleted_files") or 0),
+            "active_files": active_list,
         }
         if event is not None:
             payload["event"] = dict(event)
@@ -1825,6 +1985,44 @@ class Dl302SyncExecutor:
         stmt = sqlite_insert(SyncExecutionFile).values(**payload)
         return stmt.on_conflict_do_update(index_elements=["sync_execution_id", "path"], set_=set_values)
 
+    def _upsert_single_file_row(
+        self,
+        execution_id: int,
+        *,
+        path: str,
+        status: str,
+        size: int | None = None,
+        message: str | None = None,
+        action: str = "copy",
+        swallow_lock: bool = False,
+    ) -> None:
+        clean_path = str(path or "").strip()
+        if not clean_path or int(execution_id or 0) <= 0:
+            return
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        payload = {
+            "sync_execution_id": int(execution_id),
+            "path": clean_path,
+            "action": str(action or "copy"),
+            "status": str(status or "syncing"),
+            "size": (int(size) if (size is not None and int(size) > 0) else None),
+            "message": (str(message) if message else None),
+            "updated_at": now,
+            "created_at": now,
+        }
+
+        def _write_one(db: Session) -> None:
+            dialect_name = db.get_bind().dialect.name
+            db.execute(self._build_sync_execution_file_upsert_stmt(payload, dialect_name=dialect_name))
+
+        try:
+            self._write_with_session(_write_one)
+        except Exception as exc:
+            if swallow_lock:
+                logger.debug("native sync upsert single file row skipped path=%s err=%s", clean_path, exc)
+                return
+            raise
+
     def _sync_file_rows(self, execution_id: int, items, *, active_only: bool = False) -> None:
         rows: list[dict[str, Any]] = []
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1881,6 +2079,19 @@ class Dl302SyncExecutor:
                     SyncExecutionFile.status.in_(["pending", "syncing"]),
                 )
                 .values(status="aborted", message="aborted", updated_at=datetime.now(timezone.utc).replace(tzinfo=None))
+            )
+        )
+
+    def _mark_inflight_rows_failed(self, execution_id: int, message: str = "failed") -> None:
+        err_msg = str(message or "failed").strip()[:240] or "failed"
+        self._write_with_session(
+            lambda db: db.execute(
+                update(SyncExecutionFile)
+                .where(
+                    SyncExecutionFile.sync_execution_id == int(execution_id),
+                    SyncExecutionFile.status.in_(["pending", "syncing"]),
+                )
+                .values(status="failed", message=err_msg, updated_at=datetime.now(timezone.utc).replace(tzinfo=None))
             )
         )
 

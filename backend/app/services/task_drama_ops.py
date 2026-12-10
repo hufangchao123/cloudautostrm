@@ -1102,7 +1102,7 @@ def flush_pending_quality_wait(
     from app.extensions.runtime.execution_log import ExecutionLog
     from app.extensions.runtime.task_executor import TaskExecutor
     from app.services.background_jobs import background_job_manager
-    from app.services.drama_linked_pipeline import run_drama_linked_pipeline
+    from app.services.drama_linked_pipeline import resolve_drama_linked_account_id, run_drama_linked_pipeline
     from app.services.drama_quality_policy import normalize_quality_state
     from app.services.sync_task_triggers import should_trigger_linked_sync_for_drama_execution
 
@@ -1119,9 +1119,8 @@ def flush_pending_quality_wait(
                 logger.debug("flush_pending_quality_wait parse extra_json failed task_id=%s: %s", task_id, exc)
         q_state = normalize_quality_state(raw_extra.get("quality_state"))
         pending_before = len(q_state.get("pending_episodes") or {})
-        is_drama = str(getattr(task, "task_type", "") or "") == "drama"
-        drama_uid = str(getattr(task, "task_uid", "") or "").strip()
-        task_account_name = str(getattr(task, "account_name", "") or "").strip()
+        is_drama = str(getattr(task, "task_type", "") or "").strip().lower() in ("drama", "generic", "")
+        drama_uid = str(getattr(task, "task_uid", "") or "").strip() or f"task-{int(task_id)}"
         task_savepath = str(getattr(task, "savepath", "") or "").strip()
         db.expunge(task)
 
@@ -1143,9 +1142,6 @@ def flush_pending_quality_wait(
 
     remaining_pending = 0
     linked_account_id: int | None = None
-    resolved_account_name = task_account_name or str(
-        getattr(getattr(execution, "_runtime_adapter", None), "account_name", "") or ""
-    ).strip()
     resolved_savepath = task_savepath or str(
         (getattr(execution, "_runtime_task_data", None) or {}).get("savepath") or ""
     ).strip()
@@ -1162,11 +1158,12 @@ def flush_pending_quality_wait(
                     remaining_pending = len(normalize_quality_state(parsed2.get("quality_state")).get("pending_episodes") or {})
             except (TypeError, ValueError) as exc:
                 logger.debug("flush_pending_quality_wait parse updated extra_json failed task_id=%s: %s", task_id, exc)
-        if should_link and resolved_account_name:
-            found_acc_id = db.execute(
-                select(DriveAccount.id).where(DriveAccount.name == resolved_account_name)
-            ).scalars().first()
-            linked_account_id = int(found_acc_id) if found_acc_id else None
+        if should_link:
+            linked_account_id = resolve_drama_linked_account_id(
+                db,
+                task=fresh if fresh is not None else task,
+                execution=execution,
+            )
         actor_uid = getattr(actor_user, "id", None)
         audit.write_audit_log(
             db,
@@ -1214,6 +1211,8 @@ def flush_pending_quality_wait(
             )
         else:
             msg = f"已绕过等待窗口执行转存（原挂起 {pending_before} 项，剩余挂起 {remaining_pending} 项）"
+        if linked_triggered:
+            msg = f"{msg}；已加入目录缓存刷新、STRM 与媒体库刷新队列"
     elif exec_status == "skipped":
         msg = f"绕过等待窗口执行被跳过：{exec_msg or '不满足任务运行条件'}"
     else:

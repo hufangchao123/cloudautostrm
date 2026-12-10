@@ -180,6 +180,14 @@ const {
           </div>
         </div>
 
+        <p
+          v-if="target.type === 'emby' || target.type === 'jellyfin'"
+          class="rounded-md border border-[hsl(var(--border)/0.65)] bg-[hsl(var(--muted)/0.3)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]"
+        >
+          <strong class="font-medium text-[hsl(var(--foreground))]">「改写 PlaybackInfo」说明：</strong>
+          开启后既可保持 <code class="rounded bg-[hsl(var(--background))] px-1">.strm</code> 内网地址不变并走 302 直连网盘 CDN，也会自动将客户端「媒体信息」中的 <code class="rounded bg-[hsl(var(--background))] px-1">Path</code> 脱敏为纯相对路径以隐藏内网 IP 与防盗链 <code class="rounded bg-[hsl(var(--background))] px-1">?token=</code>（不含 IP 属正常安全保护）。
+        </p>
+
         <div v-if="target.type === 'emby' || target.type === 'jellyfin'" class="space-y-2.5 pt-1">
           <div>
             <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">
@@ -198,17 +206,17 @@ const {
           </div>
           <div>
             <label class="mb-1 block text-xs text-[hsl(var(--muted-foreground))]">
-              STRM 容器路径映射（可选，每行一条 <code class="rounded bg-[hsl(var(--muted))] px-1">Emby路径 => 本容器路径</code>）
+              STRM 容器路径映射（可选，默认全自动自适应，通常留空即可）
             </label>
             <textarea
               v-model="target.strm_path_map"
               rows="2"
               :disabled="!canWrite"
-              placeholder="/media/strm => /strm"
+              placeholder="默认留空自动识别（如仅特殊多库同名冲突需手填，每行一条：Emby路径 => 本容器路径）"
               class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 py-1.5 font-mono text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))] disabled:opacity-50"
             />
             <p class="mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-              大多数情况可留空（Emby 返回已展开的 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 链接，或路径包含 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm/</code> 时均会自动识别）；仅当播放未命中 302 劫持且 Emby 挂载目录名不含 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm/</code> 时再按前缀映射。
+              默认留空即可开箱即用：反代会自动按最长后缀匹配本容器 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 目录（兼容 Emby 多挂任意父目录层级或直接挂单盘子目录），并在首次命中后缓存前缀；即使手填路径偏了一层也会自动回退匹配。仅在多网盘存在同名镜像路径冲突时按需手填。
             </p>
           </div>
         </div>

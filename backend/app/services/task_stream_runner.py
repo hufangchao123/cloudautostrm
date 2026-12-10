@@ -30,7 +30,7 @@ from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.schemas.task import TaskCreateIn, TaskExecutionOut
 from app.services import audit
-from app.services.drama_linked_pipeline import run_drama_linked_pipeline
+from app.services.drama_linked_pipeline import resolve_drama_linked_account_id, run_drama_linked_pipeline
 from app.services.drama_update_progress import maybe_auto_delete_completed_drama_task
 from app.services.notifications.sender import send_runtime_async
 from app.services.notifications.task_notify import (
@@ -126,20 +126,16 @@ def _extract_linked_context(
     bind: Any = None,
     session_factory: Callable[[], Any] | None = None,
 ) -> tuple[str, int | None, str, list[str]]:
-    drama_uid = str(getattr(task, "task_uid", "") or "").strip()
-    account_name = str(getattr(task, "account_name", "") or "").strip() or str(
-        getattr(getattr(execution, "_runtime_adapter", None), "account_name", "") or ""
-    ).strip()
+    tid_val = int(getattr(task, "id", 0) or 0)
+    drama_uid = str(getattr(task, "task_uid", "") or "").strip() or (f"task-{tid_val}" if tid_val > 0 else "")
     savepath = str(getattr(task, "savepath", "") or "").strip() or str(
         (getattr(execution, "_runtime_task_data", None) or {}).get("savepath") or ""
     ).strip()
     tree = getattr(execution, "_runtime_tree", None)
     changed_dirs = getattr(tree, "_changed_relative_dirs", None) if tree is not None else None
     changed_relative_dirs = changed_dirs if isinstance(changed_dirs, list) else []
-    account_id = None
-    if account_name:
-        with _open_short_session(bind=bind, session_factory=session_factory) as tdb:
-            account_id = tdb.execute(select(DriveAccount.id).where(DriveAccount.name == account_name)).scalars().first()
+    with _open_short_session(bind=bind, session_factory=session_factory) as tdb:
+        account_id = resolve_drama_linked_account_id(tdb, task=task, execution=execution)
     return drama_uid, (int(account_id) if account_id else None), savepath, changed_relative_dirs
 
 

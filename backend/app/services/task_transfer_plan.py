@@ -365,6 +365,7 @@ def plan_drama_task_transfer(
     stoken = ((token_resp.get("data") or {}).get("stoken")) or ""
     if not stoken:
         raise bad_request("TASK_SHARE_TOKEN_FAILED", str(token_resp.get("message") or "获取分享凭证失败，链接可能已失效"))
+    share_title_hint = str(((token_resp.get("data") or {}).get("title")) or "").strip()
 
     risk_counter = [0]
     share_files = _collect_share_files_readonly(
@@ -446,8 +447,22 @@ def plan_drama_task_transfer(
             if _idx_tmp.all_episodes:
                 tp_tmdb_season_index = _idx_tmp
 
+    clean_share_title_hint = str(share_title_hint or "").replace("\\", "/").replace("/", " ").strip()
     for f in share_files:
         name = f["name"]
+        rel_dir_only = posixpath.dirname(str(f.get("rel_path") or "")).strip("/")
+        if clean_share_title_hint:
+            if not rel_dir_only:
+                rel_dir_hint = clean_share_title_hint
+            else:
+                first_seg = rel_dir_only.split("/", 1)[0].strip()
+                rel_dir_hint = (
+                    rel_dir_only
+                    if first_seg.lower() == clean_share_title_hint.lower()
+                    else f"{clean_share_title_hint}/{rel_dir_only}"
+                )
+        else:
+            rel_dir_hint = rel_dir_only
         size = int(f["size"] or 0)
         total_share_bytes += size
         if compiled_pat and not compiled_pat.search(name):
@@ -536,6 +551,8 @@ def plan_drama_task_transfer(
                     ep_key=ep_key,
                     media_type=task_media_type,
                     taskname=taskname_str,
+                    parent_path=rel_dir_hint or None,
+                    context_hint=taskname_str or None,
                     mutate_state=False,
                 )
                 if q_dec.action in ("skip_cam_blocked", "skip_oversize", "skip_dv_excluded"):
@@ -614,6 +631,8 @@ def plan_drama_task_transfer(
                 force_bypass_quality_wait=force_bypass_quality_wait,
                 media_type=task_media_type,
                 taskname=taskname_str,
+                parent_path=rel_dir_hint or None,
+                context_hint=taskname_str or None,
                 mutate_state=False,
             )
             if q_dec.action in ("skip_cam_blocked", "skip_oversize", "skip_dv_excluded"):

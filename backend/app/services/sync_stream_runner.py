@@ -45,12 +45,36 @@ def _parse_stats(exe: Any) -> dict[str, Any]:
         return {}
     if not isinstance(s, dict):
         return {}
+    exe_status = str(getattr(exe, "status", "") or "").strip().lower()
+    raw_active = s.get("active_files")
+    if exe_status and exe_status not in ("running", "pending"):
+        active_list: list[dict[str, Any]] = []
+    elif isinstance(raw_active, dict):
+        active_list = [dict(v) for v in list(raw_active.values())[:32] if isinstance(v, dict)]
+    elif isinstance(raw_active, list):
+        active_list = [dict(v) for v in raw_active[:32] if isinstance(v, dict)]
+    else:
+        active_list = []
+    raw_recent = s.get("recent_events")
+    recent_list = (
+        [dict(v) for v in raw_recent[-100:] if isinstance(v, dict)]
+        if isinstance(raw_recent, list)
+        else []
+    )
+    copied_files = int(s.get("copied_files", 0) or 0)
     return {
-        "total_files": s.get("total_files", 0),
-        "done_files": s.get("done_files", 0),
-        "success_files": s.get("success_files", s.get("copied_files", 0)),
-        "skipped_files": s.get("skipped_files", 0),
-        "failed_files": s.get("failed_files", 0),
+        "total_files": int(s.get("total_files", 0) or 0),
+        "done_files": int(s.get("done_files", 0) or 0),
+        "copied_files": copied_files,
+        "deleted_files": int(s.get("deleted_files", 0) or 0),
+        "skipped_files": int(s.get("skipped_files", 0) or 0),
+        "failed_files": int(s.get("failed_files", 0) or 0),
+        "success_files": int(s.get("success_files", copied_files) or 0),
+        "total_bytes": int(s.get("total_bytes", 0) or 0),
+        "done_bytes": int(s.get("done_bytes", 0) or 0),
+        "source_deleted_files": int(s.get("source_deleted_files", 0) or 0),
+        "active_files": active_list,
+        "recent_events": recent_list,
     }
 
 
@@ -136,8 +160,11 @@ def stream_sync_task_log(
 
         last_log_len = 0
         last_log_version: int | None = None
+        first_poll = True
         while True:
-            time.sleep(2)
+            if not first_poll:
+                time.sleep(1.5)
+            first_poll = False
             with session_scope(bind=bind, auto_commit=False) as db:
                 exe = db.execute(select(SyncExecution).where(SyncExecution.id == execution_id)).scalars().first()
                 if exe is None:

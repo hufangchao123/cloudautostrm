@@ -2828,10 +2828,9 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         if not pc:
             raise RuntimeError(f"115 未找到文件 pick_code（fid={file_id}）")
 
-        ua = str(user_agent or "").strip() or (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
+        from app.core.playback_contract import DEFAULT_115_DOWNLOAD_UA
+
+        ua = str(user_agent or "").strip() or DEFAULT_115_DOWNLOAD_UA
         def _is_115_risk_or_ratelimit(msg: str, errno_val: Any = None) -> bool:
             low = str(msg or "").lower()
             code_s = str(errno_val or "").strip()

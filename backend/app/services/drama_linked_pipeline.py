@@ -7,8 +7,10 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
+from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.models.drive_account import DriveAccount
 from app.models.sync_execution_file import SyncExecutionFile
@@ -16,6 +18,7 @@ from app.services.dl302_cas import submit_dl302_cas_task_delta
 from app.services.dl302_settings import extract_dl302_cas_base_paths
 from app.services.dl302_strm import rebuild_dl302_strm
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
+from app.services.drive_accounts import account_sort_key
 from app.services.sync_task_triggers import run_linked_sync_tasks_blocking
 
 
@@ -106,6 +109,92 @@ def _pick_cas_base_path(account: DriveAccount | None, target_path: str) -> str:
 def _is_cas_video_path(path: str) -> bool:
     suffix = str(PurePosixPath(str(path or "")).suffix or "").lower()
     return suffix in _CAS_VIDEO_EXTS
+
+
+def _normalize_drive_type_key(raw: Any) -> str:
+    dt = str(raw or "").strip().lower()
+    if dt == "189":
+        return "cloud189"
+    return dt
+
+
+def resolve_drama_linked_account_id(
+    db: Session,
+    *,
+    task: Any,
+    execution: Any,
+) -> int | None:
+    """统一解析追剧后置联动目标账号 ID（runtime_account_id → 账号名按盘型/退化查表 → 网盘默认启用账号回退）。"""
+    task_data = getattr(execution, "_runtime_task_data", None)
+    if not isinstance(task_data, dict):
+        task_data = {}
+    adapter = getattr(execution, "_runtime_adapter", None)
+
+    raw_runtime_id = task_data.get("_runtime_account_id")
+    if raw_runtime_id is not None and not isinstance(raw_runtime_id, bool):
+        try:
+            aid = int(raw_runtime_id)
+            if aid > 0 and db.get(DriveAccount, aid) is not None:
+                return aid
+        except (TypeError, ValueError) as exc:
+            logger.debug("resolve_drama_linked_account_id ignore invalid runtime_account_id=%r: %s", raw_runtime_id, exc)
+
+    resolved_drive_type = (
+        _normalize_drive_type_key(task_data.get("_runtime_drive_type"))
+        or _normalize_drive_type_key(getattr(adapter, "DRIVE_TYPE", None))
+    )
+    if not resolved_drive_type:
+        shareurl = str(getattr(task, "shareurl", "") or task_data.get("shareurl") or "").strip()
+        if shareurl:
+            try:
+                resolved_drive_type = _normalize_drive_type_key(AdapterRegistry.detect_drive_type(shareurl))
+            except Exception as exc:
+                logger.debug("resolve_drama_linked_account_id detect_drive_type skipped: %s", exc)
+
+    resolved_account_name = (
+        str(task_data.get("_runtime_account_name") or "").strip()
+        or str(getattr(task, "account_name", "") or "").strip()
+        or str(getattr(adapter, "account_name", "") or "").strip()
+    )
+    if resolved_account_name:
+        if resolved_drive_type:
+            exact_id = (
+                db.execute(
+                    select(DriveAccount.id).where(
+                        DriveAccount.name == resolved_account_name,
+                        DriveAccount.drive_type == resolved_drive_type,
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if exact_id:
+                return int(exact_id)
+        fallback_name_id = (
+            db.execute(select(DriveAccount.id).where(DriveAccount.name == resolved_account_name))
+            .scalars()
+            .first()
+        )
+        if fallback_name_id:
+            return int(fallback_name_id)
+
+    if resolved_drive_type:
+        enabled_rows = (
+            db.execute(
+                select(DriveAccount).where(
+                    DriveAccount.drive_type == resolved_drive_type,
+                    DriveAccount.enabled.is_(True),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if enabled_rows:
+            enabled_rows.sort(key=account_sort_key)
+            chosen_id = int(getattr(enabled_rows[0], "id", 0) or 0)
+            if chosen_id > 0:
+                return chosen_id
+    return None
 
 
 @dataclass(slots=True)
@@ -390,10 +479,38 @@ def run_cas_strm_stage(
         try:
             strm_result = rebuild_dl302_strm(db, trigger=str(source or "linked_pipeline"), request=None)
             db.commit()
-            log.line(
-                f"OK: mode={str(strm_result.get('mode') if strm_result else '')} "
-                f"files={int(strm_result.get('generated_files') if strm_result else 0)}"
-            )
+            if isinstance(strm_result, dict) and strm_result.get("ok") is False and str(strm_result.get("reason") or "") == "strm_sync_running":
+                from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
+
+                for account_id, payload in sorted(delta_by_account.items(), key=lambda it: it[0]):
+                    dir_paths = sorted(payload.get("dir_paths") or set())
+                    file_paths = sorted(payload.get("file_paths") or set())
+                    changed_paths = (
+                        dir_paths
+                        or ([account_base_path[account_id]] if account_id in account_base_path else [])
+                        or file_paths
+                    )
+                    post_ingest_pipeline.enqueue(
+                        PostIngestRequest(
+                            account_id=int(account_id),
+                            storage_kind="cloud",
+                            changed_paths=changed_paths,
+                            trigger=f"{source}.strm_busy_fallback",
+                            want_strm=True,
+                            want_sidecar=True,
+                            want_nfo=True,
+                            want_media_refresh=True,
+                            want_cas=False,
+                            want_prewarm=True,
+                        )
+                    )
+                logger.info("STRM 锁忙，已安全转入 PostIngestPipeline 串行补跑 STRM 与 Emby 刷新 source=%s", source)
+                log.line("INFO: STRM 锁忙，已安全转入 PostIngestPipeline 串行补跑 STRM 与 Emby 刷新")
+            else:
+                log.line(
+                    f"OK: mode={str(strm_result.get('mode') if strm_result else '')} "
+                    f"files={int(strm_result.get('generated_files') if strm_result else 0)}"
+                )
         except Exception as exc:
             db.rollback()
             msg = str(getattr(exc, "message", None) or str(exc) or type(exc).__name__).strip()

@@ -15,6 +15,7 @@ from treelib import Tree
 from app.core.errors import bad_request
 from app.db.session import SessionLocal
 from app.extensions.runtime.account_manager import DatabaseAccountManager
+from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.runtime.drama_executor import DramaTaskExecutor, SkipTask, evaluate_drama_schedule_skip_reason
 from app.extensions.runtime.execution_log import ExecutionLog
 from app.extensions.runtime.plugin_hooks import PluginHookRunner, plugin_key_from_definition
@@ -1130,20 +1131,60 @@ class TaskExecutor:
                 or ""
             ).strip()
             active_drive_type = str(getattr(active_adapter, "DRIVE_TYPE", "") or "").strip().lower()
+            if active_drive_type == "189":
+                active_drive_type = "cloud189"
+            if not active_drive_type:
+                raw_share = str(task_data.get("shareurl") or "").strip()
+                if raw_share:
+                    detected_dt = str(AdapterRegistry.detect_drive_type(raw_share) or "").strip().lower()
+                    active_drive_type = "cloud189" if detected_dt == "189" else detected_dt
             active_acc_id: int | None = None
-            if active_acc_name:
-                try:
-                    acc_row = self._read_with_session(
-                        lambda db: db.execute(
-                            select(DriveAccount.id, DriveAccount.drive_type).where(DriveAccount.name == active_acc_name)
+
+            def _resolve_runtime_account(db: Session) -> tuple[int | None, str, str]:
+                from app.services.drive_accounts import account_sort_key
+
+                if active_acc_name:
+                    if active_drive_type:
+                        row = db.execute(
+                            select(DriveAccount.id, DriveAccount.name, DriveAccount.drive_type).where(
+                                DriveAccount.name == active_acc_name,
+                                DriveAccount.drive_type == active_drive_type,
+                            )
                         ).first()
+                        if row is not None:
+                            return int(row[0]), str(row[1] or active_acc_name).strip(), str(row[2] or active_drive_type).strip().lower()
+                    row = db.execute(
+                        select(DriveAccount.id, DriveAccount.name, DriveAccount.drive_type).where(
+                            DriveAccount.name == active_acc_name
+                        )
+                    ).first()
+                    if row is not None:
+                        return int(row[0]), str(row[1] or active_acc_name).strip(), str(row[2] or active_drive_type).strip().lower()
+                if active_drive_type:
+                    candidates = (
+                        db.execute(
+                            select(DriveAccount).where(
+                                DriveAccount.drive_type == active_drive_type,
+                                DriveAccount.enabled.is_(True),
+                            )
+                        )
+                        .scalars()
+                        .all()
                     )
-                    if acc_row is not None:
-                        active_acc_id = int(acc_row[0])
-                        if acc_row[1]:
-                            active_drive_type = str(acc_row[1]).strip().lower()
-                except Exception as acc_id_exc:
-                    logger.debug("task_executor resolve runtime account id skipped acc=%s: %s", active_acc_name, acc_id_exc)
+                    if candidates:
+                        candidates.sort(key=account_sort_key)
+                        chosen = candidates[0]
+                        return (
+                            int(chosen.id),
+                            str(chosen.name or active_acc_name).strip(),
+                            str(chosen.drive_type or active_drive_type).strip().lower(),
+                        )
+                return None, active_acc_name, active_drive_type
+
+            try:
+                active_acc_id, active_acc_name, active_drive_type = self._read_with_session(_resolve_runtime_account)
+            except Exception as acc_id_exc:
+                logger.debug("task_executor resolve runtime account id skipped acc=%s: %s", active_acc_name, acc_id_exc)
             task_data["_runtime_account_id"] = active_acc_id
             task_data["_runtime_account_name"] = active_acc_name
             task_data["_runtime_drive_type"] = active_drive_type

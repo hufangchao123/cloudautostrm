@@ -48,7 +48,10 @@ def trigger_linked_sync_tasks_async(task_uids: list[str], *, source: str) -> Non
 def should_trigger_linked_sync_for_drama_execution(execution: object | None) -> bool:
     if execution is None:
         return False
-    if str(getattr(execution, "status", "") or "") != "success":
+    status = str(getattr(execution, "status", "") or "").strip().lower()
+    if status == "partial":
+        return bool(getattr(execution, "_has_new_files", False))
+    if status != "success":
         return False
     # 多链接模式下 tree_summary 是各链接树的合并文本，只要任一链接无新文件就包含
     # “无可转存文件”，文本启发式会误判。优先使用基于 transfer_count 的权威标志。
