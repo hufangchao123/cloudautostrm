@@ -14,7 +14,7 @@ import logging
 import math
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from app.core.net_safety import normalize_account_proxy_url as _core_normalize_account_proxy_url
 from app.core.settings import settings
@@ -143,14 +143,17 @@ DEFAULT_123_DOWNLOAD_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/122.0.0.0 Safari/537.36"
 )
+# v2.61.3 (WP-4.1): 123 云盘默认传输策略单一真相源（内网真 302 + 外网单跳流代防跨城 realc 1010 / Referer 403）
+DEFAULT_PAN123_TRANSPORT = "wan_proxy"
 
 
 def should_proxy_pan123(
     *,
-    transport: str,
+    transport: str = DEFAULT_PAN123_TRANSPORT,
     is_intranet: bool,
     is_head: bool,
     mode_override: str = "",
+    has_account_proxy: bool = False,
 ) -> tuple[bool, str]:
     """判定 123 云盘播放请求是否切服务端单跳流代（纯函数，全三入口复用）。"""
     if is_head:
@@ -160,11 +163,11 @@ def should_proxy_pan123(
         return False, ""
     if mo == "proxy":
         return True, "pan123-query-mode-proxy"
-    tr = str(transport or "redirect").strip().lower()
+    tr = str(transport or DEFAULT_PAN123_TRANSPORT).strip().lower()
     if tr == "proxy":
         return True, "pan123-config-proxy"
-    if tr == "wan_proxy" and not is_intranet:
-        return True, "pan123-wan-proxy"
+    if tr == "wan_proxy" and (not is_intranet or has_account_proxy):
+        return True, "pan123-account-proxy" if (is_intranet and has_account_proxy) else "pan123-wan-proxy"
     return False, ""
 
 
@@ -202,6 +205,74 @@ def ensure_upstream_playback_headers(
             eff_ua = str(user_agent or "").strip() or DEFAULT_123_DOWNLOAD_UA
             out.append(("User-Agent", eff_ua))
     return tuple(out)
+
+
+# v2.61.3 (PB-06 / INV-15): 显式同厂商 CDN 信任域族（严格按完全匹配或 .suffix 判定，严禁裸 substring 匹配）
+_SAME_VENDOR_CDN_FAMILIES: tuple[tuple[str, ...], ...] = (
+    ("123pan.cn", "123pan.com", "123295.com", "cjjd19.com", "123684.com", "123865.com", "123912.com", "123592.com", "123242.com"),
+    ("quark.cn",),
+    ("uc.cn",),
+    ("115.com", "115cdn.net"),
+    ("aliyundrive.com", "alipan.com"),
+    ("cloud.189.cn", "189.cn", "ctfile.com", "ctyunxs.cn"),
+    ("139.com", "mcloud.139.com"),
+)
+
+
+def _normalized_origin_and_host(url: str) -> tuple[str, str]:
+    parsed = urlsplit(str(url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not scheme or not host:
+        return "", ""
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    eff_port = port if port is not None else default_port
+    origin = f"{scheme}://{host}:{eff_port}" if eff_port is not None else f"{scheme}://{host}"
+    return origin, host
+
+
+def _host_matches_suffixes(host: str, suffixes: tuple[str, ...]) -> bool:
+    if not host:
+        return False
+    for sfx in suffixes:
+        if host == sfx or host.endswith("." + sfx):
+            return True
+    return False
+
+
+def _is_same_vendor_cdn_host(host_a: str, host_b: str) -> bool:
+    if not host_a or not host_b:
+        return False
+    for family in _SAME_VENDOR_CDN_FAMILIES:
+        if _host_matches_suffixes(host_a, family) and _host_matches_suffixes(host_b, family):
+            return True
+    return False
+
+
+def strip_cross_origin_redirect_headers(
+    headers: dict[str, str],
+    initial_url: str,
+    next_url: str,
+) -> dict[str, str]:
+    """跨源重定向精准保头策略（INV-15）：
+    - 同源（scheme+host+port 一致）：全保留；
+    - 跨源：永远无条件剥离 Authorization；
+      - 仅当 initial_url 与 next_url 属于同一显式同厂商 CDN 信任域族时保留 Referer/Cookie；
+      - 跨到任意非同族外部域或仿冒域名时同时剥离 Authorization/Cookie/Referer。
+    """
+    out = dict(headers or {})
+    init_origin, init_host = _normalized_origin_and_host(initial_url)
+    next_origin, next_host = _normalized_origin_and_host(next_url)
+    if init_origin and next_origin and init_origin == next_origin:
+        return out
+    if init_host and next_host and _is_same_vendor_cdn_host(init_host, next_host):
+        return {k: v for k, v in out.items() if str(k).lower() != "authorization"}
+    sensitive = {"authorization", "cookie", "referer"}
+    return {k: v for k, v in out.items() if str(k).lower() not in sensitive}
 
 
 _URL_SCRUB_RE = re.compile(r"(?:https?|socks(?:4a?|5h?))://\S+", re.IGNORECASE)

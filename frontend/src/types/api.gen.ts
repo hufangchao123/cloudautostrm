@@ -11128,7 +11128,7 @@ export interface components {
             intranet_cidrs?: string[];
             /**
              * Pan123 Transport
-             * @default redirect
+             * @default wan_proxy
              * @enum {string}
              */
             pan123_transport: "redirect" | "proxy" | "wan_proxy";

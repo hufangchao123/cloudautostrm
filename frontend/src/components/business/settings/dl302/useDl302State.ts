@@ -663,7 +663,7 @@ export function useDl302State(props: Dl302SectionProps) {
     dl2_prefer_cached_account: true,
     quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
     quark_intranet_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
-    pan123_transport: 'redirect' as 'redirect' | 'proxy' | 'wan_proxy',
+    pan123_transport: 'wan_proxy' as 'redirect' | 'proxy' | 'wan_proxy',
     quark_play_mode: 'download' as 'all_streaming' | 'wan_streaming' | 'download',
     quark_wan_streaming_enabled: false,
     quark_lan_default_quality: '4k' as '4k' | 'super' | 'high' | 'low',
@@ -1113,9 +1113,9 @@ export function useDl302State(props: Dl302SectionProps) {
         ? data.quark_intranet_transport
         : 'auto'
     form.pan123_transport =
-      data.pan123_transport === 'proxy' || data.pan123_transport === 'wan_proxy'
+      data.pan123_transport === 'redirect' || data.pan123_transport === 'proxy' || data.pan123_transport === 'wan_proxy'
         ? data.pan123_transport
-        : 'redirect'
+        : 'wan_proxy'
     form.quark_wan_streaming_enabled = Boolean(data.quark_wan_streaming_enabled)
     form.quark_play_mode =
       data.quark_play_mode === 'all_streaming' || data.quark_play_mode === 'wan_streaming' || data.quark_play_mode === 'download'

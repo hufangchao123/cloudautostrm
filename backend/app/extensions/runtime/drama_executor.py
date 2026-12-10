@@ -109,7 +109,7 @@ def evaluate_drama_schedule_skip_reason(task_data: dict[str, Any], *, line: Call
             line(text)
 
     extra = task_data.get("extra") or {}
-    allow_once = bool(extra.get("allow_once"))
+    allow_once = bool(extra.get("allow_once")) or bool(task_data.get("force_bypass_quality_wait"))
     runweek_mode = str(extra.get("runweek_mode") or "manual").strip().lower()
     runweek = extra.get("runweek") or []
     enddate = _parse_enddate(task_data.get("enddate"))

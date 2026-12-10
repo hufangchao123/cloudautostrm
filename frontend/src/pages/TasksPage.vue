@@ -39,6 +39,12 @@ import { useTasksQuery, useTaskSchedulerSettingQuery } from '@/hooks/queries/tas
 import { useSaveRuleConfigQuery } from '@/hooks/queries/settings'
 import { patchSaveRuleConfig } from '@/api/systemSettings'
 import {
+  TASKS_SORT_MODE_KEY,
+  readInitialTaskSortMode,
+  sortDramaTasks,
+  type TaskSortMode,
+} from '@/utils/taskSort'
+import {
   useDeleteTaskMutation,
   useSetTaskStatusMutation,
   useRepairBannedMutation,
@@ -169,18 +175,7 @@ function setViewMode(mode: 'card' | 'list') {
   }
 }
 
-const TASKS_SORT_MODE_KEY = 'cloudautostrm_tasks_sort_mode_v1'
-type TaskSortMode = 'recent' | 'broken_first' | 'name' | 'created'
-function readInitialSortMode(): TaskSortMode {
-  try {
-    const v = localStorage.getItem(TASKS_SORT_MODE_KEY) as TaskSortMode | null
-    if (v && ['recent', 'broken_first', 'name', 'created'].includes(v)) return v
-  } catch {
-    // ignore
-  }
-  return 'recent'
-}
-const sortMode = ref<TaskSortMode>(readInitialSortMode())
+const sortMode = ref<TaskSortMode>(readInitialTaskSortMode())
 function setSortMode(mode: TaskSortMode) {
   sortMode.value = mode
   try {
@@ -398,7 +393,6 @@ function getTaskCategory(t: TaskItem): TaskCategory {
   return 'active'
 }
 
-const CATEGORY_ORDER: Record<TaskCategory, number> = { active: 0, ended: 1, disabled: 2 }
 const CATEGORY_LABELS: Record<TaskCategory, string> = { active: '进行中', ended: '已完结', disabled: '已禁用' }
 
 const taskAccountMap = computed(() => {
@@ -485,23 +479,7 @@ const filteredTasks = computed(() => {
       || (selectedAccountName.value === UNASSIGNED_ACCOUNT ? !resolved.accountName : resolved.accountName === selectedAccountName.value)
     return matchesKeyword && matchesDriveType && matchesAccount
   })
-  const lastActivityTs = (t: TaskItem) => {
-    const execTs = t.executions?.[0]?.started_at ? Date.parse(t.executions[0].started_at) : 0
-    const updTs = t.updated_at ? Date.parse(t.updated_at) : 0
-    return Math.max(Number.isFinite(execTs) ? execTs : 0, Number.isFinite(updTs) ? updTs : 0, t.id)
-  }
-  return filtered.sort((a, b) => {
-    if (sortMode.value === 'broken_first') {
-      const ba = a.shareurl_ban ? 0 : 1
-      const bb = b.shareurl_ban ? 0 : 1
-      if (ba !== bb) return ba - bb
-    }
-    const catDiff = CATEGORY_ORDER[getTaskCategory(a)] - CATEGORY_ORDER[getTaskCategory(b)]
-    if (catDiff !== 0) return catDiff
-    if (sortMode.value === 'name') return a.taskname.localeCompare(b.taskname, 'zh-CN')
-    if (sortMode.value === 'created') return b.id - a.id
-    return lastActivityTs(b) - lastActivityTs(a)
-  })
+  return sortDramaTasks(filtered, sortMode.value, getTaskCategory)
 })
 
 function clearFilters() {
@@ -865,9 +843,10 @@ async function handleCloneTask(task: TaskItem) {
                   title="切换追剧任务排序方式（自动记忆）"
                   @change="setSortMode(($event.target as HTMLSelectElement).value as TaskSortMode)"
                 >
-                  <option value="recent">最近更新优先</option>
+                  <option value="created">固定 ID（新建在前）</option>
+                  <option value="id_asc">固定 ID（先建在前）</option>
+                  <option value="recent">最近执行优先</option>
                   <option value="broken_first">失效链接置顶</option>
-                  <option value="created">创建时间最新</option>
                   <option value="name">名称 A-Z</option>
                 </select>
                 <Button

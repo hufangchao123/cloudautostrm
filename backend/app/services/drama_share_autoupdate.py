@@ -7,7 +7,7 @@ import random
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -169,15 +169,28 @@ def _load_tmdb_context(db: Session, task: Any) -> _TMDBContext | None:
         return None
     if tmdb_id <= 0:
         return None
-    configured, detail, _update_weekdays, _episode_weekdays, _row = get_tmdb_detail_cached(db, media_type="tv", tmdb_id=tmdb_id)
+    raw_mt = str(getattr(task, "tmdb_media_type", "") or "").strip().lower()
+    eff_mt = "movie" if raw_mt == "movie" else "tv"
+    configured, detail, _update_weekdays, _episode_weekdays, _row = get_tmdb_detail_cached(
+        db,
+        media_type=eff_mt,
+        tmdb_id=tmdb_id,
+    )
     if not configured or not isinstance(detail, dict):
         return None
-    names = _dedupe_preserve_order(
-        [
+    if eff_mt == "movie":
+        raw_names = [
+            str(detail.get("title") or "").strip(),
+            str(detail.get("original_title") or "").strip(),
             str(detail.get("name") or "").strip(),
             str(detail.get("original_name") or "").strip(),
         ]
-    )
+    else:
+        raw_names = [
+            str(detail.get("name") or "").strip(),
+            str(detail.get("original_name") or "").strip(),
+        ]
+    names = _dedupe_preserve_order(raw_names)
     if not names:
         return None
     return _TMDBContext(names=names, detail=detail)
@@ -417,6 +430,17 @@ def evaluate_share_candidate_upgrade(
 
     # 1. 降级硬守卫（allow_downgrade=False 默认开启）
     is_initial_zero_link = cur_files <= 0 and cur_bytes <= 0 and cur_se is None
+    # v2.61.3 (WP-2.2): 115 单集多链合法单集增量更新判定（严格 new_se > cur_se + >=150 MiB + 单集体积/分辨率护栏）
+    is_single_ep_increment = bool(
+        not is_initial_zero_link
+        and new_files == 1
+        and new_se is not None
+        and cur_se is not None
+        and new_se > cur_se
+        and (new_bytes == 0 or new_bytes >= 150 * 1024 * 1024)
+        and (cur_single <= 0 or new_single <= 0 or new_single >= cur_single * 0.8 or new_res > cur_res)
+        and not (cur_res >= 3 and new_res >= 0 and new_res != 1 and new_res < cur_res)
+    )
     if not allow_downgrade:
         # R2-121 (v2.22): 仅当任务尚无主链（零链接首次搜源）时启用绝对质量门槛（min_files>=10 或 min_bytes>=5 GiB，配置可调），低于则转 needs_manual 不自动采纳
         if is_initial_zero_link:
@@ -453,15 +477,16 @@ def evaluate_share_candidate_upgrade(
                     f"（files={new_files} < {effective_min_files} 且 bytes={new_bytes} < {min_bytes}，请人工确认）"
                 )
                 return False, "needs_manual", diff
-        if cur_files > 0 and new_files > 0 and new_files < cur_files * 0.5:
-            diff["reason"] = f"skip_downgrade: 文件数大幅缩水（{new_files} < {cur_files} * 0.5）"
-            return False, "skip_downgrade", diff
-        if cur_bytes > 0 and new_bytes > 0 and new_bytes < cur_bytes * 0.5:
-            diff["reason"] = f"skip_downgrade: 总容量大幅缩水（{new_bytes} < {cur_bytes} * 0.5）"
-            return False, "skip_downgrade", diff
-        if cur_files > 0 and new_files > 0 and new_files < cur_files:
-            diff["reason"] = f"skip_downgrade: 覆盖集数低于当前主链（{new_files} < {cur_files}）"
-            return False, "skip_downgrade", diff
+        if not is_single_ep_increment:
+            if cur_files > 0 and new_files > 0 and new_files < cur_files * 0.5:
+                diff["reason"] = f"skip_downgrade: 文件数大幅缩水（{new_files} < {cur_files} * 0.5）"
+                return False, "skip_downgrade", diff
+            if cur_bytes > 0 and new_bytes > 0 and new_bytes < cur_bytes * 0.5:
+                diff["reason"] = f"skip_downgrade: 总容量大幅缩水（{new_bytes} < {cur_bytes} * 0.5）"
+                return False, "skip_downgrade", diff
+            if cur_files > 0 and new_files > 0 and new_files < cur_files:
+                diff["reason"] = f"skip_downgrade: 覆盖集数低于当前主链（{new_files} < {cur_files}）"
+                return False, "skip_downgrade", diff
         if cur_single > 0 and new_single > 0 and new_single < cur_single * 0.8 and new_res <= cur_res:
             diff["reason"] = f"skip_downgrade: 单集容量低于当前 80%（{new_single} < {int(cur_single * 0.8)}）"
             return False, "skip_downgrade", diff
@@ -472,6 +497,9 @@ def evaluate_share_candidate_upgrade(
     # 2. 必须有实质提升（更新集数 / 更多文件 / 更高分辨率且容量达标 / 同档更完整）
     if cur_se is not None and new_se is not None:
         if new_se > cur_se:
+            if is_single_ep_increment:
+                diff["reason"] = f"upgrade_single_episode: {current.get('max_ep')} -> {candidate.get('max_ep')}"
+                return True, "upgrade_single_episode", diff
             diff["reason"] = f"upgrade_episode: {current.get('max_ep')} -> {candidate.get('max_ep')}"
             return True, "upgrade_episode", diff
         if new_se < cur_se:
@@ -494,21 +522,137 @@ def evaluate_share_candidate_upgrade(
     return False, "no_better_candidate", diff
 
 
+def build_pending_episode_share_queue(
+    candidates: list[dict[str, Any]],
+    *,
+    library_existing_episodes: Any = None,
+    baseline_se: tuple[int, int] | None = None,
+    max_items: int = 12,
+    now_utc: datetime | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+    """v2.61.3 (WP-2.2 / INV-17): 多集单文件候选取并集并升序排队列；同轮存在覆盖最新集的全包候选时全包严格优先。
+
+    返回 `(primary_item, pending_queue_items, full_pack_won)`。
+    """
+    existing_se: set[tuple[int, int]] = set()
+    for item in (library_existing_episodes or ()):
+        if isinstance(item, (list, tuple)):
+            if len(item) >= 3 and str(item[0]) == "se":
+                s1, s2 = str(item[1]).strip(), str(item[2]).strip()
+                if s1.isdigit() and s2.isdigit():
+                    existing_se.add((int(s1), int(s2)))
+            elif len(item) == 2:
+                s1, s2 = str(item[0]).strip(), str(item[1]).strip()
+                if s1.isdigit() and s2.isdigit():
+                    existing_se.add((int(s1), int(s2)))
+        elif isinstance(item, str):
+            m = re.search(r"S(\d+)E(\d+)", item, re.I)
+            if m:
+                existing_se.add((int(m.group(1)), int(m.group(2))))
+
+    full_packs: list[dict[str, Any]] = []
+    single_eps: list[dict[str, Any]] = []
+    for cand in (candidates or []):
+        if not isinstance(cand, dict):
+            continue
+        url = str(cand.get("url") or cand.get("shareurl") or "").strip()
+        if not url:
+            continue
+        raw_sn = str(cand.get("season") or "").strip()
+        raw_ep = str(cand.get("episode") or "").strip()
+        if not (raw_sn.isdigit() and raw_ep.isdigit()):
+            continue
+        sn, ep = int(raw_sn), int(raw_ep)
+        if sn <= 0 or ep <= 0:
+            continue
+        files_cnt = int(cand.get("files") or 0)
+        norm = {
+            **cand,
+            "url": url,
+            "season": sn,
+            "episode": ep,
+            "files": files_cnt,
+            "resolution_rank": int(cand.get("resolution_rank") or 1),
+            "bytes": int(cand.get("bytes") or 0),
+            "health_score": int(cand.get("health_score") or 0),
+        }
+        if files_cnt >= 3:
+            full_packs.append(norm)
+        elif files_cnt == 1:
+            single_eps.append(norm)
+
+    max_single_se = max(((c["season"], c["episode"]) for c in single_eps), default=None)
+    if full_packs:
+        best_pack = max(
+            full_packs,
+            key=lambda c: (
+                c["season"],
+                c["episode"],
+                c["resolution_rank"],
+                c["files"],
+                c["bytes"],
+                c["health_score"],
+            ),
+        )
+        if max_single_se is None or (best_pack["season"], best_pack["episode"]) >= max_single_se:
+            return best_pack, [], True
+
+    grouped: dict[tuple[int, int], dict[str, Any]] = {}
+    for c in single_eps:
+        se = (c["season"], c["episode"])
+        if se in existing_se:
+            continue
+        if baseline_se is not None and se <= baseline_se:
+            continue
+        prev = grouped.get(se)
+        rank_cur = (c["resolution_rank"], c["bytes"], c["health_score"])
+        if prev is None or rank_cur > (prev["resolution_rank"], prev["bytes"], prev["health_score"]):
+            grouped[se] = c
+
+    if not grouped:
+        return None, [], False
+
+    cap = max(1, min(12, int(max_items or 12)))
+    ordered = [grouped[k] for k in sorted(grouped.keys())][:cap]
+    primary = ordered[0]
+    if len(ordered) == 1:
+        return primary, [], False
+
+    now_iso = (now_utc or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pending: list[dict[str, Any]] = [
+        {
+            "url": str(item["url"]),
+            "passcode": str(item.get("passcode") or ""),
+            "season": int(item["season"]),
+            "episode": int(item["episode"]),
+            "title": str(item.get("title") or item.get("taskname") or ""),
+            "queued_at": now_iso,
+        }
+        for item in ordered[1:]
+    ]
+    return primary, pending, False
+
+
 def _resolve_candidate(
     *,
     suggestion: dict[str, Any],
     preview: SharePreviewBatchItemOut | None,
     fallback_season: int | None,
     tv_seasons: list[dict[str, Any]] | None = None,
+    media_type: str = "tv",
 ) -> _ResolvedCandidate | None:
     if preview is None or not bool(getattr(preview, "ok", False)):
         return None
     latest = getattr(preview, "latest_video", None)
     title = str(suggestion.get("taskname") or "")
-    title_season, title_episode = _resolve_title_progress(title, tv_seasons=tv_seasons)
-    latest_season, latest_episode = _resolve_current_progress(preview)
-    season = title_season or latest_season or fallback_season
-    episode = title_episode or latest_episode
+    if str(media_type or "").strip().lower() == "movie":
+        season = 1
+        episode = 1
+    else:
+        title_season, title_episode = _resolve_title_progress(title, tv_seasons=tv_seasons)
+        latest_season, latest_episode = _resolve_current_progress(preview)
+        season = title_season or latest_season or fallback_season
+        episode = title_episode or latest_episode
     if season is None or episode is None:
         return None
     size = _pick_int(getattr(latest, "size", None) if latest is not None else None) or 0
@@ -921,6 +1065,7 @@ def resolve_drama_shareurl_update(
     auto_search = _get_auto_search_cfg(task)
     is_generic_auto = bool(auto_search.get("enabled"))
     extra = _task_extra(task)
+    soft_probe_triggered = False
     if respect_toggle and trigger not in {"manual", "scheduled_batch"} and is_generic_auto:
         mode = str(auto_search.get("trigger") or "both").strip().lower()
         has_healthy_url = bool(str(getattr(task, "shareurl", "") or "").strip()) and not bool(
@@ -928,10 +1073,12 @@ def resolve_drama_shareurl_update(
         )
         if mode == "on_missing" and has_healthy_url and not bool(extra.get("auto_update_115_shareurl")):
             return {"checked": False, "updated": False, "reason": "trigger_on_missing_healthy"}
-        if mode == "when_outdated" and has_healthy_url:
-            caught_up, caught_reason = _is_drama_task_caught_up_with_tmdb(db, task)
-            if caught_up:
+        if mode == "when_outdated" and has_healthy_url and not quality_recheck:
+            should_skip_caught, caught_reason, soft_probe_triggered = _evaluate_when_outdated_gate(db, task)
+            if should_skip_caught:
                 return {"checked": False, "updated": False, "reason": caught_reason}
+            if soft_probe_triggered:
+                _record_caught_up_probe_timestamp(task, now_utc=datetime.now(timezone.utc))
     raw_budget = extra.get("search_budget_s")
     if raw_budget is None:
         raw_budget = auto_search.get("search_budget_s")
@@ -1189,6 +1336,7 @@ def resolve_drama_shareurl_update(
     best: _ResolvedCandidate | None = None
     best_key: tuple[int, ...] | None = None
     best_diff: dict[str, Any] | None = None
+    passing_queue_candidates: list[dict[str, Any]] = []
     downgrade_blocked_diffs: list[dict[str, Any]] = []
     content_mismatch_blocked: list[dict[str, Any]] = []
     preview_stats: dict[str, Any] = {
@@ -1209,6 +1357,7 @@ def resolve_drama_shareurl_update(
             preview=preview_map.get(shareurl),
             fallback_season=current_season,
             tv_seasons=tv_seasons if isinstance(tv_seasons, list) else None,
+            media_type=task_media_type,
         )
         if candidate is None:
             preview_stats["skip_unpreviewable"] = int(preview_stats.get("skip_unpreviewable") or 0) + 1
@@ -1310,6 +1459,59 @@ def resolve_drama_shareurl_update(
             best = candidate
             best_key = sort_key
             best_diff = eval_diff
+        passing_queue_candidates.append(
+            {
+                "url": _rewrite_shareurl_with_fid(
+                    candidate.shareurl,
+                    str(getattr(candidate.preview, "resolved_pdir_fid", None) or ""),
+                ),
+                "passcode": "",
+                "season": int(candidate.season),
+                "episode": int(candidate.episode),
+                "title": candidate.taskname,
+                "files": cand_files,
+                "resolution_rank": int(cand_metrics.get("resolution_rank") or 1),
+                "bytes": cand_bytes,
+                "health_score": int(content_check.episode_consistency_score) + cand_drive_rank,
+                "_candidate": candidate,
+                "_diff": eval_diff,
+            }
+        )
+
+    pending_ep_queue_to_save: list[dict[str, Any]] | None = None
+    if best is not None and task_media_type != "movie" and passing_queue_candidates:
+        baseline_se = (
+            (int(current_season), int(current_episode))
+            if (current_season is not None and current_episode is not None)
+            else None
+        )
+        lib_existing_for_q: set[Any] = set()
+        try:
+            from app.services.library_episode_dedup import collect_library_existing_episodes
+
+            lib_existing_for_q = collect_library_existing_episodes(
+                db,
+                account_name=getattr(task, "account_name", None),
+                account_names=preferred_accounts or None,
+                taskname=str(getattr(task, "taskname", "") or ""),
+                tmdb_series_title=(tmdb_context.names[0] if (tmdb_context and tmdb_context.names) else None),
+                tmdb_id=getattr(task, "tmdb_id", None),
+                media_type=task_media_type,
+            )
+        except Exception as lib_q_exc:
+            logger.debug("collect_library_existing_episodes for pending queue skipped: %s", lib_q_exc)
+        q_primary, q_pending, full_pack_won = build_pending_episode_share_queue(
+            passing_queue_candidates,
+            library_existing_episodes=lib_existing_for_q,
+            baseline_se=baseline_se,
+            max_items=12,
+        )
+        if full_pack_won:
+            pending_ep_queue_to_save = []
+        elif q_primary is not None and q_pending:
+            best = q_primary["_candidate"]
+            best_diff = q_primary["_diff"]
+            pending_ep_queue_to_save = q_pending
 
     if best is None:
         if content_mismatch_blocked and not downgrade_blocked_diffs:
@@ -1468,12 +1670,17 @@ def resolve_drama_shareurl_update(
                 switch_diff["savepath_reanchored"] = {"path": reanchored_savepath, "reason": reanchor_reason}
         except Exception as reanchor_exc:
             logger.debug("savepath_reanchor skipped task_id=%s err=%s", getattr(task, "id", None), reanchor_exc)
-    # T4: 将结构化换链 diff 落到 task.extra_json.auto_search.last_switch_diff，支持一键回滚
+    # T4 + v2.61.3 (WP-2.2): 将结构化换链 diff 与单集补存队列落到 task.extra_json
     try:
         updated_extra = _task_extra(task)
         as_cfg = dict(updated_extra.get("auto_search") or {}) if isinstance(updated_extra.get("auto_search"), dict) else {}
         as_cfg["last_switch_diff"] = switch_diff
         updated_extra["auto_search"] = as_cfg
+        if pending_ep_queue_to_save is not None:
+            if pending_ep_queue_to_save:
+                updated_extra["pending_episode_share_queue"] = pending_ep_queue_to_save
+            else:
+                updated_extra.pop("pending_episode_share_queue", None)
         task.extra_json = json.dumps(updated_extra, ensure_ascii=False)
     except Exception as exc:
         logger.debug("保存 last_switch_diff 失败 task_id=%s err=%s", getattr(task, "id", None), exc)
@@ -1779,6 +1986,107 @@ def _is_drama_task_caught_up_with_tmdb(
     return False, str(progress.reason or "behind_or_unknown")
 
 
+def _record_caught_up_probe_timestamp(task: Any, *, now_utc: datetime) -> None:
+    extra = _task_extra(task)
+    extra["last_caught_up_probe_at"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    task.extra_json = json.dumps(extra, ensure_ascii=False)
+
+
+def _evaluate_when_outdated_gate(
+    db: Session,
+    task: Any,
+    *,
+    video_rows: list[tuple[int, str, str]] | None = None,
+    acc_id_by_name: dict[str, int] | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[bool, str, bool]:
+    """v2.61.3 (WP-2.3): when_outdated 双速软门控（Soft-Gate）。
+
+    返回 `(should_skip, reason, is_soft_probe)`：
+    - 严格完结且已集齐（is_ended 且无 next_episode_to_air 且 saved >= total）或电影已入库：硬跳过（0 浪费请求）；
+    - 连载中剧集即便 TMDB 显示已追平：按 `tmdb_lag_probe_hours`（默认 12h）放行慢速保底搜源，
+      冷却期内返回 `(True, f"{caught_reason}_cooldown", False)`，到期返回 `(False, f"{caught_reason}_soft_probe", True)`。
+    """
+    from app.services.drama_update_progress import compute_task_library_progress, load_library_video_cache_rows
+    from app.services.tmdb_cache import get_tmdb_detail_cached
+
+    caught_up, caught_reason = _is_drama_task_caught_up_with_tmdb(
+        db,
+        task,
+        video_rows=video_rows,
+        acc_id_by_name=acc_id_by_name,
+    )
+    if not caught_up:
+        return False, caught_reason, False
+
+    if caught_reason in {"movie_already_saved", "movie_already_transferred"}:
+        return True, caught_reason, False
+
+    extra = _task_extra(task)
+    auto_search = _get_auto_search_cfg(task)
+    try:
+        tmdb_id = int(getattr(task, "tmdb_id", 0) or 0)
+    except (TypeError, ValueError):
+        tmdb_id = 0
+
+    is_strictly_ended_complete = False
+    if tmdb_id > 0:
+        try:
+            configured, detail_obj, _uw, _ew, _row = get_tmdb_detail_cached(db, media_type="tv", tmdb_id=tmdb_id)
+        except Exception as exc:
+            logger.debug("when_outdated gate load tmdb detail skipped task_id=%s err=%s", getattr(task, "id", None), exc)
+            configured, detail_obj = False, None
+        if configured and isinstance(detail_obj, dict):
+            tmdb_status = str(detail_obj.get("status") or "").strip().lower()
+            is_ended = (tmdb_status in {"ended", "canceled"}) or bool(extra.get("ended"))
+            has_next = isinstance(detail_obj.get("next_episode_to_air"), dict)
+            total_eps = int(detail_obj.get("number_of_episodes") or 0)
+            if is_ended and not has_next:
+                if total_eps <= 0:
+                    is_strictly_ended_complete = True
+                else:
+                    vr, am = video_rows, acc_id_by_name
+                    if vr is None or am is None:
+                        vr, am = load_library_video_cache_rows(db)
+                    lib_prog = compute_task_library_progress(
+                        task=task,
+                        tmdb_payload=detail_obj,
+                        extra=extra,
+                        video_rows=vr,
+                        acc_id_by_name=am,
+                    )
+                    saved_eps = int(lib_prog.get("saved_episodes") or 0)
+                    if saved_eps >= total_eps:
+                        is_strictly_ended_complete = True
+                    else:
+                        # 若库缓存为空但快照显示已追平至最后一集（如未建 lsdir_cache 的测试/新装库），以快照为兜底
+                        m_ep = re.search(r"E(\d+)$", caught_reason)
+                        if saved_eps == 0 and m_ep and int(m_ep.group(1)) >= total_eps:
+                            is_strictly_ended_complete = True
+
+    if is_strictly_ended_complete:
+        return True, caught_reason, False
+
+    eff_now = now_utc or datetime.now(timezone.utc)
+    if eff_now.tzinfo is None:
+        eff_now = eff_now.replace(tzinfo=timezone.utc)
+    try:
+        probe_hours = max(1, min(72, int(auto_search.get("tmdb_lag_probe_hours") or 12)))
+    except (TypeError, ValueError):
+        probe_hours = 12
+    last_probe_raw = str(extra.get("last_caught_up_probe_at") or "").strip()
+    if last_probe_raw:
+        try:
+            last_probe_dt = datetime.fromisoformat(last_probe_raw.replace("Z", "+00:00"))
+            if last_probe_dt.tzinfo is None:
+                last_probe_dt = last_probe_dt.replace(tzinfo=timezone.utc)
+            if (eff_now - last_probe_dt) < timedelta(hours=probe_hours):
+                return True, f"{caught_reason}_cooldown", False
+        except ValueError:
+            logger.debug("parse last_caught_up_probe_at skipped: %s", last_probe_raw)
+    return False, f"{caught_reason}_soft_probe", True
+
+
 def _record_auto_search_timestamp(task: Any, *, now_utc: datetime) -> None:
     extra = _task_extra(task)
     auto_cfg = dict(extra.get("auto_search") or {}) if isinstance(extra.get("auto_search"), dict) else {}
@@ -1857,26 +2165,36 @@ def run_auto_search_drama_tasks(db: Session, *, now_utc: datetime | None = None)
                 skipped_cooldown += 1
                 continue
 
+        is_soft_probe = False
         if trigger == "when_outdated" and has_healthy_url:
             if cached_video_rows is None or cached_acc_map is None:
                 cached_video_rows, cached_acc_map = load_library_video_cache_rows(db)
-            caught_up, _reason = _is_drama_task_caught_up_with_tmdb(
-                db,
-                task,
-                video_rows=cached_video_rows,
-                acc_id_by_name=cached_acc_map,
-            )
-            if caught_up and not needs_quality_recheck:
-                skipped_caught_up += 1
-                continue
-            if caught_up and needs_quality_recheck:
-                quality_rechecked += 1
-                logger.info(
-                    "[shareurl_autoupdate] 集数已追平 TMDB 但触发高画质复查 task_id=%s reason=%s hint=%s",
-                    getattr(task, "id", None),
-                    q_recheck_reason,
-                    unavailable_hint,
+            if needs_quality_recheck:
+                caught_up, _reason = _is_drama_task_caught_up_with_tmdb(
+                    db,
+                    task,
+                    video_rows=cached_video_rows,
+                    acc_id_by_name=cached_acc_map,
                 )
+                if caught_up:
+                    quality_rechecked += 1
+                    logger.info(
+                        "[shareurl_autoupdate] 集数已追平 TMDB 但触发高画质复查 task_id=%s reason=%s hint=%s",
+                        getattr(task, "id", None),
+                        q_recheck_reason,
+                        unavailable_hint,
+                    )
+            else:
+                should_skip_caught, _gate_reason, is_soft_probe = _evaluate_when_outdated_gate(
+                    db,
+                    task,
+                    video_rows=cached_video_rows,
+                    acc_id_by_name=cached_acc_map,
+                    now_utc=eff_now,
+                )
+                if should_skip_caught:
+                    skipped_caught_up += 1
+                    continue
 
         checked += 1
         try:
@@ -1888,11 +2206,15 @@ def run_auto_search_drama_tasks(db: Session, *, now_utc: datetime | None = None)
                 quality_recheck=needs_quality_recheck,
             )
             _record_auto_search_timestamp(task, now_utc=eff_now)
+            if is_soft_probe:
+                _record_caught_up_probe_timestamp(task, now_utc=eff_now)
             if res.get("updated"):
                 updated += 1
         except Exception as exc:
             failed += 1
             _record_auto_search_timestamp(task, now_utc=eff_now)
+            if is_soft_probe:
+                _record_caught_up_probe_timestamp(task, now_utc=eff_now)
             logger.warning("追剧任务自动搜源失败 task_id=%s err=%s", getattr(task, "id", None), exc)
     return {
         "checked": checked,

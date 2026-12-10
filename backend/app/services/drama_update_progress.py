@@ -4,7 +4,7 @@ import logging
 import os
 import posixpath
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -20,7 +20,11 @@ from app.services import library_episode_dedup
 logger = logging.getLogger(__name__)
 
 
-_SH_TZ = ZoneInfo("Asia/Shanghai")
+try:
+    _SH_TZ: Any = ZoneInfo("Asia/Shanghai")
+except Exception as _tz_exc:
+    logger.debug("ZoneInfo(Asia/Shanghai) unavailable, fallback UTC+8: %s", _tz_exc)
+    _SH_TZ = timezone(timedelta(hours=8))
 
 
 def _parse_air_date(value: Any) -> date | None:
@@ -44,7 +48,7 @@ def resolve_tmdb_latest_aired_episode(details: dict[str, Any] | None) -> tuple[i
     picked = None
     if isinstance(next_ep, dict):
         ad = _parse_air_date(next_ep.get("air_date"))
-        if ad is not None and ad <= datetime.now().date():
+        if ad is not None and ad <= datetime.now(_SH_TZ).date():
             picked = next_ep
     if picked is None:
         picked = last_ep if isinstance(last_ep, dict) else None
@@ -384,13 +388,13 @@ def compute_task_library_progress(
             "progress_percent": None,
         }
 
-    # 剧集 / 综艺：用 extract_episode_signature 精确统计正片集号与各版本计数
-    main_eps: set[int] = set()
-    all_eps: set[int] = set()
+    # 剧集 / 综艺：用 extract_episode_signature 精确统计 (season, episode) 二元组与各版本计数（v2.61.3 WP-2.4 #5 防多季集号拍平）
+    main_eps: set[tuple[int, int]] = set()
+    all_eps: set[tuple[int, int]] = set()
     variant_keys: dict[str, set[tuple[Any, ...]]] = {}
 
     for fp, fn in matched_files:
-        sig = library_episode_dedup.extract_episode_signature(fn)
+        sig = library_episode_dedup.extract_episode_signature(fn, full_path=fp)
         ep = sig.get("episode")
         sn = int(sig.get("season") or 1)
         period = sig.get("period")
@@ -398,9 +402,10 @@ def compute_task_library_progress(
 
         if ep is not None and int(ep) > 0:
             ep_int = int(ep)
-            all_eps.add(ep_int)
+            se_pair = (sn, ep_int)
+            all_eps.add(se_pair)
             if not ver:
-                main_eps.add(ep_int)
+                main_eps.add(se_pair)
 
         if ver:
             vset = variant_keys.setdefault(ver, set())
@@ -411,29 +416,79 @@ def compute_task_library_progress(
             else:
                 vset.add(("file", fp))
 
-    # 正片集号优先；若所有文件都带版本标签则回退全部集号
-    effective_eps = sorted(main_eps if main_eps else all_eps)
-    saved_eps_count = len(effective_eps)
+    # 正片 (season, ep) 优先；若所有文件都带版本标签则回退全部 (season, ep)
+    effective_se = sorted(main_eps if main_eps else all_eps)
+
+    # 若任务显式限定目标季号，仅统计目标季；否则保留全量 (season, ep) 并按活跃季计算当前季集号列表
+    target_season_raw = ext_cfg.get("target_season")
+    if target_season_raw is None:
+        target_season_raw = ext_cfg.get("season")
+    target_season: int | None = None
+    if isinstance(target_season_raw, (int, float)) and not isinstance(target_season_raw, bool) and int(target_season_raw) > 0:
+        target_season = int(target_season_raw)
+    elif isinstance(target_season_raw, str) and target_season_raw.strip().isdigit() and int(target_season_raw.strip()) > 0:
+        target_season = int(target_season_raw.strip())
+
+    tmdb_latest_season: int | None = None
+    aired_ep = 0
+    if isinstance(tmdb_payload, dict):
+        t_sn, t_ep, _err = resolve_tmdb_latest_aired_episode(tmdb_payload)
+        if t_sn is not None and int(t_sn) > 0:
+            tmdb_latest_season = int(t_sn)
+        if t_ep is not None and int(t_ep) > 0:
+            aired_ep = int(t_ep)
+
+    if target_season is not None:
+        scoped_se = [(sn, ep) for sn, ep in effective_se if sn == target_season]
+        active_season = target_season
+    else:
+        scoped_se = effective_se
+        seasons_present = sorted({sn for sn, _ in effective_se})
+        if tmdb_latest_season is not None:
+            active_season = tmdb_latest_season
+        elif seasons_present:
+            active_season = seasons_present[-1]
+        else:
+            active_season = 1
+
+    saved_by_season: dict[int, list[int]] = {}
+    for sn, ep in scoped_se:
+        saved_by_season.setdefault(sn, []).append(ep)
+    for sn in list(saved_by_season.keys()):
+        saved_by_season[sn] = sorted(set(saved_by_season[sn]))
+
+    saved_eps_count = len(scoped_se)
+    active_season_eps = list(saved_by_season.get(active_season, []))
+    # 单季且未指定不同 TMDB 季时保持历史口径；跨季或目标季存在时严禁把 S01 集号混充 S02
+    if len(saved_by_season) <= 1 and (tmdb_latest_season is None or tmdb_latest_season in saved_by_season):
+        effective_eps = active_season_eps
+    else:
+        effective_eps = active_season_eps
     variant_counts = {k: len(v) for k, v in sorted(variant_keys.items())}
 
-    # 总集数：TMDB 权威 number_of_episodes 优先
+    # 总集数：目标季存在时优先取该季 episode_count，否则取 TMDB 权威 number_of_episodes
     total_eps = 0
     total_source = "unknown"
-    if isinstance(tmdb_payload, dict) and int(tmdb_payload.get("number_of_episodes") or 0) > 0:
-        total_eps = int(tmdb_payload.get("number_of_episodes") or 0)
-        total_source = "tmdb"
-    elif isinstance(ext_cfg.get("total_episodes"), (int, float)) and int(ext_cfg["total_episodes"]) > 0:
+    if isinstance(tmdb_payload, dict):
+        if target_season is not None and isinstance(tmdb_payload.get("seasons"), list):
+            for s_item in tmdb_payload.get("seasons") or []:
+                if isinstance(s_item, dict) and int(s_item.get("season_number") or 0) == target_season:
+                    ep_cnt = int(s_item.get("episode_count") or 0)
+                    if ep_cnt > 0:
+                        total_eps = ep_cnt
+                        total_source = "tmdb_season"
+                        break
+        if total_eps <= 0 and int(tmdb_payload.get("number_of_episodes") or 0) > 0:
+            total_eps = int(tmdb_payload.get("number_of_episodes") or 0)
+            total_source = "tmdb"
+    if total_eps <= 0 and isinstance(ext_cfg.get("total_episodes"), (int, float)) and int(ext_cfg["total_episodes"]) > 0:
         total_eps = int(ext_cfg["total_episodes"])
         total_source = "extra"
 
-    # 缺集明细：[1..max(saved ∪ aired)] - saved_episode_numbers（上限 200）
-    aired_ep = 0
-    if isinstance(tmdb_payload, dict):
-        _sn, t_ep, _err = resolve_tmdb_latest_aired_episode(tmdb_payload)
-        if t_ep is not None and int(t_ep) > 0:
-            aired_ep = int(t_ep)
+    # 缺集明细：按活跃季统计 [1..max(active_saved ∪ active_aired)] - active_saved（上限 200）
+    active_aired_ep = aired_ep if (tmdb_latest_season is None or tmdb_latest_season == active_season) else 0
     saved_max = effective_eps[-1] if effective_eps else 0
-    upper = max(saved_max, aired_ep)
+    upper = max(saved_max, active_aired_ep)
     saved_set = set(effective_eps)
     missing_episodes = [n for n in range(1, min(upper, 2000) + 1) if n not in saved_set][:200] if upper > 0 else []
 
@@ -445,6 +500,9 @@ def compute_task_library_progress(
         "saved_episodes": saved_eps_count,
         "saved_files_count": len(matched_files),
         "saved_episode_numbers": effective_eps,
+        "saved_season_episodes": [[sn, ep] for sn, ep in scoped_se],
+        "saved_by_season": {str(sn): eps for sn, eps in sorted(saved_by_season.items())},
+        "active_season": active_season,
         "missing_episodes": missing_episodes,
         "variant_counts": variant_counts,
         "total_episodes": total_eps,
@@ -457,16 +515,30 @@ def apply_library_fallback(
     progress: DramaUpdateProgressOut,
     *,
     library_episode_numbers: list[int] | None,
+    library_season_episodes: list[tuple[int, int]] | list[list[int]] | None = None,
 ) -> DramaUpdateProgressOut:
     """快照（转存目录）没有集数时，用媒体库缓存的已入库集号补齐进度。
 
-    场景：追剧任务整理完成后转存目录被清空/删除，`task_savepath_snapshots` 抓不到文件，
-    卡片就会显示「未知」。此时用库内缓存的最新集号兜底，reason 说明来源。
+    v2.61.3 (WP-2.4 #5): 传入 library_season_episodes 时严格按 progress.tmdb_season 过滤，
+    严禁把 S01 已存集号误当成 S02 已存集号触发完结误删。
     """
     if progress.available:
         return progress
-    eps = [int(n) for n in (library_episode_numbers or []) if int(n or 0) > 0]
-    if not eps or progress.tmdb_episode is None:
+    if progress.tmdb_episode is None:
+        return progress
+    if library_season_episodes is not None and progress.tmdb_season is not None:
+        target_sn = int(progress.tmdb_season)
+        eps = [
+            int(pair[1])
+            for pair in library_season_episodes
+            if isinstance(pair, (list, tuple))
+            and len(pair) >= 2
+            and int(pair[0] or 0) == target_sn
+            and int(pair[1] or 0) > 0
+        ]
+    else:
+        eps = [int(n) for n in (library_episode_numbers or []) if int(n or 0) > 0]
+    if not eps:
         return progress
     # 综艺「每文件一集」下库内集号会多于 TMDB 已播期数，按已播期数封顶避免显示「已存 E36 / 最新 E12」
     latest_saved = min(max(eps), int(progress.tmdb_episode))
@@ -602,8 +674,13 @@ def evaluate_drama_task_completed(
         if not is_ended:
             return False, f"TMDB 剧集尚未完结（status={tmdb_status or 'unknown'}）"
         progress = build_drama_update_progress(tmdb_details=tmdb_detail, snapshot=snapshot)
-        if not progress.available and saved_ep_nums:
-            progress = apply_library_fallback(progress, library_episode_numbers=saved_ep_nums)
+        saved_se_pairs = lib_prog.get("saved_season_episodes")
+        if not progress.available and (saved_se_pairs or saved_ep_nums):
+            progress = apply_library_fallback(
+                progress,
+                library_episode_numbers=saved_ep_nums,
+                library_season_episodes=saved_se_pairs if isinstance(saved_se_pairs, list) else None,
+            )
         if progress.available and progress.is_latest is True:
             sn = int(progress.saved_season or 1)
             ep = int(progress.saved_episode or 0)

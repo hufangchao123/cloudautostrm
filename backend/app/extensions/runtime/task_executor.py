@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import traceback
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -628,6 +629,154 @@ class TaskExecutor:
                 except Exception:
                     logger.warning("标记可用链接状态失败 task_id=%s url=%s", task_id, url)
 
+        # v2.61.3 (WP-2.2): 消费 115 单集多链补存队列（升序有界 <=6 条/次，跳过已入库与 >7 天过期项，单条异常不死锁队列）
+        extra_for_q = task_data.get("extra") if isinstance(task_data.get("extra"), dict) else {}
+        raw_ep_queue = extra_for_q.get("pending_episode_share_queue")
+        if isinstance(raw_ep_queue, list) and raw_ep_queue:
+            now_q_utc = datetime.now(timezone.utc)
+            expire_cutoff = now_q_utc - timedelta(days=7)
+            valid_queue_items: list[dict[str, Any]] = []
+            for q_it in raw_ep_queue:
+                if not isinstance(q_it, dict):
+                    continue
+                q_url = str(q_it.get("url") or "").strip()
+                if not q_url:
+                    continue
+                q_at_raw = str(q_it.get("queued_at") or "").strip()
+                if q_at_raw:
+                    try:
+                        q_dt = datetime.fromisoformat(q_at_raw.replace("Z", "+00:00"))
+                        if q_dt.tzinfo is None:
+                            q_dt = q_dt.replace(tzinfo=timezone.utc)
+                        if q_dt < expire_cutoff:
+                            continue
+                    except ValueError:
+                        logger.debug("pending_episode_share_queue parse queued_at skipped: %s", q_at_raw)
+                try:
+                    q_sn = max(1, int(q_it.get("season") or 1))
+                    q_ep = max(0, int(q_it.get("episode") or 0))
+                except (TypeError, ValueError):
+                    q_sn, q_ep = 1, 0
+                valid_queue_items.append({**q_it, "url": q_url, "season": q_sn, "episode": q_ep})
+
+            valid_queue_items.sort(key=lambda item: (int(item["season"]), int(item["episode"])))
+            remaining_queue = list(valid_queue_items)
+
+            def _extract_known_se_pairs() -> set[tuple[int, int]]:
+                pairs: set[tuple[int, int]] = set()
+                for key_item in (task_data.get("library_existing_episodes") or ()):
+                    if isinstance(key_item, (list, tuple)):
+                        if len(key_item) >= 3 and str(key_item[0]) == "se":
+                            s1, s2 = str(key_item[1]).strip(), str(key_item[2]).strip()
+                            if s1.isdigit() and s2.isdigit():
+                                pairs.add((int(s1), int(s2)))
+                        elif len(key_item) == 2:
+                            s1, s2 = str(key_item[0]).strip(), str(key_item[1]).strip()
+                            if s1.isdigit() and s2.isdigit():
+                                pairs.add((int(s1), int(s2)))
+                for epk_s in round_saved_ep_keys:
+                    m_se = re.search(r"S(\d+)E(\d+)", str(epk_s or ""), re.I)
+                    if m_se:
+                        pairs.add((int(m_se.group(1)), int(m_se.group(2))))
+                return pairs
+
+            def _persist_pending_queue(new_q: list[dict[str, Any]], *, new_active_url: str = "") -> None:
+                extra_for_q["pending_episode_share_queue"] = list(new_q)
+                if not new_q:
+                    extra_for_q.pop("pending_episode_share_queue", None)
+                if not persist_links or task_id <= 0:
+                    return
+                try:
+                    def _write_q(db: Session) -> None:
+                        t_row = db.get(Task, task_id)
+                        if t_row is None:
+                            return
+                        try:
+                            ex_obj = json.loads(t_row.extra_json) if t_row.extra_json else {}
+                        except (TypeError, ValueError):
+                            ex_obj = {}
+                        if not isinstance(ex_obj, dict):
+                            ex_obj = {}
+                        if new_q:
+                            ex_obj["pending_episode_share_queue"] = list(new_q)
+                        else:
+                            ex_obj.pop("pending_episode_share_queue", None)
+                        t_row.extra_json = json.dumps(ex_obj, ensure_ascii=False)
+                        if new_active_url:
+                            from app.services.task_share_links import replace_active_link
+
+                            replace_active_link(db, t_row, new_active_url, source="auto_search")
+
+                    self._write_with_session(_write_q)
+                except Exception as pq_exc:
+                    logger.warning("持久化单集补存队列失败 task_id=%s err=%s", task_id, pq_exc)
+
+            # 若过期项已被过滤，先落一次清理态
+            if len(remaining_queue) != len(raw_ep_queue):
+                _persist_pending_queue(remaining_queue)
+
+            max_queue_consume = 6
+            consumed_q = 0
+            last_succeeded_queue_url = ""
+            while remaining_queue and consumed_q < max_queue_consume:
+                q_item = remaining_queue.pop(0)
+                consumed_q += 1
+                q_sn = int(q_item["season"])
+                q_ep = int(q_item["episode"])
+                q_url = str(q_item["url"])
+                known_se = _extract_known_se_pairs()
+                if q_ep > 0 and (q_sn, q_ep) in known_se:
+                    log.line(f"SKIP: 单集补存队列 S{q_sn:02d}E{q_ep:02d} 已在媒体库或本轮已存，跳过")
+                    _persist_pending_queue(remaining_queue)
+                    continue
+                log.set_stage("execute_drama")
+                log.section(f"单集队列补存 S{q_sn:02d}E{q_ep:02d} ({consumed_q}/{min(len(valid_queue_items), max_queue_consume)})")
+                log.line(f"链接: {q_url}")
+                task_data["shareurl"] = q_url
+                task_data["startfid"] = ""
+                task_data["quality_saved_ep_keys"] = set(round_saved_ep_keys)
+                try:
+                    q_tree = self._execute_drama_task(adapter, task_data, log)
+                except SkipTask as q_skip:
+                    log.line(f"SKIP: 单集队列 S{q_sn:02d}E{q_ep:02d} 跳过：{q_skip}")
+                    _persist_pending_queue(remaining_queue)
+                    continue
+                except Exception as q_exc:
+                    log.line(f"WARN: 单集队列 S{q_sn:02d}E{q_ep:02d} 失败，继续下一条：{q_exc}")
+                    logger.warning("单集补存队列消费失败 task_id=%s S%02dE%02d url=%s err=%s", task_id, q_sn, q_ep, q_url, q_exc)
+                    _persist_pending_queue(remaining_queue)
+                    continue
+
+                ok_count += 1
+                trees.append(q_tree)
+                last_succeeded_queue_url = q_url
+                if isinstance(getattr(q_tree, "_quality_state", None), dict):
+                    task_data["quality_state"] = getattr(q_tree, "_quality_state")
+                for epk in (getattr(q_tree, "_quality_saved_ep_keys", None) or ()):
+                    epk_str = str(epk or "").strip()
+                    if epk_str:
+                        round_saved_ep_keys.add(epk_str)
+                if q_ep > 0:
+                    round_saved_ep_keys.add(f"S{q_sn:02d}E{q_ep:02d}")
+                q_cnt = int(getattr(q_tree, "_transfer_count", 0) or 0)
+                transfer_total += q_cnt
+                for item_dir in (getattr(q_tree, "_changed_relative_dirs", None) or []):
+                    if item_dir not in changed_dirs:
+                        changed_dirs.append(item_dir)
+                q_hist = getattr(q_tree, "_transferred_history_entries", None)
+                if isinstance(q_hist, list):
+                    history_entries.extend(q_hist)
+                summaries.append(f"【队列 S{q_sn:02d}E{q_ep:02d}】{q_url}\n{str(q_tree)}")
+                log.line(f"OK: 单集队列 S{q_sn:02d}E{q_ep:02d} 完成（新增 {q_cnt} 个文件）")
+                _persist_pending_queue(remaining_queue, new_active_url=last_succeeded_queue_url)
+
+            if last_succeeded_queue_url:
+                task_data["shareurl"] = last_succeeded_queue_url
+                try:
+                    task.shareurl = last_succeeded_queue_url
+                except Exception as set_exc:
+                    logger.debug("sync in-memory task.shareurl skipped: %s", set_exc)
+
         # 在 not trees 提前抛异常之前先落存，使「全部链接失败」的执行也能带上失效链接明细
         setattr(task, "_runtime_invalid_links", newly_invalid_links)
         setattr(task, "_runtime_link_total", total)
@@ -987,6 +1136,51 @@ class TaskExecutor:
         raw_skip_unmatched = extra_cfg.get("tmdb_season_skip_unmatched")
         task_data["tmdb_season_skip_unmatched"] = raw_skip_unmatched if isinstance(raw_skip_unmatched, bool) else False
 
+        # v2.61.3 (WP-2.4 #1): 合并短会话预加载本地 TMDBMediaCache（tmdb_series_title + genres）与全局画质策略，
+        # 确保在 collect_library_existing_episodes（判重）与洗版之前即已具备标准剧名，彻底修复带后缀任务名判重/洗版失效
+        preloaded_quality_policy: dict[str, Any] | None = None
+        preloaded_tmdb_genres: Any = None
+        try:
+            from app.models.tmdb_media_cache import TMDBMediaCache
+            from app.services.system_settings import get_drama_quality_policy
+
+            def _preload_tmdb_and_quality(rdb: Session) -> tuple[dict[str, Any], Any, str | None]:
+                g_pol = get_drama_quality_policy(rdb)
+                genres_val = None
+                series_title: str | None = None
+                tid_q = int(task_data.get("tmdb_id") or 0)
+                mt_q = str(task_data.get("tmdb_media_type") or "").strip().lower()
+                if tid_q > 0 and mt_q in ("tv", "movie"):
+                    raw_tp = (
+                        rdb.execute(
+                            select(TMDBMediaCache.payload_json)
+                            .where(TMDBMediaCache.media_type == mt_q, TMDBMediaCache.tmdb_id == tid_q)
+                            .order_by(TMDBMediaCache.updated_at.desc())
+                            .limit(1)
+                        )
+                        .scalars()
+                        .first()
+                    )
+                    if raw_tp:
+                        try:
+                            parsed_tp = json.loads(raw_tp)
+                            if isinstance(parsed_tp, dict):
+                                genres_val = parsed_tp.get("genres")
+                                raw_t = parsed_tp.get("name") if mt_q == "tv" else parsed_tp.get("title")
+                                if raw_t and str(raw_t).strip():
+                                    series_title = str(raw_t).strip()
+                        except (TypeError, ValueError) as tp_exc:
+                            logger.debug("task_executor preload tmdb cache parse skipped: %s", tp_exc)
+                return g_pol, genres_val, series_title
+
+            preloaded_quality_policy, preloaded_tmdb_genres, preloaded_title = self._read_with_session(
+                _preload_tmdb_and_quality
+            )
+            if preloaded_title:
+                task_data["tmdb_series_title"] = preloaded_title
+        except Exception as preload_exc:
+            logger.debug("task_executor preload tmdb/quality inputs skipped: %s", preload_exc)
+
         # F-078 + v2.40.0: 收集目标媒体库（含任务多账号优先级全部账号）已入库的集/期签名，避免换盘/重命名后重复转存
         if extra_cfg.get("dedup_library_episodes", True) is not False:
             try:
@@ -1014,38 +1208,17 @@ class TaskExecutor:
         else:
             task_data["library_existing_episodes"] = set()
 
-        # v2.59.0 Stage 1: 解析三层继承画质策略并装载 quality_state（零外网 I/O）
+        # v2.59.0 Stage 1: 解析三层继承画质策略并装载 quality_state（复用上方零外网预加载结果）
         try:
-            from app.models.tmdb_media_cache import TMDBMediaCache
             from app.services.drama_quality_policy import normalize_quality_state, resolve_effective_quality_policy
             from app.services.system_settings import get_drama_quality_policy
 
-            def _load_quality_inputs(rdb: Session) -> tuple[dict[str, Any], Any]:
-                g_pol = get_drama_quality_policy(rdb)
-                genres_val = None
-                tid_q = int(task_data.get("tmdb_id") or 0)
-                mt_q = str(task_data.get("tmdb_media_type") or "").strip().lower()
-                if tid_q > 0 and mt_q in ("tv", "movie"):
-                    raw_tp = (
-                        rdb.execute(
-                            select(TMDBMediaCache.payload_json)
-                            .where(TMDBMediaCache.media_type == mt_q, TMDBMediaCache.tmdb_id == tid_q)
-                            .order_by(TMDBMediaCache.updated_at.desc())
-                            .limit(1)
-                        )
-                        .scalars()
-                        .first()
-                    )
-                    if raw_tp:
-                        try:
-                            parsed_tp = json.loads(raw_tp)
-                            if isinstance(parsed_tp, dict):
-                                genres_val = parsed_tp.get("genres")
-                        except (TypeError, ValueError) as tp_exc:
-                            logger.debug("task_executor parse tmdb genres skipped: %s", tp_exc)
-                return g_pol, genres_val
-
-            g_quality_policy, tmdb_genres_for_quality = self._read_with_session(_load_quality_inputs)
+            g_quality_policy = (
+                preloaded_quality_policy
+                if preloaded_quality_policy is not None
+                else self._read_with_session(get_drama_quality_policy)
+            )
+            tmdb_genres_for_quality = preloaded_tmdb_genres
             eff_quality_policy = resolve_effective_quality_policy(
                 g_quality_policy,
                 task_or_data=task_data,
@@ -1166,7 +1339,9 @@ class TaskExecutor:
                         lambda db: get_tmdb_detail_cached(db, media_type=tmdb_media_type, tmdb_id=tmdb_id)
                     )
                     if configured and isinstance(detail, dict):
-                        task_data["tmdb_series_title"] = detail.get("name") if tmdb_media_type == "tv" else detail.get("title")
+                        fresh_title = detail.get("name") if tmdb_media_type == "tv" else detail.get("title")
+                        if fresh_title and str(fresh_title).strip():
+                            task_data["tmdb_series_title"] = str(fresh_title).strip()
                         if tmdb_media_type == "tv":
                             raw_seasons = detail.get("seasons")
                             task_data["tmdb_tv_seasons"] = raw_seasons if isinstance(raw_seasons, list) else None
@@ -1177,11 +1352,11 @@ class TaskExecutor:
                             if len(rd) >= 4 and rd[:4].isdigit():
                                 task_data["tmdb_year"] = int(rd[:4])
                     else:
-                        task_data["tmdb_series_title"] = None
+                        task_data.setdefault("tmdb_series_title", None)
                 except Exception:
-                    task_data["tmdb_series_title"] = None
+                    task_data.setdefault("tmdb_series_title", None)
             else:
-                task_data["tmdb_series_title"] = None
+                task_data.setdefault("tmdb_series_title", None)
         zero_link_backfilled, early_execution = self._prepare_zero_link_drama_backfill(
             task=task,
             task_data=task_data,

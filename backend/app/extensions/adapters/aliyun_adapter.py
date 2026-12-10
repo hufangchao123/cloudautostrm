@@ -240,7 +240,9 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         "ShareLink.Cancelled": "分享链接已取消",
         "ShareLink.Forbidden": "分享链接被禁止访问",
         "InvalidResource.SharePwd": "提取码错误",
-        "ParamFlowException": "请求过于频繁，请稍后重试",
+        "TooManyRequests": "HTTP 429 请求过于频繁 (TooManyRequests)",
+        "BlockException": "HTTP 429 触发风控限流 (BlockException)",
+        "ParamFlowException": "HTTP 429 触发流控 (ParamFlowException)",
         "ForbiddenNoPermission.File": "没有文件操作权限",
         "AlreadyExist.File": "文件已存在",
         "NotFound.File": "文件不存在",
@@ -319,9 +321,11 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         except Exception as e:
             logger.error(f"[Aliyun] 初始化 token 失败: {e}")
 
-    def _do_refresh_token(self) -> bool:
-        """刷新 access_token（v2.42.0：前置跨进程 drive_token_lock + 双检复用最新库内令牌）"""
+    def _do_refresh_token(self, *, force: bool = False) -> bool:
+        """刷新 access_token（v2.42.0 / v2.61.3 PB-05：同进程持锁二次核验 + 跨进程 drive_token_lock 双检防轮转风暴）。"""
         with self._token_lock:
+            if not force and self._token and not self._token.is_expired:
+                return True
             if not self._refresh_token:
                 logger.error("[Aliyun] 没有 refresh_token，无法刷新")
                 return False
@@ -329,18 +333,22 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
 
             with token_refresh_lock_context("aliyun", getattr(self, "_account_name", None)) as latest_cfg:
+                if not force and self._token and not self._token.is_expired:
+                    return True
                 # 跨进程双检：若其他 worker 刚刷新并落库了更新的 access_token / refresh_token，直接采用
                 if isinstance(latest_cfg, dict):
                     db_refresh = str(latest_cfg.get("refresh_token") or "").strip()
                     db_access = str(latest_cfg.get("access_token") or "").strip()
                     cur_access = str(getattr(self._token, "access_token", "") or "").strip() if self._token else ""
-                    if db_access and db_access != cur_access and (db_refresh != self._refresh_token or not cur_access):
-                        self._token = AliyunToken(latest_cfg)
-                        if db_refresh:
-                            self._refresh_token = db_refresh
-                        self._session.headers["Authorization"] = f"Bearer {self._token.access_token}"
-                        logger.info("[Aliyun] 检测到同账号已被其他进程刷新，直接复用最新令牌")
-                        return True
+                    if db_access and db_access != cur_access and (db_refresh != self._refresh_token or not cur_access or force):
+                        candidate = AliyunToken(latest_cfg)
+                        if not candidate.is_expired:
+                            self._token = candidate
+                            if db_refresh:
+                                self._refresh_token = db_refresh
+                            self._session.headers["Authorization"] = f"Bearer {self._token.access_token}"
+                            logger.info("[Aliyun] 检测到同账号已被其他进程刷新，直接复用最新令牌")
+                            return True
                     if db_refresh and db_refresh != self._refresh_token:
                         self._refresh_token = db_refresh
                     if latest_cfg.get("__lock_timeout__"):
@@ -448,21 +456,43 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         else:
             req_kw["json"] = body
 
+        def _is_access_token_invalid_resp(resp_obj: requests.Response) -> bool:
+            if int(getattr(resp_obj, "status_code", 0) or 0) == 401:
+                return True
+            try:
+                data = resp_obj.json()
+            except Exception as parse_exc:
+                logger.debug("[Aliyun] 鉴权检查跳过非 JSON 响应: %s", parse_exc)
+                return False
+            if not isinstance(data, dict):
+                return False
+            code = str(data.get("code") or "").strip()
+            return code in ("AccessTokenInvalid", "AccessTokenExpired")
+
         try:
-            return self._request_with_retry(
-                req_method,
-                url,
-                session=self._session,
-                attempts=4,
-                retry_on=(429, 503),
-                jitter=(0.6, 1.4),
-                throttle=True,
-                should_retry_response=_is_rate_limited_resp,
-                raise_on_retry_exhausted=False,
-                headers=req_headers,
-                timeout=30,
-                **req_kw,
-            )
+            for auth_attempt in range(2):
+                resp = self._request_with_retry(
+                    req_method,
+                    url,
+                    session=self._session,
+                    attempts=4,
+                    retry_on=(429, 503),
+                    jitter=(0.6, 1.4),
+                    throttle=True,
+                    should_retry_response=_is_rate_limited_resp,
+                    raise_on_retry_exhausted=False,
+                    headers=req_headers,
+                    timeout=30,
+                    **req_kw,
+                )
+                if not ignore_auth and auth_attempt == 0 and _is_access_token_invalid_resp(resp):
+                    logger.warning("[Aliyun] 命中 HTTP 401/AccessTokenInvalid，强制续期并重放一次 path=%s", path)
+                    if not self._do_refresh_token(force=True) or not self._token:
+                        raise RuntimeError("阿里云盘 HTTP 401 AccessTokenInvalid：自动续期失败，请重新登录")
+                    req_headers["Authorization"] = f"Bearer {self._token.access_token}"
+                    continue
+                return resp
+            return resp
         except Exception as e:
             logger.error("[Aliyun] HTTP 请求失败: %s", e)
             raise
@@ -1133,9 +1163,9 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         data = self._check_response(resp)
         if isinstance(data, dict) and data.get("code"):
             raise RuntimeError(self._get_error_message(data.get("code")))
-        url = str((data or {}).get("url") or (data or {}).get("internal_url") or "").strip() if isinstance(data, dict) else ""
+        url = str((data or {}).get("url") or "").strip() if isinstance(data, dict) else ""
         if not url:
-            raise RuntimeError(f"阿里云盘未返回有效直链（file_id={fid}）")
+            raise RuntimeError(f"阿里云盘未返回有效公网直链（file_id={fid}）")
         return url
 
     def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:

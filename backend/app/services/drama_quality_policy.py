@@ -1064,8 +1064,20 @@ def normalize_quality_state(raw: Any) -> dict[str, Any]:
         streak_int = max(0, int(streak or 0)) if not isinstance(streak, bool) else 0
     except (TypeError, ValueError):
         streak_int = 0
+    norm_pending: dict[str, dict[str, Any]] = {}
+    if isinstance(pending, Mapping):
+        for k, v in pending.items():
+            if not isinstance(v, Mapping):
+                continue
+            entry = dict(v)
+            # v2.61.3 (WP-2.4 #2): 向后兼容迁移历史旧键 deadline_at -> wait_deadline
+            if "deadline_at" in entry:
+                legacy_dl = entry.pop("deadline_at", None)
+                if not entry.get("wait_deadline") and legacy_dl:
+                    entry["wait_deadline"] = legacy_dl
+            norm_pending[str(k)] = entry
     return {
-        "pending_episodes": {str(k): dict(v) for k, v in pending.items() if isinstance(v, Mapping)} if isinstance(pending, Mapping) else {},
+        "pending_episodes": norm_pending,
         "upgraded_episodes": {str(k): dict(v) for k, v in upgraded.items() if isinstance(v, Mapping)} if isinstance(upgraded, Mapping) else {},
         "miss_high_streak": streak_int,
         "high_quality_unavailable_hint": bool(raw.get("high_quality_unavailable_hint") or False),
@@ -1579,7 +1591,7 @@ def evaluate_episode_quality_decision(
             use_new = (existing_pending is None) or (q.rank > prev_rank) or (q.rank == prev_rank and (q.file_size or 0) > prev_size)
             pending_map[key] = {
                 "first_seen_at": _to_utc_iso(first_seen),
-                "deadline_at": deadline_iso,
+                "wait_deadline": deadline_iso,
                 "best_seen_quality": q.label if use_new else str((existing_pending or {}).get("best_seen_quality") or q.label),
                 "best_seen_size": int(q.file_size or 0) if use_new else prev_size,
                 "best_seen_name": str(filename or "") if use_new else str((existing_pending or {}).get("best_seen_name") or filename or ""),

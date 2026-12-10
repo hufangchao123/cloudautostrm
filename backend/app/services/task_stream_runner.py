@@ -38,6 +38,7 @@ from app.services.notifications.task_notify import (
     build_quality_sections,
     build_task_quality_tg_reply_markup,
     build_task_section,
+    extract_root_new_files,
 )
 from app.services.sync_task_triggers import (
     should_trigger_linked_sync_for_drama_execution,
@@ -48,6 +49,29 @@ from app.services.task_share_links import new_link as _new_share_link
 from app.services.tasks import get_task
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_execution_saved_count(execution: Any) -> int:
+    """v2.61.3 (WP-2.4 #3): 替代不存在的幽灵字段 execution.saved_count，精准统计本次实际新增文件数。"""
+    if execution is None:
+        return 0
+    counts: list[int] = []
+    for raw in (
+        getattr(execution, "_transfer_count", None),
+        getattr(getattr(execution, "_runtime_tree", None), "_transfer_count", None),
+        getattr(execution, "saved_count", None),
+    ):
+        if isinstance(raw, bool) or raw is None:
+            continue
+        raw_s = str(raw).strip()
+        if raw_s.isdigit() and int(raw_s) > 0:
+            counts.append(int(raw_s))
+    tree_summary = getattr(execution, "tree_summary", None)
+    if tree_summary:
+        new_files = extract_root_new_files(str(tree_summary))
+        if new_files:
+            counts.append(len(new_files))
+    return max(counts) if counts else 0
 
 
 @contextmanager
@@ -388,7 +412,7 @@ def run_single_task(
         if is_drama:
             try:
                 section, should_notify = build_task_section(task, execution)
-                saved_cnt = int(getattr(execution, "saved_count", 0) or 0)
+                saved_cnt = _resolve_execution_saved_count(execution)
                 ex_status = str(getattr(execution, "status", "") or "success").lower()
                 quality_waiting_cnt = int(getattr(execution, "_quality_waiting_count", 0) or 0)
                 tg_markup = build_task_quality_tg_reply_markup(task, execution)
@@ -599,8 +623,8 @@ def _post_process_stream_drama(
         elif sync_task_uids:
             trigger_sync_tasks_by_sync_uids(list(sync_task_uids), source=source_tag)
     else:
-        # v2.40.0: 追剧直接转存至媒体库目录（非暂存目录）且有新增文件时，自动触发轻量 STRM/Emby 同步
-        saved_cnt = int(getattr(execution, "saved_count", 0) or 0)
+        # v2.40.0 / v2.61.3: 追剧直接转存至媒体库目录（非暂存目录）且有新增文件时，自动触发轻量 STRM/Emby 同步
+        saved_cnt = _resolve_execution_saved_count(execution)
         sp_raw = str(getattr(wtask, "savepath", "") or "").strip()
         if saved_cnt > 0 and sp_raw:
             try:

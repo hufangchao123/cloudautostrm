@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import os
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
-from collections import deque
+from collections import OrderedDict, deque
 
 import requests
 
@@ -206,6 +206,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     ANDROID_APP_VERSION = "61"
     ANDROID_X_APP_VERSION = "2.4.0"
     ANDROID_DEVICE_BRAND = "Xiaomi"
+    _RESOLVE_DIR_CACHE_TTL_SECONDS = 120.0
+    _RESOLVE_DIR_CACHE_MAXSIZE = 256
 
     def __init__(
         self,
@@ -264,6 +266,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             logger.setLevel(logging.DEBUG)
         logger.info(f"[123pan] adapter init: account={self._account_name}, protocol={self._protocol}")
         self._share_path_cache: Dict[str, List[Dict[str, str]]] = {}
+        self._resolve_dir_cache_lock = threading.Lock()
+        self._resolve_dir_cache: OrderedDict[str, Tuple[float, List[Dict[str, Any]]]] = OrderedDict()
 
     def _parse_cookie_kv(self, cookie: str) -> Dict[str, str]:
         result: Dict[str, str] = {}
@@ -673,6 +677,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     self._save_cookie_string()
                     logger.info(f"[123pan] login ok: account={self._account_name}")
                 else:
+                    self._invalidate_resolve_dir_cache()
                     logger.warning(f"[123pan] login failed: account={self._account_name} resp={self._summarize_response(res)}")
                 return res
 
@@ -893,6 +898,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     )
                     payload = resp.json()
                 except Exception as exc:
+                    self._invalidate_resolve_dir_cache()
                     logger.warning("[123pan] OpenAPI access_token request failed account=%s err=%s", self._account_name, exc)
                     return "" if force_refresh else self._open_access_token
 
@@ -906,6 +912,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     logger.info("[123pan] OpenAPI access_token refreshed account=%s", self._account_name)
                     return self._open_access_token
 
+                self._invalidate_resolve_dir_cache()
                 logger.warning(
                     "[123pan] OpenAPI access_token failed account=%s resp=%s",
                     self._account_name,
@@ -1114,6 +1121,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             if login_res.get("code") in (0, 200) and self._authorization:
                 self.is_active = True
                 return True
+        self._invalidate_resolve_dir_cache()
         logger.warning(f"[123pan] ensure_login failed: account={self._account_name}")
         return False
 
@@ -1591,40 +1599,26 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         return "/b/api/file/download_info" in (p.path or "").lower()
 
     def _probe_123_download_url(self, candidate_url: str, *, user_agent: str = "") -> str:
-        """对 123 包装/候选直链执行一次干净的 Fail-Closed 探测，严禁吞掉 4xx/5xx/JSON/HTML 错页返回坏链。"""
-        from app.core.net_safety import mask_secrets
+        """对 123 包装/候选直链执行有界多跳（最多 4 跳）Fail-Closed + SSRF 校验探测，严禁吞掉 4xx/5xx/JSON/HTML 错页或内网地址。"""
+        from app.core.net_safety import mask_secrets, validate_outbound_url
+        from app.core.playback_contract import strip_cross_origin_redirect_headers
 
-        probe_headers: Dict[str, Any] = {
-            "Authorization": None,
-            "authorization": None,
-            "content-type": None,
-            "Content-Type": None,
-            "platform": None,
-            "App-Version": None,
-            "app-version": None,
-            "x-app-version": None,
-            "LoginUuid": None,
-            "Cache-Control": None,
-            "Pragma": None,
-            "osversion": None,
-            "devicetype": None,
-            "devicename": None,
-            "host": None,
-            "Referer": f"{self._api_base}/",
-            "User-Agent": str(user_agent or self.WEB_USER_AGENT),
-            "Range": "bytes=0-0",
-            "Accept-Encoding": "identity",
-        }
-        try:
-            probe_resp = self._session.get(
-                candidate_url,
-                headers=probe_headers,
-                allow_redirects=False,
-                stream=True,
-                timeout=(8, 15),
-            )
-        except Exception as exc:
-            raise RuntimeError(f"123 CDN 直链探测异常: {mask_secrets(str(exc))[:240]}") from exc
+        get_fn = getattr(self._session, "get", None)
+        is_real_requests_get = bool(
+            isinstance(self._session, requests.Session)
+            and getattr(get_fn, "__func__", None) is requests.Session.get
+        )
+
+        def _assert_safe_public_url(target_url: str, label: str) -> str:
+            try:
+                return validate_outbound_url(
+                    target_url,
+                    allow_private_networks=False,
+                    allow_loopback=False,
+                    resolve_dns=is_real_requests_get,
+                )
+            except ValueError as exc:
+                raise RuntimeError(f"123 CDN {label}地址安全校验失败: {exc}") from exc
 
         def _read_bounded_bytes(resp_obj: Any, limit: int) -> bytes:
             iter_fn = getattr(resp_obj, "iter_content", None)
@@ -1650,59 +1644,111 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             raw_text = getattr(resp_obj, "text", "")
             return str(raw_text or "").encode("utf-8", errors="ignore")[:limit]
 
-        try:
-            status_code = int(getattr(probe_resp, "status_code", 0) or 0)
-            resp_headers = getattr(probe_resp, "headers", None) or {}
-            if status_code in (301, 302, 303, 307, 308):
-                loc = str(resp_headers.get("Location") or resp_headers.get("location") or "").strip()
-                if not loc:
-                    raise RuntimeError("123 CDN 3xx 跳转缺少有效 Location")
-                resolved = urljoin(candidate_url, loc).strip()
-                if not self._is_valid_http_url(resolved):
-                    raise RuntimeError("123 CDN 3xx 跳转缺少有效 Location")
-                return resolved
+        suppress_headers: Dict[str, Any] = {
+            "Authorization": None,
+            "authorization": None,
+            "content-type": None,
+            "Content-Type": None,
+            "platform": None,
+            "App-Version": None,
+            "app-version": None,
+            "x-app-version": None,
+            "LoginUuid": None,
+            "Cache-Control": None,
+            "Pragma": None,
+            "osversion": None,
+            "devicetype": None,
+            "devicename": None,
+            "host": None,
+        }
+        active_headers: Dict[str, str] = {
+            "Referer": f"{self._api_base}/",
+            "User-Agent": str(user_agent or self.WEB_USER_AGENT),
+            "Range": "bytes=0-0",
+            "Accept-Encoding": "identity",
+        }
+        current_url = _assert_safe_public_url(candidate_url, "探测入口")
 
-            if status_code >= 400:
-                raw_snippet = _read_bounded_bytes(probe_resp, 4096).decode("utf-8", errors="ignore").strip()
-                snippet = mask_secrets(raw_snippet)[:240]
-                raise RuntimeError(f"123 CDN 直链探测被拒绝（HTTP {status_code}）: {snippet}")
+        for _hop in range(4):
+            if _hop > 0:
+                current_url = _assert_safe_public_url(current_url, f"第 {_hop + 1} 跳")
+            probe_headers: Dict[str, Any] = {**suppress_headers, **active_headers}
+            try:
+                probe_resp = self._session.get(
+                    current_url,
+                    headers=probe_headers,
+                    allow_redirects=False,
+                    stream=True,
+                    timeout=(8, 15),
+                )
+            except Exception as exc:
+                raise RuntimeError(f"123 CDN 直链探测异常: {mask_secrets(str(exc))[:240]}") from exc
 
-            if 200 <= status_code < 300:
-                ct = str(resp_headers.get("Content-Type") or resp_headers.get("content-type") or "").strip()
-                ct_low = ct.lower()
-                cr = str(resp_headers.get("Content-Range") or resp_headers.get("content-range") or "").strip().lower()
-                is_text_like = any(tok in ct_low for tok in ("json", "html", "text", "xml"))
-                if status_code == 206 or cr.startswith("bytes ") or not is_text_like:
-                    return candidate_url
+            try:
+                status_code = int(getattr(probe_resp, "status_code", 0) or 0)
+                resp_headers = getattr(probe_resp, "headers", None) or {}
+                if status_code in (301, 302, 303, 307, 308):
+                    loc = str(resp_headers.get("Location") or resp_headers.get("location") or "").strip()
+                    if not loc:
+                        raise RuntimeError("123 CDN 3xx 跳转缺少有效 Location")
+                    resolved = urljoin(current_url, loc).strip()
+                    if not self._is_valid_http_url(resolved):
+                        raise RuntimeError("123 CDN 3xx 跳转缺少有效 Location")
+                    next_url = _assert_safe_public_url(resolved, "3xx 跳转")
+                    if not self._is_123_wrapper_url(next_url):
+                        return next_url
+                    active_headers = strip_cross_origin_redirect_headers(active_headers, current_url, next_url)
+                    current_url = next_url
+                    continue
 
-                raw_text = _read_bounded_bytes(probe_resp, 65536).decode("utf-8", errors="ignore").strip()
-                parsed_json: Any = None
-                if raw_text.startswith("{") or "json" in ct_low:
-                    try:
-                        parsed_json = json.loads(raw_text)
-                    except (ValueError, TypeError) as exc:
-                        logger.debug("[123pan] probe response json decode failed: %s", exc)
-                if isinstance(parsed_json, dict):
-                    data_obj = parsed_json.get("data") if isinstance(parsed_json.get("data"), dict) else {}
-                    redir = str(
-                        data_obj.get("redirect_url")
-                        or data_obj.get("RedirectUrl")
-                        or parsed_json.get("redirect_url")
-                        or parsed_json.get("RedirectUrl")
-                        or ""
-                    ).strip()
-                    if redir and self._is_valid_http_url(redir):
-                        return redir
-                    j_code = parsed_json.get("code")
-                    j_msg = mask_secrets(str(parsed_json.get("message") or parsed_json.get("msg") or raw_text))[:240]
-                    raise RuntimeError(f"123 直链解包失败（code={j_code}）: {j_msg}")
-                raise RuntimeError(f"123 直链探测返回非媒体响应（HTTP {status_code}, content-type={ct}）")
+                if status_code >= 400:
+                    raw_snippet = _read_bounded_bytes(probe_resp, 4096).decode("utf-8", errors="ignore").strip()
+                    snippet = mask_secrets(raw_snippet)[:240]
+                    raise RuntimeError(f"123 CDN 直链探测被拒绝（HTTP {status_code}）: {snippet}")
 
-            raise RuntimeError(f"123 CDN 直链探测返回异常状态码（HTTP {status_code}）")
-        finally:
-            close_fn = getattr(probe_resp, "close", None)
-            if callable(close_fn):
-                close_fn()
+                if 200 <= status_code < 300:
+                    ct = str(resp_headers.get("Content-Type") or resp_headers.get("content-type") or "").strip()
+                    ct_low = ct.lower()
+                    cr = str(resp_headers.get("Content-Range") or resp_headers.get("content-range") or "").strip().lower()
+                    is_text_like = any(tok in ct_low for tok in ("json", "html", "text", "xml"))
+                    if status_code == 206 or cr.startswith("bytes ") or not is_text_like:
+                        return current_url
+
+                    raw_text = _read_bounded_bytes(probe_resp, 65536).decode("utf-8", errors="ignore").strip()
+                    parsed_json: Any = None
+                    if raw_text.startswith("{") or "json" in ct_low:
+                        try:
+                            parsed_json = json.loads(raw_text)
+                        except (ValueError, TypeError) as exc:
+                            logger.debug("[123pan] probe response json decode failed: %s", exc)
+                    if isinstance(parsed_json, dict):
+                        data_obj = parsed_json.get("data") if isinstance(parsed_json.get("data"), dict) else {}
+                        redir = str(
+                            data_obj.get("redirect_url")
+                            or data_obj.get("RedirectUrl")
+                            or parsed_json.get("redirect_url")
+                            or parsed_json.get("RedirectUrl")
+                            or ""
+                        ).strip()
+                        if redir and self._is_valid_http_url(redir):
+                            next_url = _assert_safe_public_url(redir, "JSON redirect_url ")
+                            if not self._is_123_wrapper_url(next_url):
+                                return next_url
+                            active_headers = strip_cross_origin_redirect_headers(active_headers, current_url, next_url)
+                            current_url = next_url
+                            continue
+                        j_code = parsed_json.get("code")
+                        j_msg = mask_secrets(str(parsed_json.get("message") or parsed_json.get("msg") or raw_text))[:240]
+                        raise RuntimeError(f"123 直链解包失败（code={j_code}）: {j_msg}")
+                    raise RuntimeError(f"123 直链探测返回非媒体响应（HTTP {status_code}, content-type={ct}）")
+
+                raise RuntimeError(f"123 CDN 直链探测返回异常状态码（HTTP {status_code}）")
+            finally:
+                close_fn = getattr(probe_resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        raise RuntimeError("123 CDN 直链解包跳数超限")
 
     def get_download_url_by_fid(
         self,
@@ -1751,8 +1797,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 open_url = self._get_downurl_openapi_v2(fid_int)
                 if open_url:
                     unpacked_open = self._decode_123_download_params(open_url)
-                    qs_open = parse_qs(urlparse(unpacked_open).query)
-                    if any(str(v).strip() == "0" for v in (qs_open.get("auto_redirect") or [])):
+                    if self._is_123_wrapper_url(unpacked_open):
                         return self._probe_123_download_url(unpacked_open, user_agent=user_agent)
                     return unpacked_open
             except Exception as exc:
@@ -1795,33 +1840,125 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         candidate_url = self._decode_123_download_params(download_url)
         return self._probe_123_download_url(candidate_url, user_agent=user_agent)
 
-    def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
-        """v2.30.0: 按路径逐级定位 123 云盘文件并获取直链（同时携带 Etag/S3KeyFlag/Size 供 download_info 校验）。"""
+    def _ensure_resolve_dir_cache_state(
+        self,
+    ) -> Tuple[threading.Lock, OrderedDict[str, Tuple[float, List[Dict[str, Any]]]]]:
+        lock = getattr(self, "_resolve_dir_cache_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._resolve_dir_cache_lock = lock
+        cache = getattr(self, "_resolve_dir_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._resolve_dir_cache = cache
+        return lock, cache
+
+    def _invalidate_resolve_dir_cache(self, parent_fid: Optional[str] = None) -> None:
+        lock, cache = self._ensure_resolve_dir_cache_state()
+        with lock:
+            if parent_fid is None:
+                cache.clear()
+            else:
+                cache.pop(str(parent_fid), None)
+
+    def _ls_dir_cached_with_meta(
+        self,
+        parent_fid: str,
+        *,
+        force_refresh: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        """线程安全短 TTL 目录缓存（120s / 256 项），仅缓存 code == 0 有效目录列表。"""
+        pid = str(parent_fid or "0").strip() or "0"
+        lock, cache = self._ensure_resolve_dir_cache_state()
+        now = time.monotonic()
+        if not force_refresh:
+            with lock:
+                entry = cache.get(pid)
+                if entry is not None:
+                    expires_at, items = entry
+                    if now < expires_at:
+                        cache.move_to_end(pid)
+                        return [dict(it) for it in items], True
+                    cache.pop(pid, None)
+        listing = self.ls_dir(pid, max_items=0)
+        if int((listing or {}).get("code", 1)) != 0:
+            raise RuntimeError(str((listing or {}).get("message") or "123 列目录失败"))
+        raw_items = (((listing or {}).get("data") or {}).get("list") or [])
+        snapshot = [dict(it) for it in raw_items if isinstance(it, dict)]
+        with lock:
+            cache[pid] = (time.monotonic() + self._RESOLVE_DIR_CACHE_TTL_SECONDS, snapshot)
+            cache.move_to_end(pid)
+            while len(cache) > self._RESOLVE_DIR_CACHE_MAXSIZE:
+                cache.popitem(last=False)
+        return [dict(it) for it in snapshot], False
+
+    def _ls_dir_cached(self, parent_fid: str, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        items, _ = self._ls_dir_cached_with_meta(parent_fid, force_refresh=force_refresh)
+        return items
+
+    def resolve_download_by_path(
+        self,
+        file_path: str,
+        user_agent: str = "",
+        *,
+        known_parent_fid: str = "",
+    ) -> Dict[str, Any]:
+        """v2.30.0 / v2.61.3: 优先用 known_parent_fid 单层定位，未命中再逐级缓存定位 123 文件并取直链。"""
         if not self._has_openapi_credentials() and not self._ensure_login():
             raise RuntimeError("123 云盘未登录或 Authorization 已失效")
         normalized = re.sub(r"/{2,}", "/", f"/{str(file_path or '').strip()}").rstrip("/")
         if normalized in ("", "/"):
             raise RuntimeError("目标路径为根目录，非可播放文件")
         segments = [seg for seg in normalized.split("/") if seg]
-        parent_id = "0"
+        target_name = segments[-1]
         target_item: Optional[Dict[str, Any]] = None
-        for idx, seg in enumerate(segments):
-            is_last = idx == len(segments) - 1
-            listing = self.ls_dir(parent_id, max_items=0)
-            if int((listing or {}).get("code", 1)) != 0:
-                raise RuntimeError(str((listing or {}).get("message") or "123 列目录失败"))
-            items = (((listing or {}).get("data") or {}).get("list") or [])
-            matched = next((it for it in items if str(it.get("file_name") or "") == seg), None)
-            if matched is None:
-                raise RuntimeError(f"路径不存在：{normalized}")
-            if not is_last:
-                if not matched.get("dir"):
-                    raise RuntimeError(f"路径段是文件非目录：{seg}")
-                parent_id = str(matched.get("fid") or "0")
-            else:
-                if matched.get("dir"):
-                    raise RuntimeError(f"目标路径为目录：{normalized}")
-                target_item = matched
+
+        known_pid = str(known_parent_fid or "").strip()
+        if known_pid:
+            try:
+                items, from_cache = self._ls_dir_cached_with_meta(known_pid)
+                matched = next(
+                    (it for it in items if str(it.get("file_name") or "") == target_name and not it.get("dir")),
+                    None,
+                )
+                if matched is None and from_cache:
+                    items, _ = self._ls_dir_cached_with_meta(known_pid, force_refresh=True)
+                    matched = next(
+                        (it for it in items if str(it.get("file_name") or "") == target_name and not it.get("dir")),
+                        None,
+                    )
+                if matched is not None:
+                    target_item = matched
+            except Exception as exc:
+                low_err = str(exc or "").lower()
+                if any(tok in low_err for tok in ("401", "403", "429", "频繁", "限流", "风控", "token", "登录")):
+                    raise
+                logger.debug(
+                    "[123pan] known_parent_fid=%s fast resolve miss for %s, falling back to path walk: %s",
+                    known_pid,
+                    normalized,
+                    exc,
+                )
+
+        if target_item is None:
+            parent_id = "0"
+            for idx, seg in enumerate(segments):
+                is_last = idx == len(segments) - 1
+                items, from_cache = self._ls_dir_cached_with_meta(parent_id)
+                matched = next((it for it in items if str(it.get("file_name") or "") == seg), None)
+                if matched is None and from_cache:
+                    items, _ = self._ls_dir_cached_with_meta(parent_id, force_refresh=True)
+                    matched = next((it for it in items if str(it.get("file_name") or "") == seg), None)
+                if matched is None:
+                    raise RuntimeError(f"路径不存在：{normalized}")
+                if not is_last:
+                    if not matched.get("dir"):
+                        raise RuntimeError(f"路径段是文件非目录：{seg}")
+                    parent_id = str(matched.get("fid") or "0")
+                else:
+                    if matched.get("dir"):
+                        raise RuntimeError(f"目标路径为目录：{normalized}")
+                    target_item = matched
         if not target_item:
             raise RuntimeError(f"路径不存在：{normalized}")
         fid = str(target_item.get("fid") or "")
@@ -1930,6 +2067,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             if current_fid <= 0:
                 return {"code": 500, "message": "创建目录成功但未返回有效目录 ID"}
             self.savepath_fid[current_path] = str(current_fid)
+            self._invalidate_resolve_dir_cache()
         return {"code": 0, "message": "ok", "data": {"fid": str(current_fid)}}
 
     def rename(self, fid: str, file_name: str) -> Dict:
@@ -1947,6 +2085,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             )
             if resp.get("code") == 0:
                 self.savepath_fid.clear()
+                self._invalidate_resolve_dir_cache()
                 return {"code": 0, "message": "ok", "data": resp.get("data")}
             err_code = resp.get("code", 500)
             err_msg = str(resp.get("message") or "")
@@ -1978,6 +2117,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         resp = self._request("POST", "/b/api/file/rename", json_data=payload, timeout=30)
         if resp.get("code") == 0:
             self.savepath_fid.clear()
+            self._invalidate_resolve_dir_cache()
             return {"code": 0, "message": "ok", "data": resp.get("data")}
         return {"code": resp.get("code", 500), "message": resp.get("message", "重命名失败"), "data": resp.get("data")}
 
@@ -2025,6 +2165,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     break
                 if moved_any:
                     self.savepath_fid.clear()
+                    self._invalidate_resolve_dir_cache()
                 return {
                     "code": err_code,
                     "message": err_msg or "123 OpenAPI 移动文件失败",
@@ -2032,6 +2173,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 }
             if openapi_ok:
                 self.savepath_fid.clear()
+                self._invalidate_resolve_dir_cache()
                 return {"code": 0, "message": "ok", "data": last_open_data}
 
         # 2) Web Cookie / Token 通道：/b/api/file/mod_pid（失败且非风控时回退 /a/api/file/mod_pid）
@@ -2063,6 +2205,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             if resp.get("code") != 0:
                 if web_moved_any:
                     self.savepath_fid.clear()
+                    self._invalidate_resolve_dir_cache()
                 return {
                     "code": resp.get("code", 500),
                     "message": resp.get("message", "移动文件失败"),
@@ -2071,6 +2214,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             web_moved_any = True
             last_web_data = resp.get("data")
         self.savepath_fid.clear()
+        self._invalidate_resolve_dir_cache()
         return {"code": 0, "message": "ok", "data": last_web_data}
 
     def delete(self, filelist: List[str]) -> Dict:
@@ -2116,6 +2260,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     break
                 if trashed_any:
                     self.savepath_fid.clear()
+                    self._invalidate_resolve_dir_cache()
                 return {
                     "code": err_code,
                     "message": err_msg or "123 OpenAPI 删除文件失败",
@@ -2123,6 +2268,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 }
             if openapi_ok:
                 self.savepath_fid.clear()
+                self._invalidate_resolve_dir_cache()
                 return {"code": 0, "message": "ok", "data": last_open_data}
 
         # 2) Web 通道：/a/api/file/trash（非鉴权/风控失败回退 /b/api/file/trash）
@@ -2151,10 +2297,12 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             if resp.get("code") != 0:
                 if web_trashed_any:
                     self.savepath_fid.clear()
+                    self._invalidate_resolve_dir_cache()
                 return {"code": resp.get("code", 500), "message": resp.get("message", "删除失败"), "data": resp.get("data")}
             web_trashed_any = True
             last_web_data = resp.get("data")
         self.savepath_fid.clear()
+        self._invalidate_resolve_dir_cache()
         return {"code": 0, "message": "ok", "data": last_web_data}
 
     def _reuse_file(self, parent_fid: int, file_name: str, etag: str, size: int) -> Dict:
@@ -2266,6 +2414,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                     created_top_fids=created_top_fids,
                 )
             except Exception as e:
+                if created_top_fids:
+                    self._invalidate_resolve_dir_cache()
                 return {"code": 500, "message": str(e), "data": None}
 
             time.sleep(random.uniform(0.05, 0.15))
@@ -2285,6 +2435,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 if sum(1 for fid in aligned if str(fid or "").strip()) >= matched_count:
                     created_top_fids = aligned
 
+        self._invalidate_resolve_dir_cache()
         if self._debug:
             logger.debug(f"[123pan] save_file done: created={len(created_top_fids)}")
         return {"code": 0, "message": "ok", "data": {"_sync": True, "save_as_top_fids": created_top_fids}}

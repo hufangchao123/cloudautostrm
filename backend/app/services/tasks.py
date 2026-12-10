@@ -414,10 +414,24 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
                 db.execute(sa_delete(TaskSavepathSnapshot).where(TaskSavepathSnapshot.task_uid == str(task.task_uid)))
         except Exception as exc:
             logger.debug("savepath 变更清理 TaskSavepathSnapshot 失败 task_id=%s err=%s", task.id, exc)
+    shareurl_manually_changed = False
     if "shareurl" in payload:
         new_shareurl = str(getattr(task, "shareurl", "") or "").strip()
         if new_shareurl and new_shareurl != old_shareurl:
             task.shareurl_ban = None
+            shareurl_manually_changed = True
+    if shareurls and str(shareurls[0] or "").strip() != old_shareurl:
+        shareurl_manually_changed = True
+
+    if shareurl_manually_changed:
+        # v2.61.3 (WP-2.2): 人工覆写 shareurl 时清空旧单集补存队列，防止队列回滚用户手填链接
+        try:
+            cur_extra_q = json.loads(task.extra_json) if getattr(task, "extra_json", None) else {}
+            if isinstance(cur_extra_q, dict) and "pending_episode_share_queue" in cur_extra_q:
+                cur_extra_q.pop("pending_episode_share_queue", None)
+                task.extra_json = json.dumps(cur_extra_q, ensure_ascii=False)
+        except Exception as exc:
+            logger.debug("shareurl 变更清理 pending_episode_share_queue 失败 task_id=%s err=%s", task.id, exc)
 
     if shareurls is not None:
         if not shareurls:

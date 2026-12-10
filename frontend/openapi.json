@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.61.2"
+    "version": "v2.61.3"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -31625,7 +31625,7 @@
               "wan_proxy"
             ],
             "title": "Pan123 Transport",
-            "default": "redirect"
+            "default": "wan_proxy"
           },
           "quark_play_mode": {
             "type": "string",

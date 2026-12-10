@@ -175,6 +175,8 @@ class UCAdapter(BaseCloudDriveAdapter):
         self._apply_proxy_to_session(self._session)
         self._save_task_contexts: dict[str, dict[str, Any]] = {}
         self.last_init_error: str | None = None
+        self.tv_only: bool = bool(not self.cookie and self._has_tv_credentials())
+        self.web_playback_supported: bool = bool(self.cookie)
         
         # 解析 cookie
         if self.cookie:
@@ -721,12 +723,20 @@ class UCAdapter(BaseCloudDriveAdapter):
             return fake_response
 
     def _safe_json(self, response: requests.Response) -> Dict:
-        """安全解析 JSON 响应"""
+        """安全解析 JSON 响应（v2.61.3 PB-10：非 JSON 错页保留真实 HTTP 状态码与脱敏摘要供冷却判定）。"""
         try:
             return response.json()
         except Exception as e:
-            logger.warning(f"[UC] JSON解析失败: {e}")
-            return {"code": 1, "status": 500, "message": "响应解析失败"}
+            from app.core.net_safety import mask_secrets
+
+            status = int(getattr(response, "status_code", 0) or 500)
+            raw_text = str(getattr(response, "text", "") or "").strip()
+            snippet = mask_secrets(raw_text)[:160]
+            logger.warning("[UC] JSON解析失败 (HTTP %s): %s", status, e)
+            msg = f"HTTP {status} 响应解析失败"
+            if snippet:
+                msg = f"{msg}: {snippet}"
+            return {"code": status, "status": status, "message": msg}
 
     def _persist_tv_runtime_config(self) -> None:
         try:
@@ -781,18 +791,25 @@ class UCAdapter(BaseCloudDriveAdapter):
             self._persist_tv_runtime_config()
 
     def init(self) -> Any:
-        """初始化账户（支持浏览器 Cookie，或在仅存 TV refresh_token 时验证 TV 令牌）。"""
+        """初始化账户（支持浏览器 Cookie，或在仅存 TV refresh_token 时诚实标记 tv_only 且不伪装可播 Web 活跃态）。"""
         self.last_init_error = None
         if not str(self.cookie or "").strip() and self._has_tv_credentials():
             self._refresh_tv_token_once()
-            self.is_active = True
+            self.tv_only = True
+            self.web_playback_supported = False
+            self.is_active = False
             self.nickname = f"{self.DRIVE_NAME}(TV)"
-            return {"nickname": self.nickname, "tv_only": True}
+            self.last_init_error = "UC 网盘当前仅含 TV 令牌，播放与网页操作需补充 Web Cookie"
+            return {"nickname": self.nickname, "tv_only": True, "playback_supported": False}
         if not str(self.cookie or "").strip():
+            self.tv_only = False
+            self.web_playback_supported = False
             self.last_init_error = "缺少 UC 网页 Cookie，请使用「扫码登录」自动获取，或在浏览器登录 drive.uc.cn 后粘贴 Cookie"
             return False
         account_info = self.get_account_info()
         if account_info:
+            self.tv_only = False
+            self.web_playback_supported = True
             self.is_active = True
             self.nickname = account_info.get("nickname", f"UC用户{self.index}")
             return account_info
@@ -1313,10 +1330,15 @@ class UCAdapter(BaseCloudDriveAdapter):
         return self._safe_json(response)
 
     def get_download_info_by_fid(self, file_id: str, user_agent: str = "") -> Dict[str, Any]:
-        """v2.31.0: 获取 UC 网盘下载直链与会话头（供自研 /dl2/uc/ 流式反代使用）。"""
+        """v2.31.0 / v2.61.3: 获取 UC 网盘下载直链与会话头（强校验 Web Cookie 且强制与签链 UA 一致）。"""
+        _ = user_agent
         fid = str(file_id or "").strip()
         if not fid:
             raise RuntimeError("file_id 不能为空")
+        if not str(self.cookie or "").strip():
+            if self._has_tv_credentials():
+                raise RuntimeError("UC 网盘播放需配置 Web Cookie（当前账号仅含 TV 令牌）")
+            raise RuntimeError("UC 网盘播放需配置 Web Cookie（缺少有效登录 Cookie）")
         url = f"{self.BASE_URL}/1/clouddrive/file/download"
         resp = self._send_request("POST", url, json={"fids": [fid]}, params={"pr": "UCBrowser", "fr": "pc"})
         data = self._safe_json(resp)
@@ -1336,7 +1358,8 @@ class UCAdapter(BaseCloudDriveAdapter):
                     k, v = chunk.split("=", 1)
                     if k.strip():
                         jar[k.strip()] = v.strip()
-        ua = str(getattr(self, "headers", {}).get("User-Agent") or user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+        # v2.61.3 (PB-02): UC 签链强绑定 _send_request 所用 self.USER_AGENT，禁止被播放器 UA 覆写
+        ua = self.USER_AGENT
         return {
             "fid": fid,
             "url": dl_url,

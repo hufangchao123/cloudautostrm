@@ -14,16 +14,16 @@ const PAN123_TRANSPORT_OPTIONS: ReadonlyArray<{
   desc: string
 }> = [
   {
-    value: 'redirect',
-    label: '302 直连（默认）',
-    badge: '零带宽',
-    desc: '客户端直连 123 CDN，零服务器带宽；同城 / 开放平台推荐',
+    value: 'wan_proxy',
+    label: '仅外网服务端中转（默认推荐）',
+    badge: '异地抗 403',
+    desc: '内网保持 302 直连（账号配独立代理时自动穿透），外网走服务端单跳流代（补 Referer 与服务端出口 IP，根治异地 realc 1010 / media load failed）',
   },
   {
-    value: 'wan_proxy',
-    label: '仅外网服务端中转',
-    badge: '异地抗 403',
-    desc: '内网保持 302 直连，外网走服务端单跳流代（补 Referer 与服务端出口 IP，解决异地 media load failed）',
+    value: 'redirect',
+    label: '302 直连',
+    badge: '零带宽',
+    desc: '客户端直连 123 CDN，零服务器带宽；仅同城 / 纯内网 / 开放平台按需手动切换',
   },
   {
     value: 'proxy',

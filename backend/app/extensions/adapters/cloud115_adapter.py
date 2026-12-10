@@ -2783,13 +2783,48 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         }
 
     def _lookup_pickcode_by_fid(self, file_id: str) -> str:
-        """根据 115 文件 fid 反查 pick_code（v2.50.0 M-13：支持纯 OpenAPI 反查，无真 Web Cookie 不请求 Web 端）。"""
+        """根据 115 文件 fid 反查 pick_code（v2.50.0 M-13 / v2.61.3 PB-07：风控/鉴权异常直抛禁吞错防退化扫盘放大 405）。"""
         fid = str(file_id or "").strip()
         if not fid:
             return ""
+
+        def _is_pickcode_auth_or_risk(msg: Any = "", errno_val: Any = None, status_code: Any = None) -> bool:
+            if status_code is not None:
+                sc_str = str(status_code).strip()
+                if sc_str.isdigit() and int(sc_str) in (401, 403, 405, 429):
+                    return True
+            code_s = str(errno_val or "").strip()
+            if code_s in ("401", "403", "405", "40501", "429", "99"):
+                return True
+            low = str(msg or "").lower()
+            return any(
+                kw in low
+                for kw in (
+                    "401",
+                    "403",
+                    "405",
+                    "40501",
+                    "429",
+                    "err=99",
+                    "errno\":99",
+                    "风控",
+                    "频控",
+                    "限流",
+                    "登录",
+                    "重新登录",
+                    "unauthorized",
+                    "forbidden",
+                    "too many requests",
+                    "rate limit",
+                    "captcha",
+                    "验证码",
+                )
+            )
+
         if self._has_openapi_credentials() and not self._has_web_cookie():
             try:
                 resp = self._openapi_request("GET", "/open/folder/get_info", params={"file_id": fid}, timeout=15)
+                status_code = int(getattr(resp, "status_code", 0) or 0)
                 data = self._safe_json(resp)
                 if isinstance(data, dict) and data.get("state"):
                     info = data.get("data")
@@ -2799,7 +2834,21 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         pc = str(info.get("pick_code") or info.get("pc") or "").strip()
                         if pc:
                             return pc
+                errno_val = data.get("errno") or data.get("code") if isinstance(data, dict) else None
+                err_msg = str(
+                    (data.get("error") or data.get("message") or data.get("msg") or "")
+                    if isinstance(data, dict)
+                    else ""
+                ).strip()
+                if _is_pickcode_auth_or_risk(err_msg, errno_val=errno_val, status_code=status_code):
+                    raise RuntimeError(
+                        f"115 OpenAPI 查询 pick_code 触发鉴权/风控 (HTTP {status_code}, errno={errno_val}): {err_msg}"
+                    )
+            except RuntimeError:
+                raise
             except Exception as exc:
+                if _is_pickcode_auth_or_risk(str(exc)):
+                    raise
                 logger.debug("[115] OpenAPI lookup pick_code failed fid=%s err=%s", fid, exc)
             return ""
         if not self._has_web_cookie():
@@ -2811,6 +2860,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
             params={"file_id": fid},
             timeout=15,
         )
+        status_code = int(getattr(resp, "status_code", 0) or 0)
         data = self._safe_json(resp)
         if isinstance(data, dict) and data.get("state"):
             info = data.get("data")
@@ -2820,6 +2870,16 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 pc = str(info.get("pick_code") or info.get("pc") or "").strip()
                 if pc:
                     return pc
+        errno_val = data.get("errno") or data.get("errNo") or data.get("code") if isinstance(data, dict) else None
+        err_msg = str(
+            (data.get("error") or data.get("message") or data.get("msg") or "")
+            if isinstance(data, dict)
+            else ""
+        ).strip()
+        if _is_pickcode_auth_or_risk(err_msg, errno_val=errno_val, status_code=status_code):
+            raise RuntimeError(
+                f"115 查询 pick_code 触发鉴权/风控 (HTTP {status_code}, errno={errno_val}): {err_msg}"
+            )
         return ""
 
     def get_download_url_by_fid(self, file_id: str, user_agent: str = "", *, pickcode: str = "") -> str:

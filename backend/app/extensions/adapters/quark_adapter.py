@@ -201,7 +201,14 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         return int(text) if unsigned.isdigit() else None
 
     @classmethod
-    def _clean_message(cls, payload: dict[str, Any] | None, default: str, *, origin_name: str = "") -> str:
+    def _clean_message(
+        cls,
+        payload: dict[str, Any] | None,
+        default: str,
+        *,
+        origin_name: str = "",
+        status_code: int | None = None,
+    ) -> str:
         body = payload or {}
         raw_msg = ""
         for key in ("message", "msg", "error_info", "error", "status_text"):
@@ -219,7 +226,15 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                         break
 
         code_int = cls._parse_int_code(body.get("code"))
+        eff_status = status_code if status_code is not None else cls._parse_int_code(body.get("status"))
         if code_int is not None and code_int != 0:
+            if code_int == 31001:
+                low_raw = raw_msg.lower()
+                is_auth_31001 = eff_status == 401 or any(
+                    tok in low_raw for tok in ("require login", "not login", "login", "auth", "token", "未登录", "登录")
+                )
+                if is_auth_31001:
+                    return "HTTP 401 登录已失效 (code=31001 require login)，请重新扫码更新 Cookie"
             mapped = cls.QUARK_ERROR_CODE_MAP.get(code_int)
             if mapped:
                 if code_int == 410048:
@@ -235,7 +250,13 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         return raw_msg or default
 
     @classmethod
-    def _translate_response_dict(cls, payload: Any, *, origin_name: str = "") -> Any:
+    def _translate_response_dict(
+        cls,
+        payload: Any,
+        *,
+        origin_name: str = "",
+        status_code: int | None = None,
+    ) -> Any:
         if not isinstance(payload, dict):
             return payload
         code_int = cls._parse_int_code(payload.get("code"))
@@ -246,6 +267,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 payload,
                 str(payload.get("message") or "夸克请求失败"),
                 origin_name=origin_name,
+                status_code=status_code,
             )
         return payload
 
@@ -1029,12 +1051,15 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 self.last_init_error = "TV 令牌已失效，请重新扫码"
                 raise RuntimeError(self.last_init_error)
 
-            # Q2: 非 0 业务码按码表翻译并保留原 code
+            # Q2: 非 0 业务码按码表翻译并保留原 code（透传真实 HTTP 状态码避免 401/31001 误判空间不足）
             if parsed_json is not None:
                 code_int = self._parse_int_code(parsed_json.get("code"))
                 if code_int is not None and code_int != 0:
                     before_msg = str(parsed_json.get("message") or "")
-                    self._translate_response_dict(parsed_json)
+                    self._translate_response_dict(
+                        parsed_json,
+                        status_code=int(getattr(response, "status_code", 0) or 0) or None,
+                    )
                     if str(parsed_json.get("message") or "") != before_msg:
                         try:
                             response._content = _json.dumps(parsed_json, ensure_ascii=False).encode("utf-8")
@@ -1745,14 +1770,35 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         return last_resp
 
     def download(self, fids: List[str]) -> Tuple[Dict, str]:
-        """获取下载链接"""
+        """获取下载链接（v2.61.3 PB-04：安全解析响应，遇 401/403/429/502 非 JSON 错页绝不裸爆 JSONDecodeError）。"""
+        from app.core.net_safety import mask_secrets
+
         url = f"{self.BASE_URL}/1/clouddrive/file/download"
         querystring = {"pr": "ucpro", "fr": "pc", "uc_param_str": ""}
         payload = {"fids": fids}
         response = self._send_request("POST", url, json=payload, params=querystring)
-        set_cookie = response.cookies.get_dict()
+        status_code = int(getattr(response, "status_code", 0) or 0)
+        set_cookie = response.cookies.get_dict() if getattr(response, "cookies", None) is not None else {}
         cookie_str = "; ".join([f"{key}={value}" for key, value in set_cookie.items()])
-        return response.json(), cookie_str
+        try:
+            parsed = response.json()
+        except Exception as parse_exc:
+            raw_text = str(getattr(response, "text", "") or "").strip()
+            snippet = mask_secrets(raw_text)[:160]
+            raise RuntimeError(
+                f"夸克获取下载直链失败 (HTTP {status_code or 502}): {snippet or '非 JSON 响应'}"
+            ) from parse_exc
+        if isinstance(parsed, dict):
+            self._translate_response_dict(parsed, status_code=status_code or None)
+            if status_code >= 400:
+                msg = str(parsed.get("message") or "").strip()
+                if f"HTTP {status_code}" not in msg and str(status_code) not in msg:
+                    parsed["message"] = f"HTTP {status_code} {msg}".strip()
+                if parsed.get("code") in (None, 0, "0"):
+                    raise RuntimeError(parsed["message"] or f"夸克获取下载直链失败 (HTTP {status_code})")
+        elif status_code >= 400:
+            raise RuntimeError(f"夸克获取下载直链失败 (HTTP {status_code})")
+        return parsed, cookie_str
 
     def _merge_cookie_header(self, extra_cookie: str = "") -> str:
         jar: Dict[str, str] = {}
@@ -2047,12 +2093,8 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         if not dl_url:
             raise RuntimeError(f"夸克未返回有效 download_url（fid={fid}）")
         cookie_hdr = self._merge_cookie_header(set_cookie)
-        hdr_dict = getattr(self, "headers", None)
-        ua = str(
-            (hdr_dict.get("User-Agent") if isinstance(hdr_dict, dict) else "")
-            or user_agent
-            or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-        )
+        # v2.61.3 (PB-02): 夸克 Web 签链强绑定 /file/download 所用 self.USER_AGENT，禁止被播放器 UA 覆写
+        ua = self.USER_AGENT
         return {
             "fid": fid,
             "url": dl_url,

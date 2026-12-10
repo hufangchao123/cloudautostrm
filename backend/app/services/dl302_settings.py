@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
+from app.core.playback_contract import DEFAULT_PAN123_TRANSPORT
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.dl302_setting import DL302Setting
 from app.models.drive_account import DriveAccount
@@ -254,9 +255,9 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     quark_intranet_transport = str(payload.get(DL302_QUARK_INTRANET_TRANSPORT_KEY, "") or "").strip().lower() or "auto"
     if quark_intranet_transport not in QUARK_INTRANET_TRANSPORTS:
         quark_intranet_transport = "auto"
-    pan123_transport = str(payload.get(DL302_PAN123_TRANSPORT_KEY, "") or "").strip().lower() or "redirect"
+    pan123_transport = str(payload.get(DL302_PAN123_TRANSPORT_KEY, "") or "").strip().lower() or DEFAULT_PAN123_TRANSPORT
     if pan123_transport not in PAN123_TRANSPORTS:
-        pan123_transport = "redirect"
+        pan123_transport = DEFAULT_PAN123_TRANSPORT
     quark_wan_raw = str(payload.get(DL302_QUARK_WAN_STREAMING_KEY, "") or "").strip().lower()
     quark_wan_streaming_enabled = quark_wan_raw in {"1", "true", "yes", "on"}
     quark_play_mode = str(payload.get(DL302_QUARK_PLAY_MODE_KEY, "") or "").strip().lower()

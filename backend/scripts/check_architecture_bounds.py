@@ -30,8 +30,14 @@ from typing import Iterable
 DEFAULT_APP_ROOT = pathlib.Path(__file__).resolve().parent.parent / "app"
 DEFAULT_BASELINE_PATH = pathlib.Path(__file__).resolve().parent / "architecture_baseline.json"
 
-HARD_ZERO_RULES = ("NO_EAGER_GRPC_IMPORT", "NO_CORE_IMPORT_SERVICE", "NO_SHELL_IMPORT_CORE")
+HARD_ZERO_RULES = (
+    "NO_EAGER_GRPC_IMPORT",
+    "NO_CORE_IMPORT_SERVICE",
+    "NO_SHELL_IMPORT_CORE",
+    "NO_CYTHON_UNSAFE_ASYNC_HANDLER",
+)
 RATCHET_RULES = ("NO_SERVICE_IMPORT_API", "NO_ROUTE_RAW_THREAD", "NO_ROUTE_RAW_SESSION")
+DEFAULT_CORE_MANIFEST_PATH = pathlib.Path(__file__).resolve().parents[2] / "core" / "core_manifest.json"
 
 CORE_PROTECTED_MODULES = frozenset(
     {
@@ -157,10 +163,80 @@ def _call_name(node: ast.Call) -> tuple[str | None, str | None]:
     return None, None
 
 
-def scan_architecture_bounds(root: pathlib.Path) -> list[dict[str, object]]:
+def load_cython_compiled_app_relpaths(manifest_path: pathlib.Path | None = None) -> set[str]:
+    """读取 core/core_manifest.json 中 18 个后端编译模块（相对 app/ 的 POSIX 路径）。"""
+    path = manifest_path or DEFAULT_CORE_MANIFEST_PATH
+    if not path.exists():
+        return set()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    out: set[str] = set()
+    for key in ("compile_service_modules", "compile_route_modules"):
+        for item in raw.get(key) or []:
+            text = str(item or "").replace("\\", "/").strip()
+            if text.startswith("app/"):
+                out.add(text[4:])
+            elif text:
+                out.add(text)
+    return out
+
+
+def scan_cython_unsafe_async_handlers(tree: ast.AST, rel: str) -> list[dict[str, object]]:
+    """v2.61.3 (PB-17): 拦截 Cython .so 编译模块内把本地 async def 裸传给 Depends / Route / WebSocketRoute。"""
+    findings: list[dict[str, object]] = []
+    local_async_fns: set[str] = {
+        node.name for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name
+    }
+    if not local_async_fns:
+        return findings
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name, _parent = _call_name(node)
+        if name == "Depends":
+            target_arg: ast.AST | None = node.args[0] if node.args else None
+            if target_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "dependency":
+                        target_arg = kw.value
+                        break
+            if isinstance(target_arg, ast.Name) and target_arg.id in local_async_fns:
+                findings.append(
+                    {
+                        "rule": "NO_CYTHON_UNSAFE_ASYNC_HANDLER",
+                        "file": rel,
+                        "line": int(getattr(node, "lineno", 1)),
+                        "detail": f"Depends({target_arg.id}) passes local async def in Cython-compiled module",
+                    }
+                )
+        elif name in ("Route", "WebSocketRoute"):
+            endpoint_arg: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
+            if endpoint_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "endpoint":
+                        endpoint_arg = kw.value
+                        break
+            if isinstance(endpoint_arg, ast.Name) and endpoint_arg.id in local_async_fns:
+                findings.append(
+                    {
+                        "rule": "NO_CYTHON_UNSAFE_ASYNC_HANDLER",
+                        "file": rel,
+                        "line": int(getattr(node, "lineno", 1)),
+                        "detail": f"{name}(..., {endpoint_arg.id}) passes bare local async def in Cython-compiled module",
+                    }
+                )
+    return findings
+
+
+def scan_architecture_bounds(
+    root: pathlib.Path,
+    *,
+    compiled_relpaths: set[str] | None = None,
+) -> list[dict[str, object]]:
     findings: list[dict[str, object]] = []
     root_resolved = root.resolve()
     files: Iterable[pathlib.Path] = [root_resolved] if root_resolved.is_file() else sorted(root_resolved.rglob("*.py"))
+    eff_compiled = compiled_relpaths if compiled_relpaths is not None else load_cython_compiled_app_relpaths()
 
     for path in files:
         try:
@@ -293,6 +369,10 @@ def scan_architecture_bounds(root: pathlib.Path) -> list[dict[str, object]]:
                         }
                     )
 
+        # Rule 7: NO_CYTHON_UNSAFE_ASYNC_HANDLER (v2.61.3 PB-17, hard zero in Cython-compiled modules)
+        if rel in eff_compiled:
+            findings.extend(scan_cython_unsafe_async_handlers(tree, rel))
+
     findings.sort(key=lambda item: (str(item["rule"]), str(item["file"]), int(item["line"])))
     return findings
 
@@ -355,7 +435,7 @@ def check_against_baseline(
 
     print(
         "ARCHITECTURE_BOUNDS_OK "
-        f"(eager_grpc=0, core_import_service=0, shell_import_core=0, "
+        f"(eager_grpc=0, core_import_service=0, shell_import_core=0, cython_unsafe_async=0, "
         f"service_import_api={totals.get('NO_SERVICE_IMPORT_API', 0)}, "
         f"route_raw_thread={totals.get('NO_ROUTE_RAW_THREAD', 0)}, "
         f"route_raw_session={totals.get('NO_ROUTE_RAW_SESSION', 0)})"
