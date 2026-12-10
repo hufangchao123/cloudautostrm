@@ -76,18 +76,18 @@ flowchart LR
 
 ### 1. 10 大网盘全原生适配一览
 
-| 网盘 | 每日签到 | 登录方式 | 播放链路（`/dl2/`） | 扫盘 / 监控加速 | CAS 跨盘秒传 | 备注 |
+| 网盘 | 每日签到 | 登录方式 | 播放链路 | 扫盘 / 监控加速 | 跨盘秒传备份 | 备注 |
 |:---:|:---:|:---:|:---:|:---:|:---:|---|
-| **115 网盘 (`115`)** | ❌ | 扫码 / Cookie / OpenAPI | ✅ **真 302**（按 UA 分桶） | 扁平极速建库 + 生活事件增量 | 源 / 目标（`sha1+pre_sha1`） | 离线目录默认走轻量轮询（115 离线无生活事件） |
-| **天翼云盘 (`189`)** | ✅ | 扫码 / 短信 / 账密 | ✅ **真 302**（>1GB 回退） | 目录 `mtime` 剪枝 + 软回收区 | 源 / 目标（`md5+slice_md5`） | 内置 S3 HEAD-403 回退、30 天 `/_回收/` 与流式直传 |
-| **夸克网盘 (`quark`)** | ✅ | **网页扫码得 Cookie** / TV | ✅ **8 MiB 反代** / TV 302 | 标准目录缓存 + 云解压（SVIP） | 源 / 目标（`md5+sha1`） | 支持内外网分码率；网页扫码自动取全量 Cookie |
-| **UC 网盘 (`uc`)** | ❌ | **网页扫码自动得 Cookie** | ✅ **8 MiB 窗口流式反代** | 标准目录缓存 + 云解压（SVIP） | 源 / 目标（`md5+sha1`） | 绕过无终点 Range 限速，支持中途自动续链 |
-| **移动云盘 (`139`)** | ✅ | **网页短信自动换 Token** | ✅ **真 302** | 目录 `mtime` 剪枝 | 源 / 目标（`sha256`） | 支持免 OpenList 原生直传与旧版 CASX 侧车迁移 |
-| **123 云盘 (`123pan`)** | ❌ | 短信 / 账密 / OpenAPI V2 | ✅ **真 302** | OpenAPI V2 游标直列 | 源 / 目标（`md5`） | 支持 `open_client_id/secret` 按 `fid` 直取 |
-| **阿里云盘 (`aliyun`)** | ❌ | App 扫码 / OpenAPI | ✅ **真 302** | 目录 `mtime` + `openFile/search` | 源 / 目标（`sha1`） | 支持 OAuth 跨进程刷新锁防并发互踢 |
-| **百度网盘 (`baidu`)** | ✅ | 扫码 / Cookie | 需代理 / 同步 | 二级目录分治 `listall` | 暂不作为 302 直连 | 完整支持签到、转存、监控整理与跨盘同步 |
-| **光鸭云盘 (`guangya`)** | ❌ | 手机短信 / Token | ✅ **8 MiB 窗口流式反代** | 标准目录缓存 | 源 | 支持跨进程刷新锁与自动代理续链 |
-| **迅雷云盘 (`xunlei`)** | ❌ | 扫码 / Token | 同步 / 转存 | 标准目录缓存 | — | 支持 OAuth 跨进程刷新锁与追剧转存 |
+| **115 网盘** | ❌ | 扫码 / Cookie / 开放平台 | ✅ **真 302**（按客户端分流） | 扁平极速建库 + 生活事件增量 | **双向秒传**（可作源盘备份，也可接收秒传） | 离线目录默认走轻量轮询（115 离线不触发生活事件） |
+| **天翼云盘** | ✅ | 扫码 / 短信 / 账密 | ✅ **真 302**（>1GB 回退） | 目录时间戳剪枝 + 软回收站 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持大文件分片流式直传与 30 天安全回收站 |
+| **夸克网盘** | ✅ | **网页扫码拿 Cookie** / TV | ✅ **8 MiB 代理** / TV 302 | 标准目录缓存 + 云解压（SVIP） | **双向秒传**（可作源盘备份，也可接收秒传） | 支持内外网分码率；网页扫码自动取全量 Cookie |
+| **UC 网盘** | ❌ | **网页扫码自动拿 Cookie** | ✅ **8 MiB 窗口流式代理** | 标准目录缓存 + 云解压（SVIP） | **双向秒传**（可作源盘备份，也可接收秒传） | 绕过无终点限速，支持播放中途自动续链 |
+| **移动云盘** | ✅ | **网页短信自动换令牌** | ✅ **真 302** | 目录时间戳剪枝 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持免挂载原生直传与旧版灾备小文件迁移 |
+| **123 云盘** | ❌ | 短信 / 账密 / 开放平台 V2 | ✅ **真 302** | 开放平台 V2 游标直列 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持开放平台密钥按文件 ID 直取直链 |
+| **阿里云盘** | ❌ | App 扫码 / 开放平台 | ✅ **真 302** | 目录时间戳 + 官方文件检索 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持跨进程令牌刷新锁，防止多任务互踢掉线 |
+| **百度网盘** | ✅ | 扫码 / Cookie | 需代理 / 同步 | 二级目录分治列举 | 暂不支持秒传 | 完整支持每日签到、转存、监控整理与跨盘同步 |
+| **光鸭云盘** | ❌ | 手机短信 / 令牌 | ✅ **8 MiB 窗口流式代理** | 标准目录缓存 | **仅作备份源**（支持供其他盘读取备份） | 支持跨进程令牌刷新锁与自动代理续链 |
+| **迅雷云盘** | ❌ | 扫码 / 令牌 | 同步 / 转存 | 标准目录缓存 | 暂不支持秒传 | 支持跨进程令牌刷新锁与追剧转存 |
 
 ### 2. 六大核心自动化板块
 
@@ -104,26 +104,58 @@ flowchart LR
 
 > ⚠️ 前提：已安装 Docker 与 Docker Compose（支持 `linux/amd64` 与 `linux/arm64`）。**无需自行编译，直接拉取 `ghcr.io/hufangchao123/cloudautostrm:latest` 即享完整免费核心引擎。**
 
-### 方式 1：Docker Compose（推荐 · 支持国内加速镜像源）
+### 方式 1：Docker Compose（推荐 · 直接复制 `docker-compose.yml` 启动）
 
+无论是 Linux 终端还是 **1Panel / 飞牛 fnOS / 群晖 / 极空间 / Portainer** 的 Compose 面板，直接新建目录（提前创建 `data` 和 `strm` 文件夹）并粘贴下方 `docker-compose.yml` 即可启动，**无需 `git clone` 仓库**：
+
+```yaml
+name: cloudautostrm
+services:
+  cloudautostrm:
+    image: ghcr.io/hufangchao123/cloudautostrm:latest
+    # 国内机器直连 GHCR 较慢时，可注释上一行，改用下方任一国内加速源：
+    # image: ghcr.nju.edu.cn/hufangchao123/cloudautostrm:latest
+    # image: ghcr.m.daocloud.io/hufangchao123/cloudautostrm:latest
+    container_name: cloudautostrm
+    restart: unless-stopped
+    ports:
+      - "5115:5115"     # Web 管理台、API、/dl/ 与 /dl2/ 播放、/dav/ 只读 WebDAV 均走此端口
+      # - "8097:8097"   # 可选：开启 Emby/Jellyfin 外网透明 302 反代时取消注释（需与后台监听端口一致）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: Asia/Shanghai
+      LOG_LEVEL: INFO
+      RUN_MIGRATIONS: "1"
+      SCHEDULER_ENABLED: "true"
+      DB_DRIVER: sqlite
+      DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"
+      DUAL_PROCESS_PLAYBACK: "1"
+      REVERSE_PROXY_302_ENABLED: auto
+      DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "2"
+      DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "1.0"
+    volumes:
+      - ./data:/app/backend/data     # 必须持久化：数据库与加密主密钥 secrets.json 均在此目录
+      - ./strm:/strm                 # .strm 与 NFO/海报输出目录（需同步挂载给 Emby/Jellyfin）
+      # - /你的本地媒体目录:/media:ro # 可选：需整理宿主机本地硬盘视频时取消注释
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5115/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+```
+
+SSH 终端启动命令：
 ```bash
-git clone https://github.com/hufangchao123/cloudautostrm.git
-cd cloudautostrm
-cp .env.example .env
 mkdir -p data strm
-
-# 国内机器直连 GHCR 较慢时，可在 .env 中改用以下任一加速源：
-# CLOUDAUTOSTRM_IMAGE=ghcr.nju.edu.cn/hufangchao123/cloudautostrm:latest   # 南大加速
-# CLOUDAUTOSTRM_IMAGE=ghcr.m.daocloud.io/hufangchao123/cloudautostrm:latest # DaoCloud 加速
-
-# 拉取官方完整镜像启动（切勿在公开壳仓库使用 --build，否则不带核心引擎）
 docker compose pull && docker compose up -d
 
-# 约 15~25 秒后查看健康状态
+# 约 15~25 秒后查看健康状态（返回 ok 即启动完成）
 curl -s http://127.0.0.1:5115/api/health
 ```
 
-> 也可直接使用 `deploy/` 目录下的标准编排：进入 `deploy/` 目录，复制 `.env.example` 为 `.env` 后运行 `docker compose -f cloudautostrm.compose.yaml -p cloudautostrm up -d`（`deploy` Compose 默认映射宿主机端口 `5116:5115`，详见 `deploy/DEPLOYMENT.md`）。
+> 提示：若你本身已完整拉取了仓库，也可直接参考仓库内自带的 [`docker-compose.yml`](docker-compose.yml) 与 [`.env.example`](.env.example)，但切勿在公开壳仓库目录执行 `--build`（公开壳源码不含闭源核心引擎）。
 
 ### 方式 2：Docker CLI 一行命令启动（SQLite）
 
@@ -134,8 +166,8 @@ docker run -d \
   --name cloudautostrm \
   --restart unless-stopped \
   -p 5115:5115 \
-  -p 8097:8097 \
   -e TZ=Asia/Shanghai \
+  -e RUN_MIGRATIONS=1 \
   -e DRIVE_CREDENTIALS_ENCRYPT_ALL=1 \
   -e DUAL_PROCESS_PLAYBACK=1 \
   -e REVERSE_PROXY_302_ENABLED=auto \
@@ -143,18 +175,57 @@ docker run -d \
   -v ~/cloudautostrm/strm:/strm \
   ghcr.io/hufangchao123/cloudautostrm:latest
 ```
-> 若需整理宿主机本地目录，追加 `-v /你的媒体目录:/media:ro`；国内机可将镜像前缀替换为 `ghcr.nju.edu.cn/` 或 `ghcr.m.daocloud.io/`。
+> 如需开启 Emby/Jellyfin 透明反代额外追加 `-p 8097:8097`；如需整理宿主机本地目录追加 `-v /你的媒体目录:/media:ro`；国内机可将镜像前缀替换为 `ghcr.nju.edu.cn/` 或 `ghcr.m.daocloud.io/`。
 
 ### 方式 3：MySQL 8.0 生产版（大库 / 高并发推荐）
 
-媒体库超过数万文件或经常多任务并发写库时，推荐使用 `deploy/cloudautostrm-mysql.compose.yaml`（完整说明见 `deploy/DEPLOYMENT.md`）：
+媒体库超过数万文件或经常多任务并发写库时，建议直接用下方带 `mysql:8.0` 的 `docker-compose.yml` 避开 SQLite 写锁排队（启动前请先创建 `data`、`strm`、`mysql-data` 三个目录并替换强密码）：
 
-```bash
-cd deploy
-cp .env.example .env
-# ⚠️ 请务必修改 .env 中的 MYSQL_ROOT_PASSWORD 与 MYSQL_PASSWORD 为强密码！
-mkdir -p data strm mysql-data
-docker compose -f cloudautostrm-mysql.compose.yaml -p cloudautostrm-prod up -d
+```yaml
+name: cloudautostrm-prod
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: cloudautostrm-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --max-connections=200
+    environment:
+      TZ: Asia/Shanghai
+      MYSQL_ROOT_PASSWORD: 请替换为强密码_ROOT
+      MYSQL_DATABASE: cloudautostrm
+      MYSQL_USER: cloudautostrm
+      MYSQL_PASSWORD: 请替换为强密码_APP
+    volumes:
+      - ./mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      retries: 10
+
+  cloudautostrm:
+    image: ghcr.io/hufangchao123/cloudautostrm:latest
+    container_name: cloudautostrm
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "5115:5115"
+      # - "8097:8097" # 可选：开启 Emby/Jellyfin 外网透明 302 反代时取消注释
+    environment:
+      TZ: Asia/Shanghai
+      DB_DRIVER: mysql
+      DATABASE_URL: mysql+pymysql://cloudautostrm:请替换为强密码_APP@mysql:3306/cloudautostrm?charset=utf8mb4
+      RUN_MIGRATIONS: "1"
+      DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"
+      DUAL_PROCESS_PLAYBACK: "1"
+      REVERSE_PROXY_302_ENABLED: auto
+    volumes:
+      - ./data:/app/backend/data
+      - ./strm:/strm
 ```
 > 已有 SQLite 历史数据？启动 MySQL 版容器后可一键无损迁移：`docker exec -it cloudautostrm /app/migrate-to-mysql.sh --dry-run` → `docker exec -it cloudautostrm /app/migrate-to-mysql.sh -y`。
 
