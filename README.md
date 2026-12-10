@@ -7,7 +7,7 @@
 **Open-Core 一体化云盘影视自动化中心：10 大网盘追剧转存 · 自适应监控整理 · NFO 刮削 · STRM 生成 · 302 秒播 / WebDAV / CAS 多盘灾备 · AI 运维助手**
 
 [![Version](https://img.shields.io/badge/Version-v2.61.1-15803d?style=flat-square)](./CHANGELOG.md)
-[![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Free%20Core-blue?style=flat-square)](./LICENSE)
+[![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Compiled%20Core-blue?style=flat-square)](./LICENSE)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
 [![Telegram Group](https://img.shields.io/badge/Telegram-%E4%BA%A4%E6%B5%81%E7%BE%A4%20%40cloudautostrm-229ED9?style=flat-square&logo=telegram&logoColor=white)](https://t.me/cloudautostrm)
@@ -22,8 +22,8 @@
 > [!IMPORTANT]
 > ## Open-Core 架构与镜像说明（新用户必读）
 >
-> **cloudautostrm** 采用 **「AGPL-3.0 开源控制面 + 免费零联网核心引擎」** 双进程隔离架构：
-> - **✅ 普通用户部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置完整 Cython 原生 `.so` 高性能播放/反代/CAS 核心引擎，**全功能永久免费、绝对零联网验权**。
+> **cloudautostrm** 采用 **「AGPL-3.0 开源控制面 + 原生编译核心引擎」** 双进程隔离架构：
+> - **✅ 普通用户部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置完整 Cython 原生 `.so` 高性能播放/反代/CAS 核心引擎，**全功能开箱即用、零联网本地运行**。
 > - **🧩 本公开仓库定位**：完整开源外层控制面（`backend/`）、Web 控制台（`frontend/`）与编排脚本（遵循 **AGPL-3.0**）。仓库内 `Dockerfile` 用于构建**纯开源控制面外壳**（不内置播放核心，无核心时 `/dl2/*` 与 `/dav/*` 安全返回 `503 CORE_ENGINE_UNAVAILABLE`，可通过 [docs/CORE_PROTOCOL.md](docs/CORE_PROTOCOL.md) 对接外部核心边车）；**直接用本仓库源码 `docker build` 不带播放核心，日常部署请直接拉取上方官方镜像**。
 
 > [!CAUTION]
@@ -102,7 +102,7 @@ flowchart LR
 
 ## 三、3 分钟快速启动（推荐直接拉取官方镜像）
 
-> ⚠️ 前提：已安装 Docker 与 Docker Compose（支持 `linux/amd64` 与 `linux/arm64`）。**无需自行编译，直接拉取 `ghcr.io/hufangchao123/cloudautostrm:latest` 即享完整免费核心引擎。**
+> ⚠️ 前提：已安装 Docker 与 Docker Compose（支持 `linux/amd64` 与 `linux/arm64`）。**无需自行编译，直接拉取 `ghcr.io/hufangchao123/cloudautostrm:latest` 即享完整核心引擎。**
 
 ### 方式 1：Docker Compose（推荐 · 直接复制 `docker-compose.yml` 启动）
 
@@ -319,4 +319,4 @@ cloudautostrm/
 └── scripts/                  # 部署、隔离验证与防泄露公开同步脚本
 ```
 
-本项目严格遵循 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 开源发布（早期历史起点归属见 [`ORIGIN.md`](./ORIGIN.md)）；官方完整镜像内含的独立编译核心引擎随官方镜像**永久全功能免费分发、绝对零联网**。本项目仅供个人技术学习与家庭个人媒体库整理研究，严禁用于商业盈利或侵权用途。
+本项目严格遵循 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 开源发布（早期历史起点归属见 [`ORIGIN.md`](./ORIGIN.md)）；官方完整镜像内含的独立编译核心引擎随官方镜像**开箱即用、零联网本地运行**。本项目仅供个人技术学习与家庭个人媒体库整理研究，严禁用于商业盈利或侵权用途。
