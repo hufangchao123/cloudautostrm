@@ -6,7 +6,7 @@
 
 **Open-Core 一体化云盘影视自动化中心：10 大网盘追剧转存 · 自适应监控整理 · NFO 刮削 · STRM 生成 · 302 秒播 / WebDAV / CAS 多盘灾备 · AI 运维助手**
 
-[![Version](https://img.shields.io/badge/Version-v2.61.0-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.61.1-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Free%20Core-blue?style=flat-square)](./LICENSE)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -76,18 +76,18 @@ flowchart LR
 
 ### 1. 10 大网盘全原生适配一览
 
-| 网盘 | 每日签到 | 登录方式 | 播放链路（`/dl2/`） | 扫盘 / 监控加速 | CAS 跨盘秒传 | 备注 |
+| 网盘 | 每日签到 | 登录方式 | 播放链路 | 扫盘 / 监控加速 | 跨盘秒传备份 | 备注 |
 |:---:|:---:|:---:|:---:|:---:|:---:|---|
-| **115 网盘 (`115`)** | ❌ | 扫码 / Cookie / OpenAPI | ✅ **真 302**（按 UA 分桶） | 扁平极速建库 + 生活事件增量 | 源 / 目标（`sha1+pre_sha1`） | 离线目录默认走轻量轮询（115 离线无生活事件） |
-| **天翼云盘 (`189`)** | ✅ | 扫码 / 短信 / 账密 | ✅ **真 302**（>1GB 回退） | 目录 `mtime` 剪枝 + 软回收区 | 源 / 目标（`md5+slice_md5`） | 内置 S3 HEAD-403 回退、30 天 `/_回收/` 与流式直传 |
-| **夸克网盘 (`quark`)** | ✅ | **网页扫码得 Cookie** / TV | ✅ **8 MiB 反代** / TV 302 | 标准目录缓存 + 云解压（SVIP） | 源 / 目标（`md5+sha1`） | 支持内外网分码率；网页扫码自动取全量 Cookie |
-| **UC 网盘 (`uc`)** | ❌ | **网页扫码自动得 Cookie** | ✅ **8 MiB 窗口流式反代** | 标准目录缓存 + 云解压（SVIP） | 源 / 目标（`md5+sha1`） | 绕过无终点 Range 限速，支持中途自动续链 |
-| **移动云盘 (`139`)** | ✅ | **网页短信自动换 Token** | ✅ **真 302** | 目录 `mtime` 剪枝 | 源 / 目标（`sha256`） | 支持免 OpenList 原生直传与旧版 CASX 侧车迁移 |
-| **123 云盘 (`123pan`)** | ❌ | 短信 / 账密 / OpenAPI V2 | ✅ **真 302** | OpenAPI V2 游标直列 | 源 / 目标（`md5`） | 支持 `open_client_id/secret` 按 `fid` 直取 |
-| **阿里云盘 (`aliyun`)** | ❌ | App 扫码 / OpenAPI | ✅ **真 302** | 目录 `mtime` + `openFile/search` | 源 / 目标（`sha1`） | 支持 OAuth 跨进程刷新锁防并发互踢 |
-| **百度网盘 (`baidu`)** | ✅ | 扫码 / Cookie | 需代理 / 同步 | 二级目录分治 `listall` | 暂不作为 302 直连 | 完整支持签到、转存、监控整理与跨盘同步 |
-| **光鸭云盘 (`guangya`)** | ❌ | 手机短信 / Token | ✅ **8 MiB 窗口流式反代** | 标准目录缓存 | 源 | 支持跨进程刷新锁与自动代理续链 |
-| **迅雷云盘 (`xunlei`)** | ❌ | 扫码 / Token | 同步 / 转存 | 标准目录缓存 | — | 支持 OAuth 跨进程刷新锁与追剧转存 |
+| **115 网盘** | ❌ | 扫码 / Cookie / 开放平台 | ✅ **真 302**（按客户端分流） | 扁平极速建库 + 生活事件增量 | **双向秒传**（可作源盘备份，也可接收秒传） | 离线目录默认走轻量轮询（115 离线不触发生活事件） |
+| **天翼云盘** | ✅ | 扫码 / 短信 / 账密 | ✅ **真 302**（>1GB 回退） | 目录时间戳剪枝 + 软回收站 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持大文件分片流式直传与 30 天安全回收站 |
+| **夸克网盘** | ✅ | **网页扫码拿 Cookie** / TV | ✅ **8 MiB 代理** / TV 302 | 标准目录缓存 + 云解压（SVIP） | **双向秒传**（可作源盘备份，也可接收秒传） | 支持内外网分码率；网页扫码自动取全量 Cookie |
+| **UC 网盘** | ❌ | **网页扫码自动拿 Cookie** | ✅ **8 MiB 窗口流式代理** | 标准目录缓存 + 云解压（SVIP） | **双向秒传**（可作源盘备份，也可接收秒传） | 绕过无终点限速，支持播放中途自动续链 |
+| **移动云盘** | ✅ | **网页短信自动换令牌** | ✅ **真 302** | 目录时间戳剪枝 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持免挂载原生直传与旧版灾备小文件迁移 |
+| **123 云盘** | ❌ | 短信 / 账密 / 开放平台 V2 | ✅ **真 302** | 开放平台 V2 游标直列 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持开放平台密钥按文件 ID 直取直链 |
+| **阿里云盘** | ❌ | App 扫码 / 开放平台 | ✅ **真 302** | 目录时间戳 + 官方文件检索 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持跨进程令牌刷新锁，防止多任务互踢掉线 |
+| **百度网盘** | ✅ | 扫码 / Cookie | 需代理 / 同步 | 二级目录分治列举 | 暂不支持秒传 | 完整支持每日签到、转存、监控整理与跨盘同步 |
+| **光鸭云盘** | ❌ | 手机短信 / 令牌 | ✅ **8 MiB 窗口流式代理** | 标准目录缓存 | **仅作备份源**（支持供其他盘读取备份） | 支持跨进程令牌刷新锁与自动代理续链 |
+| **迅雷云盘** | ❌ | 扫码 / 令牌 | 同步 / 转存 | 标准目录缓存 | 暂不支持秒传 | 支持跨进程令牌刷新锁与追剧转存 |
 
 ### 2. 六大核心自动化板块
 
@@ -239,7 +239,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、架构说明、10 盘矩阵与快速上手
 ├── ORIGIN.md                 # 早期历史起点与开源归属说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.61.0 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v2.61.1 全版本详细变更日志
 ├── Dockerfile                # 纯开源控制面构建文件（官方完整镜像由 CI 发布至 GHCR）
 ├── backend/                  # FastAPI 控制面后端源码、Alembic 迁移、门禁脚本与 pytest
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码
