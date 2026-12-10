@@ -11127,6 +11127,12 @@ export interface components {
             /** Intranet Cidrs */
             intranet_cidrs?: string[];
             /**
+             * Pan123 Transport
+             * @default redirect
+             * @enum {string}
+             */
+            pan123_transport: "redirect" | "proxy" | "wan_proxy";
+            /**
              * Proxy Path Offset
              * @default -1
              */
@@ -11262,6 +11268,8 @@ export interface components {
             dl2_url_token?: string | null;
             /** Intranet Cidrs */
             intranet_cidrs?: string[] | null;
+            /** Pan123 Transport */
+            pan123_transport?: ("redirect" | "proxy" | "wan_proxy") | null;
             /** Proxy Path Offset */
             proxy_path_offset?: number | null;
             /** Proxy Targets */
@@ -17904,8 +17912,12 @@ export interface components {
             pdir_fid?: string | null;
             /** Resolved Pdir Fid */
             resolved_pdir_fid?: string | null;
+            /** Root Dir Names */
+            root_dir_names?: string[];
             /** Sample Names */
             sample_names?: string[];
+            /** Share Title */
+            share_title?: string | null;
             /** Shareurl */
             shareurl: string;
             /** Suggested Account Name */

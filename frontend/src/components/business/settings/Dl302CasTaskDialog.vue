@@ -111,7 +111,7 @@ const status = ref('all')
 const page = ref(1)
 const pageSize = ref(10)
 
-let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollTimer: number | null = null
 let pollInFlight = false
 let pollDelayMs = 3000
 let pollSession = 0

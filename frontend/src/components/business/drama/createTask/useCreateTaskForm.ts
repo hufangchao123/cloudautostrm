@@ -19,6 +19,14 @@ import { extractErrorMessage } from '@/lib/driveAuth'
 import type { DramaTaskPreset } from '@/types/dramaLauncher'
 import type { TaskItem, SharePreviewItem, DriveBrowseItem, TaskShareUrlItem } from '@/types/tasks'
 import type { TMDBBrief } from '@/types/media'
+import {
+  buildSavepathAutoMeta,
+  normalizeSavepath,
+  recommendDramaSavepaths,
+  type SavepathAutoMeta,
+  type SavepathCandidate,
+  type SavepathRecommendMode,
+} from './savepathRecommend'
 
 export interface CreateTaskSheetProps {
   open: boolean
@@ -567,8 +575,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
    */
   const initializedFormKey = ref('')
 
-  // v2.41.3: 保存路径双推荐胶囊状态（落转存目录优先 vs 直达媒体库）与偏好记忆
-  type SavepathRecommendMode = 'transfer' | 'library'
+  // v2.41.3 / v2.61.2: 保存路径双推荐胶囊状态（落转存目录优先 vs 直达媒体库）与跨盘自动重锚元数据
   const SAVEPATH_PREF_STORAGE_KEY = 'casx:drama_savepath_mode'
   function loadSavepathModePref(): SavepathRecommendMode {
     try {
@@ -579,9 +586,10 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
   }
   const savepathModePref = ref<SavepathRecommendMode>(loadSavepathModePref())
   const savepathCandidates = ref<{
-    transfer: { path: string; source: string } | null
-    library: { path: string; source: string } | null
+    transfer: SavepathCandidate | null
+    library: SavepathCandidate | null
   }>({ transfer: null, library: null })
+  const appliedSavepathAuto = ref<SavepathAutoMeta | null>(null)
 
   function clearTransientDialogState() {
     if (autoPreviewTimer.value) {
@@ -596,6 +604,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     backupPreviewUrl.value = ''
     expandedPlugins.value = new Set()
     savepathCandidates.value = { transfer: null, library: null }
+    appliedSavepathAuto.value = null
   }
 
   onBeforeUnmount(() => {
@@ -1321,13 +1330,6 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     state.preferred_accounts.splice(index, 1)
   }
 
-  function normalizeSavepath(value: string) {
-    const s = String(value || '').trim()
-    if (!s) return ''
-    const normalized = `/${s}`.replace(/\/+/g, '/')
-    return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized
-  }
-
   function currentDriveType() {
     if (state.account_choice !== '__AUTO__') {
       const acc = (accountsData.value || []).find(a => String(a.name) === state.account_choice)
@@ -1336,54 +1338,14 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     const dt = detectDriveTypeByUrl(state.shareurl)
     if (dt) return String(dt)
     if (state.preferred_accounts.length > 0) {
-      const pref = (accountsData.value || []).find(a => String(a.name) === state.preferred_accounts[0])
-      if (pref) return String(pref.drive_type || '').trim() || null
+      for (const pname of state.preferred_accounts) {
+        const pref = (accountsData.value || []).find(a => String(a.name) === pname && a.enabled !== false)
+        if (pref) return String(pref.drive_type || '').trim() || null
+      }
+      const prefAny = (accountsData.value || []).find(a => String(a.name) === state.preferred_accounts[0])
+      if (prefAny) return String(prefAny.drive_type || '').trim() || null
     }
     return null
-  }
-
-  function categoryFromTmdb(mt: string, detail: any) {
-    const mediaType = String(mt || '').toLowerCase()
-    if (mediaType === 'movie') return '电影'
-    const genres = Array.isArray(detail?.genres) ? detail.genres : []
-    const ids = new Set<number>()
-    const names = new Set<string>()
-    for (const g of genres) {
-      const id = Number((g as any)?.id)
-      if (Number.isFinite(id) && id > 0) ids.add(id)
-      const n = String((g as any)?.name || '').trim().toLowerCase()
-      if (n) names.add(n)
-    }
-    const hasAnime = ids.has(16) || Array.from(names).some(n => n.includes('animation') || n.includes('动画'))
-    if (hasAnime) return '动漫'
-    const varietyIds = new Set([10764, 10767, 10763])
-    const hasVariety = Array.from(varietyIds).some(id => ids.has(id)) || Array.from(names).some(n => n.includes('reality') || n.includes('talk') || n.includes('真人秀') || n.includes('脱口秀'))
-    if (hasVariety) return '综艺'
-    return '电视剧'
-  }
-
-  function ensureCategorySegment(base: string, category: string) {
-    const p = normalizeSavepath(base)
-    const c = String(category || '').trim()
-    if (!p || !c) return p
-    const segs = p.split('/').filter(Boolean)
-    if (segs.includes(c)) return p
-    return normalizeSavepath(`${p}/${c}`)
-  }
-
-  function yearFromTmdbDetail(mt: string, detail: any) {
-    const mediaType = String(mt || '').toLowerCase()
-    const raw = mediaType === 'movie' ? String(detail?.release_date || '') : String(detail?.first_air_date || '')
-    if (raw.length >= 4 && /^\d{4}/.test(raw)) return Number(raw.slice(0, 4))
-    return null
-  }
-
-  function appendYearSuffix(name: string, year: number | null) {
-    const n = String(name || '').trim()
-    if (!n) return ''
-    if (!year || !Number.isFinite(year) || year < 1900 || year > 2100) return n
-    if (/\(\d{4}\)\s*$/.test(n)) return n
-    return `${n}(${year})`
   }
 
   async function getTmdbDetailForCurrent() {
@@ -1428,152 +1390,6 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     }
   }
 
-  function matchCategoryRuleTarget(mt: string, detail: any, rules: CategoryRules | null): string {
-    if (!rules) return ''
-    const bucket = mt === 'movie' ? (rules.movie || []) : (rules.tv || [])
-    if (!bucket.length) return ''
-    const genreIds = new Set<number>(
-      (Array.isArray(detail?.genres) ? detail.genres : [])
-        .map((g: any) => Number(g?.id))
-        .filter((id: number) => Number.isFinite(id) && id > 0),
-    )
-    const origLang = String(detail?.original_language || '').trim().toLowerCase()
-    const countries = new Set<string>(
-      (Array.isArray(detail?.origin_country) ? detail.origin_country : [])
-        .map((c: any) => String(c || '').trim().toUpperCase())
-        .filter(Boolean),
-    )
-    for (const rule of bucket) {
-      const m = rule.match
-      if (!m || Object.keys(m).length === 0) {
-        return normalizeSavepath(rule.target)
-      }
-      let matched = true
-      if (Array.isArray(m.genre_ids) && m.genre_ids.length > 0) {
-        const want = m.genre_ids.map((x) => Number(x))
-        if (!want.some((id) => genreIds.has(id))) matched = false
-      }
-      if (matched && Array.isArray(m.original_language) && m.original_language.length > 0) {
-        const langs = m.original_language.map((x) => String(x).trim().toLowerCase())
-        if (!origLang || !langs.includes(origLang)) matched = false
-      }
-      if (matched && Array.isArray(m.origin_country) && m.origin_country.length > 0) {
-        const cs = m.origin_country.map((x) => String(x).trim().toUpperCase())
-        if (!cs.some((c) => countries.has(c))) matched = false
-      }
-      if (matched && rule.target) {
-        return normalizeSavepath(rule.target)
-      }
-    }
-    return ''
-  }
-
-  function resolveTargetAccountForRecommend(dt: string | null) {
-    const list = accountsData.value || []
-    const chosenAcc = state.account_choice !== '__AUTO__'
-      ? state.account_choice
-      : (state.preferred_accounts[0] || '')
-    if (chosenAcc) {
-      const exact = list.find((a) => String(a.name) === chosenAcc)
-      if (exact) return exact
-    }
-    if (dt) {
-      const sameType = list.filter((a) => String(a.drive_type || '').trim() === dt && a.enabled !== false)
-      if (sameType.length) return sameType[0]
-      const anySame = list.find((a) => String(a.drive_type || '').trim() === dt)
-      if (anySame) return anySame
-    }
-    return null
-  }
-
-  function findDriveTransferRoot(
-    dt: string | null,
-    sources: MonitorSourceItem[],
-  ): { root: string; source: string } {
-    const list = accountsData.value || []
-    const targetAcc = resolveTargetAccountForRecommend(dt)
-    const chosenName = targetAcc ? String(targetAcc.name) : ''
-
-    // 1) 优先取当前账号自身配置的「默认转存目录」（零监控依赖）
-    if (targetAcc) {
-      const accTransfer = normalizeSavepath(String((targetAcc.config as any)?.default_transfer_dir || ''))
-      if (accTransfer && accTransfer !== '/') {
-        return { root: accTransfer, source: `${targetAcc.name} 默认转存目录` }
-      }
-    }
-    // 2) 其次取当前账号关联的监控整理源目录
-    if (chosenName) {
-      const src = sources.find(
-        (s) => s.source_type === 'account' && s.account_name === chosenName && normalizeSavepath(s.dir_path) && normalizeSavepath(s.dir_path) !== '/',
-      )
-      if (src) {
-        return { root: normalizeSavepath(src.dir_path), source: `${chosenName} 监控源目录` }
-      }
-    }
-    // 3) 其次取同网盘类型其他启用账号的默认转存目录或监控源
-    if (dt) {
-      const dtAccounts = list.filter((a) => String(a.drive_type || '').trim() === dt && a.enabled !== false)
-      for (const a of dtAccounts) {
-        const p = normalizeSavepath(String((a.config as any)?.default_transfer_dir || ''))
-        if (p && p !== '/') return { root: p, source: `${a.name} 默认转存目录` }
-      }
-      const dtNames = new Set(dtAccounts.map((a) => String(a.name)))
-      const src = sources.find(
-        (s) => s.source_type === 'account' && s.account_name && dtNames.has(s.account_name) && normalizeSavepath(s.dir_path) && normalizeSavepath(s.dir_path) !== '/',
-      )
-      if (src) {
-        return { root: normalizeSavepath(src.dir_path), source: `${src.account_name} 监控源目录` }
-      }
-    }
-    return { root: '', source: '' }
-  }
-
-  function findDriveLibraryRoot(
-    dt: string | null,
-    sources: MonitorSourceItem[],
-    jobs: OrganizeTaskItem[],
-  ): { root: string; source: string } {
-    const list = accountsData.value || []
-    const targetAcc = resolveTargetAccountForRecommend(dt)
-    const chosenName = targetAcc ? String(targetAcc.name) : ''
-
-    // 1) 优先取当前账号自身配置的「默认媒体库根目录」
-    if (targetAcc) {
-      const accLib = normalizeSavepath(String((targetAcc.config as any)?.default_library_root || ''))
-      if (accLib && accLib !== '/') {
-        return { root: accLib, source: `${targetAcc.name} 默认媒体库` }
-      }
-    }
-    // 2) 其次取同账号 / 同网盘类型的监控整理目标库
-    const sourceById = new Map<number, MonitorSourceItem>()
-    for (const s of sources) sourceById.set(s.id, s)
-    if (chosenName) {
-      for (const j of jobs) {
-        const s = sourceById.get(j.source_id)
-        const tr = normalizeSavepath(j.target_root)
-        if (s && s.account_name === chosenName && tr && tr !== '/') {
-          return { root: tr, source: `${chosenName} 监控目标库` }
-        }
-      }
-    }
-    if (dt) {
-      const dtAccounts = list.filter((a) => String(a.drive_type || '').trim() === dt && a.enabled !== false)
-      for (const a of dtAccounts) {
-        const p = normalizeSavepath(String((a.config as any)?.default_library_root || ''))
-        if (p && p !== '/') return { root: p, source: `${a.name} 默认媒体库` }
-      }
-      const dtNames = new Set(dtAccounts.map((a) => String(a.name)))
-      for (const j of jobs) {
-        const s = sourceById.get(j.source_id)
-        const tr = normalizeSavepath(j.target_root)
-        if (s && s.account_name && dtNames.has(s.account_name) && tr && tr !== '/') {
-          return { root: tr, source: `${s.account_name} 监控目标库` }
-        }
-      }
-    }
-    return { root: '', source: '' }
-  }
-
   function applySavepathCandidate(mode: SavepathRecommendMode, showToast = false) {
     const picked = mode === 'transfer' ? savepathCandidates.value.transfer : savepathCandidates.value.library
     if (!picked?.path) return
@@ -1586,6 +1402,7 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     state.savepath = picked.path
     savepathLastApplied.value = picked.path
     savepathTouched.value = false
+    appliedSavepathAuto.value = buildSavepathAutoMeta(picked, false)
     if (showToast) {
       toast.success(`已切换为${mode === 'transfer' ? '落转存目录' : '直达媒体库'}：${picked.path}`)
     }
@@ -1603,47 +1420,24 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     ])
     if (runId !== autoLocateRunId.value) return
 
-    const mt = String(state.tmdb_media_type || '').toLowerCase()
-    const category = categoryFromTmdb(mt, detail)
-    const titleFromTmdb = String(detail?.name || detail?.title || '').trim()
-    const baseNameSeg = String(state.taskname || '').trim() || titleFromTmdb
-    const year = yearFromTmdbDetail(mt, detail)
-    const nameSeg = appendYearSuffix(baseNameSeg, year)
-    if (!nameSeg) return
-
-    // 1) 计算「落转存目录」候选（默认首选：先落转存目录，交给监控整理统一分类入库）
-    const transferInfo = findDriveTransferRoot(dt, monitorCtx.sources)
-    const transferCandidate = transferInfo.root
-      ? { path: normalizeSavepath(`${transferInfo.root}/${nameSeg}`), source: transferInfo.source }
-      : null
-
-    // 2) 计算「直达媒体库」候选（按账号默认媒体库 / 监控目标库 + 分类规则推导，彻底不抄历史任务防套娃）
-    const libInfo = findDriveLibraryRoot(dt, monitorCtx.sources, monitorCtx.jobs)
-    const ruleTarget = matchCategoryRuleTarget(mt, detail, rules)
-    let libRoot = ''
-    if (ruleTarget) {
-      if (libInfo.root && ruleTarget.startsWith('/媒体库/') && libInfo.root !== '/媒体库') {
-        libRoot = normalizeSavepath(`${libInfo.root}${ruleTarget.slice('/媒体库'.length)}`)
-      } else if (libInfo.root && ruleTarget === '/媒体库') {
-        libRoot = libInfo.root
-      } else {
-        libRoot = ruleTarget
-      }
-    } else if (libInfo.root) {
-      libRoot = ensureCategorySegment(libInfo.root, category)
-    } else {
-      libRoot = normalizeSavepath(`/媒体库/${category}`)
-    }
-    const libraryCandidate = libRoot
-      ? {
-          path: normalizeSavepath(`${libRoot}/${nameSeg}`),
-          source: libInfo.source ? `${libInfo.source} + 分类规则` : '默认分类规则',
-        }
-      : null
+    const rec = recommendDramaSavepaths({
+      accounts: accountsData.value || [],
+      accountChoice: state.account_choice,
+      preferredAccounts: state.preferred_accounts,
+      driveType: dt,
+      mediaType: String(state.tmdb_media_type || '').toLowerCase(),
+      taskname: state.taskname,
+      tmdbDetail: detail,
+      categoryRules: rules,
+      monitorSources: monitorCtx.sources,
+      organizeTasks: monitorCtx.jobs,
+      modePref: savepathModePref.value,
+    })
+    if (!rec.nameSeg) return
 
     savepathCandidates.value = {
-      transfer: transferCandidate,
-      library: libraryCandidate,
+      transfer: rec.transfer,
+      library: rec.library,
     }
 
     // 编辑已有任务或用户已手改路径时，仅刷新下方双胶囊备选，不强行覆盖输入框（除非用户主动点「推荐路径」）
@@ -1654,16 +1448,13 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       if (currentSave && currentSave !== savepathLastApplied.value) return
     }
 
-    // 默认按记住的偏好填充（默认优先「落转存目录」，若当前账号未配转存目录则自动回退「直达媒体库」）
-    const chosen =
-      savepathModePref.value === 'library'
-        ? (libraryCandidate || transferCandidate)
-        : (transferCandidate || libraryCandidate)
+    const chosen = rec.chosen
     if (!chosen?.path) return
 
     state.savepath = chosen.path
     savepathLastApplied.value = chosen.path
     savepathTouched.value = false
+    appliedSavepathAuto.value = buildSavepathAutoMeta(chosen, false)
     if (force) {
       toast.success(`已推荐保存路径（${chosen.source}）：${chosen.path}`)
     }
@@ -1675,9 +1466,9 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     autoFillSavepath(runId, { force }).catch(() => {})
   }
 
-  // 切换网盘账号或优先网盘后，如未手改保存路径则自动重算对应网盘的路径
+  // 切换网盘账号、优先网盘队列或账号列表加载完成后，如未手改保存路径则自动重算对应网盘路径
   watch(
-    () => [state.account_choice, state.preferred_accounts[0] || ''],
+    () => [state.account_choice, state.preferred_accounts.join(','), (accountsData.value || []).length] as const,
     () => {
       if (isInitializing.value) return
       if (!state.tmdb_id && !state.taskname.trim()) return
@@ -1908,6 +1699,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
 
   function confirmPath() {
     state.savepath = browsePath.value
+    savepathTouched.value = true
+    appliedSavepathAuto.value = null
     showPathBrowser.value = false
   }
 
@@ -1918,6 +1711,8 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
     } else {
       state.savepath = base
     }
+    savepathTouched.value = true
+    appliedSavepathAuto.value = null
     showPathBrowser.value = false
   }
 
@@ -2109,6 +1904,38 @@ export function useCreateTaskForm(props: CreateTaskSheetProps, emit: CreateTaskS
       extra.preferred_accounts = [...state.preferred_accounts]
     } else {
       delete extra.preferred_accounts
+    }
+    // v2.61.2 (INV-08): 写入 savepath_auto 元数据供后端跨盘切源时安全重锚（用户手改路径时显式标记 user_customized=true）
+    const normCurrentSavepath = normalizeSavepath(state.savepath)
+    const activeAutoMeta = appliedSavepathAuto.value
+    const preservedAutoMeta =
+      preservedExtra.savepath_auto && typeof preservedExtra.savepath_auto === 'object'
+        ? { ...preservedExtra.savepath_auto }
+        : null
+    if (
+      activeAutoMeta
+      && !savepathTouched.value
+      && normCurrentSavepath
+      && normCurrentSavepath === normalizeSavepath(activeAutoMeta.applied_path)
+    ) {
+      extra.savepath_auto = { ...activeAutoMeta, user_customized: false }
+    } else if (preservedAutoMeta) {
+      const unchangedFromPreserved =
+        preservedAutoMeta.user_customized !== true
+        && normCurrentSavepath
+        && normCurrentSavepath === normalizeSavepath(String(preservedAutoMeta.applied_path || ''))
+      extra.savepath_auto = unchangedFromPreserved
+        ? preservedAutoMeta
+        : { ...preservedAutoMeta, applied_path: normCurrentSavepath, user_customized: true }
+    } else if (normCurrentSavepath) {
+      extra.savepath_auto = {
+        mode: savepathModePref.value,
+        drive_type: currentDriveType(),
+        managed_root: '',
+        relative_subpath: '',
+        applied_path: normCurrentSavepath,
+        user_customized: true,
+      }
     }
     if (state.variety_episode_mode) {
       extra.variety_episode_mode = state.variety_episode_mode

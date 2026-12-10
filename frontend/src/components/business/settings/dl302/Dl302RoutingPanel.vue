@@ -7,6 +7,32 @@ import { Activity, Save, RefreshCw, Zap, Trash2, KeyRound, Eye, EyeOff, Copy, Sp
 import Dl2PlaybackProbeCard from '@/components/business/playback/Dl2PlaybackProbeCard.vue'
 import { useDl302Context } from './useDl302State'
 
+const PAN123_TRANSPORT_OPTIONS: ReadonlyArray<{
+  value: 'redirect' | 'wan_proxy' | 'proxy'
+  label: string
+  badge: string
+  desc: string
+}> = [
+  {
+    value: 'redirect',
+    label: '302 直连（默认）',
+    badge: '零带宽',
+    desc: '客户端直连 123 CDN，零服务器带宽；同城 / 开放平台推荐',
+  },
+  {
+    value: 'wan_proxy',
+    label: '仅外网服务端中转',
+    badge: '异地抗 403',
+    desc: '内网保持 302 直连，外网走服务端单跳流代（补 Referer 与服务端出口 IP，解决异地 media load failed）',
+  },
+  {
+    value: 'proxy',
+    label: '全局服务端中转',
+    badge: '强兼容',
+    desc: '内外网统一走服务端单跳流代并复用片头缓，彻底规避 123 防盗链与跨 IP 403',
+  },
+]
+
 const {
   props,
   router,
@@ -114,6 +140,48 @@ const {
               </div>
               <p class="mt-0.5 text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ opt.note }}</p>
             </div>
+          </button>
+        </div>
+      </div>
+
+      <!-- v2.61.2: 123 云盘播放传输策略（解决跨城 IP realc 1010 与 Referer 防盗链触发 media load failed） -->
+      <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/25 p-3 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-xs font-medium text-[hsl(var(--foreground))]">
+            123 云盘播放传输策略（`/dl2/123/`、`:8097` 与 `/dav/` 统一生效）
+          </div>
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">
+            修改后点击下方「保存 302 路由设置」即时生效，不踢断在播流
+          </span>
+        </div>
+        <div class="grid gap-2 sm:grid-cols-3">
+          <button
+            v-for="opt in PAN123_TRANSPORT_OPTIONS"
+            :key="opt.value"
+            type="button"
+            :disabled="!canWrite"
+            class="flex flex-col items-start gap-1 rounded-lg border p-2.5 text-left transition-colors"
+            :class="
+              form.pan123_transport === opt.value
+                ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary))]/10'
+                : 'border-[hsl(var(--border))] bg-[hsl(var(--card))]/70 hover:bg-[hsl(var(--muted))]/50'
+            "
+            @click="form.pan123_transport = opt.value"
+          >
+            <div class="flex w-full flex-wrap items-center justify-between gap-1">
+              <span class="text-xs font-semibold text-[hsl(var(--foreground))]">{{ opt.label }}</span>
+              <span
+                class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                :class="
+                  form.pan123_transport === opt.value
+                    ? 'bg-[hsl(var(--primary))]/20 text-[hsl(var(--primary))]'
+                    : 'bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]'
+                "
+              >
+                {{ opt.badge }}
+              </span>
+            </div>
+            <p class="text-[11px] leading-snug text-[hsl(var(--muted-foreground))]">{{ opt.desc }}</p>
           </button>
         </div>
       </div>

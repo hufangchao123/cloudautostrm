@@ -132,6 +132,13 @@ def create_app(app_role: str | None = None) -> FastAPI:
                     logger.debug("playback role waiting for dl302_settings ready: %s", _wait_exc)
                     _time.sleep(0.5)
             try:
+                from app.services.diagnostics import restore_diagnostic_mode_on_startup
+
+                with SessionLocal() as _pdb:
+                    restore_diagnostic_mode_on_startup(_pdb)
+            except Exception as e:
+                logger.debug("播放面恢复诊断模式跳过: %s", e)
+            try:
                 from app.services import dl2_reverse_proxy
 
                 if dl2_reverse_proxy.is_reverse_proxy_enabled():

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.61.1"
+    "version": "v2.61.2"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -31617,6 +31617,16 @@
             "title": "Quark Intranet Transport",
             "default": "auto"
           },
+          "pan123_transport": {
+            "type": "string",
+            "enum": [
+              "redirect",
+              "proxy",
+              "wan_proxy"
+            ],
+            "title": "Pan123 Transport",
+            "default": "redirect"
+          },
           "quark_play_mode": {
             "type": "string",
             "enum": [
@@ -32017,6 +32027,22 @@
               }
             ],
             "title": "Quark Intranet Transport"
+          },
+          "pan123_transport": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "redirect",
+                  "proxy",
+                  "wan_proxy"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pan123 Transport"
           },
           "quark_play_mode": {
             "anyOf": [
@@ -49348,6 +49374,24 @@
             },
             "type": "array",
             "title": "Sample Names"
+          },
+          "share_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Share Title"
+          },
+          "root_dir_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Root Dir Names"
           }
         },
         "type": "object",

@@ -36,8 +36,8 @@ _RE_SEASON_CN = re.compile(r"第\s*([0-9一二两三四五六七八九十]{1,3})
 _RE_SEASON_EN = re.compile(r"\bSeason\s*0*(\d{1,2})\b", re.IGNORECASE)
 _RE_SEASON_S = re.compile(r"\bS0*(\d{1,2})\b(?!\s*E\d)", re.IGNORECASE)
 _RE_EPISODE_RANGE_CN = re.compile(
-    r"(?:更新至|更至|连载至|已更新?至)\s*第?\s*0*(\d{1,4})\s*[集期话]?"
-    r"|(?:已)?更新?\s*第?\s*0*(\d{1,4})\s*[集期话]?"
+    r"(?:更新至|更至|连载至|已更新?至)\s*[\.\-·,:：/]*\s*第?\s*0*(\d{1,4})\s*[集期话]?"
+    r"|(?:已)?更新?\s*[\.\-·,:：/]*\s*第?\s*0*(\d{1,4})\s*[集期话]?"
 )
 _RE_EPISODE_SE_RANGE = re.compile(r"\bS(\d{1,3})E\d{1,4}\s*-\s*E?(\d{1,4})\b", re.IGNORECASE)
 _RE_EPISODE_TOTAL_CN = re.compile(r"(?:全|共)\s*0*(\d{1,4})\s*[集期话]|0*(\d{1,4})\s*[集期话]\s*全")
@@ -50,11 +50,12 @@ _RE_NOISE_TOKEN = re.compile(
 )
 _RE_SIZE_TOKEN = re.compile(r"(?<![0-9a-z])\d+(?:\.\d+)?\s*(?:[gmt]i?b|[gmt])(?![a-z0-9])", re.IGNORECASE)
 _RE_NOISE_CN = re.compile(
-    r"全集|完结|已完结|更新中|持续更新|连载中|未删减|完整版|修复版|典藏版|珍藏版|导演剪辑版|合集|高清|超清|蓝光|原盘|杜比视界|杜比全景声|杜比|国语|粤语|中字|双语|内封字幕|内嵌字幕|外挂字幕|字幕|无水印|独家|首发|附|资源|已刮削|刮削|高码率?|高帧率?|无广告|防和谐|防封|所有季|全季|臻彩MAX\+?|臻彩|原声|国配|剧情|爱情|古装|现代|悬疑|喜剧"
+    r"全集|完结|已完结|更新中|持续更新中?|每日更新|日更|连载中|未删减|完整版|修复版|典藏版|珍藏版|导演剪辑版|纯享版|加更版|抢先看|超前点映|高清版|合集|高清|超清|蓝光原盘|蓝光|原盘|杜比视界|杜比全景声|杜比音效|全景声|环绕声|杜比|多音轨|国语中字|中文字幕|双语字幕|简繁字幕|繁中|简中|国语|粤语|中字|双语|内封字幕|内嵌字幕|外挂字幕|字幕|无水印|独家|全网首发|首发|附|资源|已刮削|刮削|高码率?|高帧率?|无广告|防和谐|防封|所有季|全季|臻彩MAX\+?|臻彩|原声|国配|剧情|爱情|古装|现代|悬疑|喜剧"
 )
 _RE_FPS_TOKEN = re.compile(r"(?<![0-9a-z])\d{2,3}\s*(?:fps|帧)(?![a-z0-9])", re.IGNORECASE)
 _RE_LONE_STOPWORD = re.compile(r"(?:(?<=\s)|^)(?:无|完|终|版|全|集)(?=\s|$)")
 _RE_BRACKET_CONTENT = re.compile(r"[\(\[（【].*?[\)\]）】]")
+_RE_UNCLOSED_TRAILING_BRACKET = re.compile(r"(?<=[^\s\(\[（【])\s*[\(\[（【][^)\]）】]*$")
 _RE_PUNCT = re.compile(r"[:：\-_.,·，、!！?？~《》\"'“”]+")
 _RE_SPACES = re.compile(r"\s+")
 _RE_NON_WORD = re.compile(r"[\s\W_]+", re.UNICODE)
@@ -182,6 +183,7 @@ def parse_title(value: str) -> ParsedTitle:
     text = _RE_FPS_TOKEN.sub(" ", text)
     text = _RE_SIZE_TOKEN.sub(" ", text)
     text = _RE_BRACKET_CONTENT.sub(" ", text)
+    text = _RE_UNCLOSED_TRAILING_BRACKET.sub(" ", text)
     text = _RE_NOISE_CN.sub(" ", text)
     text = _RE_YEAR_BARE.sub(" ", text)
     text = _RE_PUNCT.sub(" ", text)

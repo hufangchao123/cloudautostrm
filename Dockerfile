@@ -1,5 +1,5 @@
 # ---------- frontend build ----------
-FROM node:22-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 ARG PNPM_VERSION=9.15.9
 ENV COREPACK_NPM_REGISTRY=${NPM_REGISTRY}
@@ -77,7 +77,7 @@ RUN ( \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v2.61.1
+ARG BUILD_TAG=v2.61.2
 LABEL org.opencontainers.image.title="cloudautostrm-oss" \
       org.opencontainers.image.description="cloudautostrm 开源控制面外壳（不含专有核心边车）" \
       org.opencontainers.image.revision="$BUILD_SHA" \

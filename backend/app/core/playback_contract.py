@@ -136,6 +136,37 @@ DEFAULT_115_DOWNLOAD_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+# v2.61.2: 123 云盘流式代理/HEAD 探测统一默认 Referer 与 UA 单一真相源（与 Pan123Adapter.WEB_USER_AGENT 一致）
+DEFAULT_123_REFERER = "https://www.123pan.cn/"
+DEFAULT_123_DOWNLOAD_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/122.0.0.0 Safari/537.36"
+)
+
+
+def should_proxy_pan123(
+    *,
+    transport: str,
+    is_intranet: bool,
+    is_head: bool,
+    mode_override: str = "",
+) -> tuple[bool, str]:
+    """判定 123 云盘播放请求是否切服务端单跳流代（纯函数，全三入口复用）。"""
+    if is_head:
+        return False, ""
+    mo = str(mode_override or "").strip().lower()
+    if mo in ("302", "redirect"):
+        return False, ""
+    if mo == "proxy":
+        return True, "pan123-query-mode-proxy"
+    tr = str(transport or "redirect").strip().lower()
+    if tr == "proxy":
+        return True, "pan123-config-proxy"
+    if tr == "wan_proxy" and not is_intranet:
+        return True, "pan123-wan-proxy"
+    return False, ""
+
 
 def ensure_115_upstream_user_agent(
     headers: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None,
@@ -150,6 +181,26 @@ def ensure_115_upstream_user_agent(
     if not any(k.lower() == "user-agent" for k, _ in out):
         eff_ua = str(user_agent or "").strip() or DEFAULT_115_DOWNLOAD_UA
         out.append(("User-Agent", eff_ua))
+    return tuple(out)
+
+
+def ensure_upstream_playback_headers(
+    headers: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None,
+    *,
+    drive_key: str,
+    user_agent: str = "",
+) -> tuple[tuple[str, str], ...]:
+    """按网盘协议补齐服务端单跳流代必需头：115 补 User-Agent，123 补 Referer 与 User-Agent。"""
+    dk = str(drive_key or "").strip().lower()
+    if dk == "115":
+        return ensure_115_upstream_user_agent(headers, drive_key=dk, user_agent=user_agent)
+    out = [(str(k), str(v)) for k, v in (headers or ()) if str(k or "").strip()]
+    if dk == "123":
+        if not any(k.lower() == "referer" for k, _ in out):
+            out.append(("Referer", DEFAULT_123_REFERER))
+        if not any(k.lower() == "user-agent" for k, _ in out):
+            eff_ua = str(user_agent or "").strip() or DEFAULT_123_DOWNLOAD_UA
+            out.append(("User-Agent", eff_ua))
     return tuple(out)
 
 

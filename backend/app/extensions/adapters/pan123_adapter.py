@@ -16,7 +16,7 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import os
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 from collections import deque
 
 import requests
@@ -1533,6 +1533,177 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         new_query = urlencode(qs, doseq=True)
         return urlunparse(parsed._replace(query=new_query))
 
+    @staticmethod
+    def _is_valid_http_url(url: str) -> bool:
+        s = str(url or "").strip()
+        if not s or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+            return False
+        parsed = urlparse(s)
+        return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc) and not any(
+            ch.isspace() for ch in parsed.netloc
+        )
+
+    @staticmethod
+    def _decode_123_download_params(download_url: str) -> str:
+        """健壮解包 123 download_info 返回的 ?params=<base64> 包装链。
+
+        兼容 parse_qs 把未转义 '+' 转空格、缺失 '=' padding 与 URL-safe '-_' 变体；
+        仅在解码结果是合法无控制字符的 http/https URL 时采纳，否则安全回退原 download_url。
+        """
+        raw_url = str(download_url or "").strip()
+        if not raw_url:
+            return raw_url
+        parsed = urlparse(raw_url)
+        params_vals = parse_qs(parsed.query).get("params") or []
+        if not params_vals or not params_vals[0]:
+            return raw_url
+        raw_param = str(params_vals[0]).replace(" ", "+")
+        cleaned = re.sub(r"\s+", "", raw_param)
+        if not cleaned:
+            return raw_url
+        padded = cleaned + ("=" * ((-len(cleaned)) % 4))
+        decoders = (
+            (base64.urlsafe_b64decode, base64.b64decode)
+            if ("-" in padded or "_" in padded)
+            else (base64.b64decode, base64.urlsafe_b64decode)
+        )
+        for decode_fn in decoders:
+            try:
+                decoded_bytes = decode_fn(padded.encode("ascii"))
+                decoded = decoded_bytes.decode("utf-8").strip()
+                if Pan123Adapter._is_valid_http_url(decoded):
+                    return decoded
+            except Exception as exc:
+                logger.debug("[123pan] base64 decode params attempt skipped: %s", exc)
+        return raw_url
+
+    @staticmethod
+    def _is_123_wrapper_url(url: str) -> bool:
+        s = str(url or "").strip()
+        if not s:
+            return False
+        p = urlparse(s)
+        qs = parse_qs(p.query)
+        if "params" in qs:
+            return True
+        if any(str(v).strip() == "0" for v in (qs.get("auto_redirect") or [])):
+            return True
+        return "/b/api/file/download_info" in (p.path or "").lower()
+
+    def _probe_123_download_url(self, candidate_url: str, *, user_agent: str = "") -> str:
+        """对 123 包装/候选直链执行一次干净的 Fail-Closed 探测，严禁吞掉 4xx/5xx/JSON/HTML 错页返回坏链。"""
+        from app.core.net_safety import mask_secrets
+
+        probe_headers: Dict[str, Any] = {
+            "Authorization": None,
+            "authorization": None,
+            "content-type": None,
+            "Content-Type": None,
+            "platform": None,
+            "App-Version": None,
+            "app-version": None,
+            "x-app-version": None,
+            "LoginUuid": None,
+            "Cache-Control": None,
+            "Pragma": None,
+            "osversion": None,
+            "devicetype": None,
+            "devicename": None,
+            "host": None,
+            "Referer": f"{self._api_base}/",
+            "User-Agent": str(user_agent or self.WEB_USER_AGENT),
+            "Range": "bytes=0-0",
+            "Accept-Encoding": "identity",
+        }
+        try:
+            probe_resp = self._session.get(
+                candidate_url,
+                headers=probe_headers,
+                allow_redirects=False,
+                stream=True,
+                timeout=(8, 15),
+            )
+        except Exception as exc:
+            raise RuntimeError(f"123 CDN 直链探测异常: {mask_secrets(str(exc))[:240]}") from exc
+
+        def _read_bounded_bytes(resp_obj: Any, limit: int) -> bytes:
+            iter_fn = getattr(resp_obj, "iter_content", None)
+            if callable(iter_fn):
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in iter_fn(chunk_size=min(4096, limit)):
+                    if not chunk:
+                        continue
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8", errors="ignore")
+                    take = limit - total
+                    if take <= 0:
+                        break
+                    chunks.append(chunk[:take])
+                    total += min(len(chunk), take)
+                    if total >= limit:
+                        break
+                return b"".join(chunks)
+            raw_content = getattr(resp_obj, "content", b"")
+            if isinstance(raw_content, bytes):
+                return raw_content[:limit]
+            raw_text = getattr(resp_obj, "text", "")
+            return str(raw_text or "").encode("utf-8", errors="ignore")[:limit]
+
+        try:
+            status_code = int(getattr(probe_resp, "status_code", 0) or 0)
+            resp_headers = getattr(probe_resp, "headers", None) or {}
+            if status_code in (301, 302, 303, 307, 308):
+                loc = str(resp_headers.get("Location") or resp_headers.get("location") or "").strip()
+                if not loc:
+                    raise RuntimeError("123 CDN 3xx 跳转缺少有效 Location")
+                resolved = urljoin(candidate_url, loc).strip()
+                if not self._is_valid_http_url(resolved):
+                    raise RuntimeError("123 CDN 3xx 跳转缺少有效 Location")
+                return resolved
+
+            if status_code >= 400:
+                raw_snippet = _read_bounded_bytes(probe_resp, 4096).decode("utf-8", errors="ignore").strip()
+                snippet = mask_secrets(raw_snippet)[:240]
+                raise RuntimeError(f"123 CDN 直链探测被拒绝（HTTP {status_code}）: {snippet}")
+
+            if 200 <= status_code < 300:
+                ct = str(resp_headers.get("Content-Type") or resp_headers.get("content-type") or "").strip()
+                ct_low = ct.lower()
+                cr = str(resp_headers.get("Content-Range") or resp_headers.get("content-range") or "").strip().lower()
+                is_text_like = any(tok in ct_low for tok in ("json", "html", "text", "xml"))
+                if status_code == 206 or cr.startswith("bytes ") or not is_text_like:
+                    return candidate_url
+
+                raw_text = _read_bounded_bytes(probe_resp, 65536).decode("utf-8", errors="ignore").strip()
+                parsed_json: Any = None
+                if raw_text.startswith("{") or "json" in ct_low:
+                    try:
+                        parsed_json = json.loads(raw_text)
+                    except (ValueError, TypeError) as exc:
+                        logger.debug("[123pan] probe response json decode failed: %s", exc)
+                if isinstance(parsed_json, dict):
+                    data_obj = parsed_json.get("data") if isinstance(parsed_json.get("data"), dict) else {}
+                    redir = str(
+                        data_obj.get("redirect_url")
+                        or data_obj.get("RedirectUrl")
+                        or parsed_json.get("redirect_url")
+                        or parsed_json.get("RedirectUrl")
+                        or ""
+                    ).strip()
+                    if redir and self._is_valid_http_url(redir):
+                        return redir
+                    j_code = parsed_json.get("code")
+                    j_msg = mask_secrets(str(parsed_json.get("message") or parsed_json.get("msg") or raw_text))[:240]
+                    raise RuntimeError(f"123 直链解包失败（code={j_code}）: {j_msg}")
+                raise RuntimeError(f"123 直链探测返回非媒体响应（HTTP {status_code}, content-type={ct}）")
+
+            raise RuntimeError(f"123 CDN 直链探测返回异常状态码（HTTP {status_code}）")
+        finally:
+            close_fn = getattr(probe_resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+
     def get_download_url_by_fid(
         self,
         file_id: str,
@@ -1540,7 +1711,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         *,
         file_meta: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """v2.30.0 / v2.47.0: 获取 123 云盘直链（优先 OpenAPI `/api/v1/file/download_info`，回退 Web `download_info` + params 解包）。"""
+        """v2.30.0 / v2.47.0 / v2.61.2: 获取 123 云盘直链（优先 OpenAPI，回退 Web download_info + 严格 Fail-Closed 探测）。"""
         fid_str = str(file_id or "").strip()
         if not fid_str:
             raise RuntimeError("file_id 不能为空")
@@ -1579,7 +1750,11 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             try:
                 open_url = self._get_downurl_openapi_v2(fid_int)
                 if open_url:
-                    return open_url
+                    unpacked_open = self._decode_123_download_params(open_url)
+                    qs_open = parse_qs(urlparse(unpacked_open).query)
+                    if any(str(v).strip() == "0" for v in (qs_open.get("auto_redirect") or [])):
+                        return self._probe_123_download_url(unpacked_open, user_agent=user_agent)
+                    return unpacked_open
             except Exception as exc:
                 if _is_non_fallback_123_err(str(exc)):
                     raise RuntimeError(f"123 OpenAPI 触发限流或流量配额上限: {exc}") from exc
@@ -1617,54 +1792,8 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         if not download_url:
             raise RuntimeError("123 云盘未返回 DownloadUrl")
 
-        parsed = urlparse(download_url)
-        params_vals = parse_qs(parsed.query).get("params") or []
-        candidate_url = download_url
-        if params_vals and params_vals[0]:
-            try:
-                decoded = base64.b64decode(params_vals[0]).decode("utf-8", errors="ignore").strip()
-                if decoded.startswith("http://") or decoded.startswith("https://"):
-                    candidate_url = decoded
-            except Exception as exc:
-                logger.debug("[123pan] base64 decode params skipped: %s", exc)
-
-        # 对齐 OpenList：做一次不自动跳转的 GET 提取最终直链（复用连接池与单账号代理，且显式禁发 Authorization 防向第三方 CDN 泄密）
-        probe_headers = {
-            "Referer": "https://yun.123pan.com/",
-            "User-Agent": str(user_agent or self.WEB_USER_AGENT),
-            "Authorization": None,
-            "authorization": None,
-        }
-        try:
-            probe_resp = self._session.get(candidate_url, headers=probe_headers, allow_redirects=False, stream=True, timeout=(8, 15))
-            try:
-                if probe_resp.status_code in (301, 302, 303, 307, 308):
-                    loc = str(probe_resp.headers.get("Location") or "").strip()
-                    if loc:
-                        return loc
-                elif probe_resp.status_code < 300:
-                    ct = str(probe_resp.headers.get("Content-Type") or "").lower()
-                    if "json" in ct or "text" in ct:
-                        raw_chunks: list[bytes] = []
-                        read_bytes = 0
-                        for chunk in probe_resp.iter_content(chunk_size=4096):
-                            if not chunk:
-                                continue
-                            raw_chunks.append(chunk)
-                            read_bytes += len(chunk)
-                            if read_bytes >= 65536:
-                                break
-                        raw_text = b"".join(raw_chunks).decode("utf-8", errors="ignore").lstrip()
-                        if raw_text.startswith("{"):
-                            j = json.loads(raw_text)
-                            redir = str(((j.get("data") or {}).get("redirect_url")) or "").strip() if isinstance(j, dict) else ""
-                            if redir:
-                                return redir
-            finally:
-                probe_resp.close()
-        except Exception as exc:
-            logger.debug("[123pan] download_info redirect probe skipped: %s", exc)
-        return candidate_url
+        candidate_url = self._decode_123_download_params(download_url)
+        return self._probe_123_download_url(candidate_url, user_agent=user_agent)
 
     def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
         """v2.30.0: 按路径逐级定位 123 云盘文件并获取直链（同时携带 Etag/S3KeyFlag/Size 供 download_info 校验）。"""
@@ -1697,7 +1826,16 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             raise RuntimeError(f"路径不存在：{normalized}")
         fid = str(target_item.get("fid") or "")
         url = self.get_download_url_by_fid(fid, user_agent=user_agent, file_meta=target_item)
-        return {"fid": fid, "url": url, "file_name": str(target_item.get("file_name") or "")}
+        return {
+            "fid": fid,
+            "url": url,
+            "file_name": str(target_item.get("file_name") or ""),
+            "size": int(target_item.get("size") or 0),
+            "headers": {
+                "Referer": f"{self._api_base}/",
+                "User-Agent": str(user_agent or self.WEB_USER_AGENT),
+            },
+        }
 
     def _mkdir_under(self, parent_fid: int, name: str) -> Dict:
         if self._has_openapi_credentials():

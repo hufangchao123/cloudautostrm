@@ -67,6 +67,8 @@ def apply_local_playback_invalidation(
     clear_dl2_cache: bool = False,
     clear_head_cache: bool = False,
     accel_only: bool = False,
+    diagnostic_mode: bool | None = None,
+    diagnostic_clear_logs: bool = False,
     account_id: int | None = None,
     drive_type: str | None = None,
     account_name: str | None = None,
@@ -77,6 +79,33 @@ def apply_local_playback_invalidation(
     accounts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """在当前进程内执行播放缓存/路由策略/适配器缓存与可选反代热同步（M-11: 必清负缓存、支持改名双清、删号清路由、批量合并失效）。"""
+    diag_sync_res: dict[str, Any] | None = None
+    if diagnostic_mode is not None or diagnostic_clear_logs:
+        from app.services import diagnostics
+
+        diag_sync_res = diagnostics.apply_playback_diagnostic_sync(
+            enabled=diagnostic_mode,
+            clear_logs=bool(diagnostic_clear_logs),
+        )
+        # 强制护栏：纯诊断日志同步/清理严禁重启 :8097 或清空 302 直链/片头缓存
+        if (
+            not reload_reverse_proxy
+            and not clear_dl2_cache
+            and not clear_head_cache
+            and not accel_only
+            and account_id is None
+            and not drive_type
+            and not account_name
+            and not invalidate_accounts
+            and not accounts
+        ):
+            return {
+                "ok": True,
+                "role": get_app_role(),
+                "reverse_proxy_reloaded": False,
+                "diagnostic_sync": diag_sync_res,
+            }
+
     from app.services import dl2_stream_proxy, playback_accel
 
     head_cache_cleared: dict[str, Any] | None = None
@@ -230,6 +259,7 @@ def apply_local_playback_invalidation(
         "role": get_app_role(),
         "reverse_proxy_reloaded": rp_reloaded,
         **({"head_cache_cleared": head_cache_cleared} if head_cache_cleared is not None else {}),
+        **({"diagnostic_sync": diag_sync_res} if diag_sync_res is not None else {}),
     }
 
 
@@ -239,6 +269,8 @@ def notify_playback_sync(
     clear_dl2_cache: bool = False,
     clear_head_cache: bool = False,
     accel_only: bool = False,
+    diagnostic_mode: bool | None = None,
+    diagnostic_clear_logs: bool = False,
     account_id: int | None = None,
     drive_type: str | None = None,
     account_name: str | None = None,
@@ -250,6 +282,43 @@ def notify_playback_sync(
 ) -> bool | dict[str, Any]:
     """控制面写配置/改账号后通知播放面热失效（单进程模式直接本地执行，双进程模式走单次合并回环推送）。"""
     external_sync = _is_external_playback_sync()
+    if (diagnostic_mode is not None or diagnostic_clear_logs) and not (
+        reload_reverse_proxy
+        or clear_dl2_cache
+        or clear_head_cache
+        or accel_only
+        or account_id is not None
+        or drive_type
+        or account_name
+        or invalidate_accounts
+        or accounts
+    ):
+        if not external_sync:
+            return {"ok": True, "skipped": True} if return_detail else True
+        url = f"{get_playback_internal_url()}/api/dl2/internal/sync"
+        try:
+            resp = requests.post(
+                url,
+                json={
+                    "diagnostic_mode": diagnostic_mode,
+                    "diagnostic_clear_logs": bool(diagnostic_clear_logs),
+                },
+                headers=build_internal_auth_headers(),
+                timeout=(0.6, 2.0),
+                proxies={"http": None, "https": None},
+            )
+            ok = 200 <= resp.status_code < 300
+            if return_detail:
+                data = resp.json() if (ok and resp.content) else {}
+                if isinstance(data, dict) and ok:
+                    return {**data, "ok": True}
+                return {"ok": False, "error": f"HTTP {resp.status_code}"}
+            return ok
+        except Exception as exc:
+            logger.warning("回环通知播放面 :8001 同步诊断模式失败（播放面将在 5s 内自动轮询收敛）: %s", exc)
+            if return_detail:
+                return {"ok": False, "error": str(exc)[:140]}
+            return False
     if clear_head_cache and not (
         reload_reverse_proxy
         or clear_dl2_cache
@@ -530,6 +599,7 @@ class PlaybackStateWatcher:
         self._last_dl302_ts: str = ""
         self._last_dl_opt_sig: str = ""
         self._last_accel_sig: str = ""
+        self._last_diag_sig: str = ""
         self._last_accounts_sig: str = ""
         # v2.54.0: 按账号细粒度指纹 {account_id: (name, drive_type, enabled, priority, cred_sig)}
         self._last_account_map: dict[int, tuple[str, str, int, int, str]] = {}
@@ -538,13 +608,14 @@ class PlaybackStateWatcher:
         self._last_rp_heal_at: float = 0.0
         self._rp_heal_attempts: int = 0
 
-    def _read_db_stamps(self) -> tuple[str, dict[int, tuple[str, str, int, int, str]], str, str]:
-        """v2.54.0 / B-M3: 拆分 proxy_sig（仅反代相关）与 dl_opt_sig（其余选项）及分账号内容指纹，避免非反代改动踢断 :8097。"""
+    def _read_db_stamps(self) -> tuple[str, dict[int, tuple[str, str, int, int, str]], str, str, str]:
+        """v2.54.0 / B-M3 / v2.61.2: 拆分 proxy_sig、dl_opt_sig、accel_sig、diag_sig 与分账号指纹，避免非反代改动踢断 :8097。"""
         from sqlalchemy.exc import OperationalError
         from app.db.session import SessionLocal, is_lock_error
         from app.models.dl302_setting import DL302Setting
         from app.models.drive_account import DriveAccount
         from app.models.system_config import SystemConfig
+        from app.services.diagnostics import DIAGNOSTIC_CONFIG_KEY
         from app.services.dl302_settings import (
             DL302_INTRANET_CIDRS_KEY,
             DL302_STRM_ROOT_DIR_KEY,
@@ -588,6 +659,17 @@ class PlaybackStateWatcher:
                         else ""
                     )
 
+                    diag_row = db.execute(
+                        select(SystemConfig.updated_at, SystemConfig.config_json).where(
+                            SystemConfig.config_key == DIAGNOSTIC_CONFIG_KEY
+                        )
+                    ).first()
+                    diag_sig = (
+                        hashlib.sha1(f"{diag_row[0] or ''}|{diag_row[1] or ''}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+                        if diag_row is not None
+                        else ""
+                    )
+
                     acc_rows = db.execute(
                         select(
                             DriveAccount.id,
@@ -627,30 +709,36 @@ class PlaybackStateWatcher:
                             stable_parts.append(f"raw:{len(cfg_raw)}")
                         stable_sig = hashlib.sha1("|".join(stable_parts).encode("utf-8", errors="ignore")).hexdigest()[:12]
                         acc_map[aid] = (name_s, dt_s, en_i, prio_i, cred_sig, stable_sig)
-                    return proxy_sig, acc_map, accel_sig, dl_opt_sig
+                    return proxy_sig, acc_map, accel_sig, dl_opt_sig, diag_sig
             except OperationalError as exc:
                 if is_lock_error(exc) and attempt < 3:
                     if self._stop_event.wait(0.25 * (2 ** attempt)):
                         raise
                     continue
                 raise
-        return "", {}, "", ""
+        return "", {}, "", "", ""
 
     def refresh_local_stamps(self) -> None:
         """B-M3: 在主动热同步完成后刷新本地缓存指纹，避免 5s 轮询触发重复重载与误清缓存。"""
         stamps = self._read_db_stamps()
-        if len(stamps) >= 4:
+        if len(stamps) >= 5:
+            proxy_sig, acc_map, accel_sig, dl_opt_sig, diag_sig = stamps[0], stamps[1], stamps[2], stamps[3], stamps[4]
+        elif len(stamps) == 4:
             proxy_sig, acc_map, accel_sig, dl_opt_sig = stamps[0], stamps[1], stamps[2], stamps[3]
+            diag_sig = self._last_diag_sig
         elif len(stamps) == 3:
             proxy_sig, acc_map, accel_sig = stamps[0], stamps[1], stamps[2]
             dl_opt_sig = self._last_dl_opt_sig
+            diag_sig = self._last_diag_sig
         else:
             proxy_sig, acc_map = stamps[0], stamps[1]
             accel_sig = self._last_accel_sig
             dl_opt_sig = self._last_dl_opt_sig
+            diag_sig = self._last_diag_sig
         self._last_dl302_ts = proxy_sig
         self._last_dl_opt_sig = dl_opt_sig
         self._last_accel_sig = accel_sig
+        self._last_diag_sig = diag_sig
         self._last_account_map = dict(acc_map)
         self._last_accounts_sig = f"{len(acc_map)}:{hashlib.sha1(repr(sorted(acc_map.items())).encode('utf-8', errors='ignore')).hexdigest()[:16]}"
         self._initialized = True
@@ -687,24 +775,31 @@ class PlaybackStateWatcher:
             logger.warning("playback watcher reverse_proxy auto-heal failed: %s", exc)
 
     def poll_once(self) -> dict[str, bool]:
-        """v2.54.0 / B-M3: 精准拆分 proxy_sig（重载 :8097）、dl_opt_sig（仅刷路由策略）、accel_sig 与单账号指纹。"""
+        """v2.54.0 / B-M3 / v2.61.2: 精准拆分 proxy_sig（重载 :8097）、dl_opt_sig、accel_sig、diag_sig 与单账号指纹。"""
         stamps = self._read_db_stamps()
+        is_5tuple = len(stamps) >= 5
         is_4tuple = len(stamps) >= 4
-        if is_4tuple:
+        if is_5tuple:
+            proxy_sig, acc_map, accel_sig, dl_opt_sig, diag_sig = stamps[0], stamps[1], stamps[2], stamps[3], stamps[4]
+        elif is_4tuple:
             proxy_sig, acc_map, accel_sig, dl_opt_sig = stamps[0], stamps[1], stamps[2], stamps[3]
+            diag_sig = self._last_diag_sig
         elif len(stamps) == 3:
             proxy_sig, acc_map, accel_sig = stamps[0], stamps[1], stamps[2]
             dl_opt_sig = self._last_dl_opt_sig
+            diag_sig = self._last_diag_sig
         else:
             proxy_sig, acc_map = stamps[0], stamps[1]  # 兼容历史单测 2-tuple monkeypatch
             accel_sig = self._last_accel_sig
             dl_opt_sig = self._last_dl_opt_sig
+            diag_sig = self._last_diag_sig
         self._last_poll_at = time.time()
         acc_sig = f"{len(acc_map)}:{hashlib.sha1(repr(sorted(acc_map.items())).encode('utf-8', errors='ignore')).hexdigest()[:16]}"
         if not self._initialized:
             self._last_dl302_ts = proxy_sig
             self._last_dl_opt_sig = dl_opt_sig
             self._last_accel_sig = accel_sig
+            self._last_diag_sig = diag_sig
             self._last_accounts_sig = acc_sig
             self._last_account_map = dict(acc_map)
             self._initialized = True
@@ -715,6 +810,7 @@ class PlaybackStateWatcher:
         dl_opt_changed = (dl_opt_sig != self._last_dl_opt_sig) if is_4tuple else proxy_changed
         dl_changed = bool(proxy_changed or dl_opt_changed)
         accel_changed = accel_sig != self._last_accel_sig
+        diag_changed = bool(is_5tuple and diag_sig != self._last_diag_sig)
         changed_ids: list[tuple[int, str, str, str | None, bool, bool]] = []
         all_ids = set(self._last_account_map.keys()) | set(acc_map.keys())
         for aid in sorted(all_ids):
@@ -777,9 +873,21 @@ class PlaybackStateWatcher:
                     )
                 self._sync_count += 1
             self._maybe_heal_reverse_proxy()
+        if diag_changed:
+            try:
+                from app.db.session import SessionLocal
+                from app.services import diagnostics
+
+                with SessionLocal() as diag_db:
+                    persisted_enabled = diagnostics._read_persisted_enabled(diag_db)
+                diagnostics.apply_playback_diagnostic_sync(enabled=persisted_enabled)
+                self._sync_count += 1
+            except Exception as diag_exc:
+                logger.debug("playback watcher diagnostic sync skipped: %s", diag_exc)
         self._last_dl302_ts = proxy_sig
         self._last_dl_opt_sig = dl_opt_sig
         self._last_accel_sig = accel_sig
+        self._last_diag_sig = diag_sig
         self._last_accounts_sig = acc_sig
         self._last_account_map = dict(acc_map)
         return {"dl_changed": dl_changed, "acc_changed": acc_changed}

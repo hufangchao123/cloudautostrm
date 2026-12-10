@@ -663,6 +663,7 @@ export function useDl302State(props: Dl302SectionProps) {
     dl2_prefer_cached_account: true,
     quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
     quark_intranet_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
+    pan123_transport: 'redirect' as 'redirect' | 'proxy' | 'wan_proxy',
     quark_play_mode: 'download' as 'all_streaming' | 'wan_streaming' | 'download',
     quark_wan_streaming_enabled: false,
     quark_lan_default_quality: '4k' as '4k' | 'super' | 'high' | 'low',
@@ -1066,7 +1067,7 @@ export function useDl302State(props: Dl302SectionProps) {
   const taskDialog = reactive({ open: false, accountId: 0, accountName: '' })
   const fastComputeDialog = reactive({ open: false, account: null as DL302SupportedAccount | null })
 
-  let pollTimer: ReturnType<typeof setTimeout> | null = null
+  let pollTimer: number | null = null
   let pollInFlight = false
   let pollDelayMs = 3000
   let pollSession = 0
@@ -1111,6 +1112,10 @@ export function useDl302State(props: Dl302SectionProps) {
       data.quark_intranet_transport === 'redirect' || data.quark_intranet_transport === 'proxy'
         ? data.quark_intranet_transport
         : 'auto'
+    form.pan123_transport =
+      data.pan123_transport === 'proxy' || data.pan123_transport === 'wan_proxy'
+        ? data.pan123_transport
+        : 'redirect'
     form.quark_wan_streaming_enabled = Boolean(data.quark_wan_streaming_enabled)
     form.quark_play_mode =
       data.quark_play_mode === 'all_streaming' || data.quark_play_mode === 'wan_streaming' || data.quark_play_mode === 'download'
@@ -1502,6 +1507,7 @@ export function useDl302State(props: Dl302SectionProps) {
         dl2_prefer_cached_account: Boolean(form.dl2_prefer_cached_account),
         quark_download_api: form.quark_download_api,
         quark_intranet_transport: form.quark_intranet_transport,
+        pan123_transport: form.pan123_transport,
         quark_play_mode: form.quark_play_mode,
         quark_wan_streaming_enabled: form.quark_play_mode !== 'download',
         quark_lan_default_quality: form.quark_lan_default_quality,

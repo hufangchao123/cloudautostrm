@@ -5,6 +5,35 @@
 
 ---
 
+## [v2.61.2] - 2026-12-10（零链接追剧×自动选号与保存路径重锚/反串剧守卫 + 123 云盘探测 Fail-Closed 与三模式传输策略 + 双进程 `:8001` 诊断日志同步与 TG Token 脱敏 + CI 跨测试 `SessionLocal` 防污染门禁，零新迁移）
+
+> **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261208_mysql_dedup_unique_indexes`**，`Base.metadata` 双库零差异；OpenAPI 保持 **`v2.61.2`** / **`511`** 条路径〔`SharePreviewBatchItemOut` 新增可选只读字段 `share_title`/`root_dir_names`，`DL302ConfigOut`/`DL302ConfigUpdateIn` 新增可选字段 `pan123_transport`〕；6 道本地静态与换行门禁全 `0`〔含 `SWALLOW_BASELINE=0/0`、`NO_SHELL_IMPORT_CORE=0`〕；`scripts/sync_public_oss.py --dry-run` 8/8 防泄露门禁全绿；前端 `Vitest`〔7/7〕+ `gen-types` + `vue-tsc -b` + `vite build` **`0`** 错误；`Dockerfile` 与 `Dockerfile.oss` `BUILD_TAG=v2.61.2`，PWA `sw.js` 升级至 `cloudautostrm-shell-v2.61.2`）。
+>
+> 1. **零链接追剧 × 自动选号状态机根治（`INV-07` · `extensions/runtime/task_executor.py`）**：
+>    - 新增 `_prepare_zero_link_drama_backfill()`，将零链接追剧任务的自动搜源回填前移至 `validate_schedule` 之后、`account_manager.init_for_tasks()` / `get_adapter_for_task()` 之前，命中后立即同步 `shareurl`、`account_name`、重锚 `savepath` 并按真实网盘类型初始化匹配适配器，彻底根治「自动选号 + 零链接」直接报错 `FAIL: 没有可用的驱动账号` 及多盘优先队列回落次盘时适配器错配隐患；
+>    - 搜源未命中可用链接时，开启 `auto_search` 的任务优雅返回 `status="skipped"`（`stage="auto_search_backfill"` 附明确原因），未开启则返回「没有可用的分享链接」，不再误报缺驱动账号。
+> 2. **推荐保存路径锚定防逃逸 + 跨盘自动重锚全栈闭环（`INV-08` · `services/savepath_reanchor.py` + `frontend/.../createTask/{savepathRecommend.ts,useCreateTaskForm.ts}`）**：
+>    - 前端抽离纯逻辑模块 `savepathRecommend.ts`：自动选号（`dt === null`）无链无优先队列时自动回退默认最高优先级启用账号，确保首选「📥 落转存目录」准确命中账号默认转存目录/监控源目录；「🎬 直达媒体库」强制将相对 `category_rules.target`（如 `电视剧/国产剧`）锚定到账号默认媒体库/监控目标库（如 `/媒体库`、`/Emby`，无配置时保底 `/媒体库` 并防尾段重名套娃），杜绝逃逸至云盘根目录 `/电视剧/国产剧/...` 导致监控任务失盲；完整监听 `preferred_accounts` 变更与账号异步加载，并在 `extra.savepath_auto` 记录推荐模式/受管根/相对子路径与 `user_customized` 标志；
+>    - 后端新增 `services/savepath_reanchor.py` 并接入 `drama_share_autoupdate.resolve_drama_shareurl_update()`：自动搜源或零链接回填跨盘命中另一网盘时，若用户未手改自定义路径，自动按同模式（转存目录→转存目录 / 媒体库→媒体库）重锚至目标网盘受管根（如夸克 `/转存目录/云初令(2026)` → 115 `/CMS/待转存目录/云初令(2026)`）；手改路径或编辑器改动路径严格保守不动。
+> 3. **年份误判季号根治 + 标题清洗增强 + 新剧动态搜源门槛与双层反串剧守卫（`INV-09` · `extensions/runtime/guessit_fallback.py` + `services/{title_match,drama_content_guard,drama_share_autoupdate,share_preview_batch}.py` + `adapters/cloud115_adapter.py` + `schemas/task_browse.py`）**：
+>    - `guessit_fallback.py` 全部 4 处季号提取接入 `_sanitize_guessit_season()`，拦截年份区间 `[1900, 2100]` 误入季号（如 `(2026)` 变 `S2026E05` 淘汰全部 `S01E05` 真源并锁死后续升级），若 TMDB 显式存在年季号仍正常保留；
+>    - `title_match.py` 支持尾部截断未闭合括号（如 `【虞书欣/张云龙`）、`杜比音效`/`环绕声`/`全景声` 等中文音频噪词与“更新至 . 第 05 集”点号间隔进度提取；
+>    - `share_preview_batch.py` / `cloud115_adapter.py` / `SharePreviewBatchItemOut` 提取并返回网盘真实 `share_title` 与顶层目录名 `root_dir_names`；
+>    - 新增纯服务模块 `services/drama_content_guard.py` 落地：① TMDB 已播集数感知动态初始门槛（刚开播 ≤10 集新剧与电影按预期集数放宽文件数下限并校验均集体积 ≥80 MiB 防预告广告，老剧多集维持原门槛）；② 预览分档择优防单条假全集霸榜挤掉真实连载源；③ 双层反串剧硬拦（包内集数与宣称/已播严重背离如 24 集冒充 5 集直接拦截，同时放行多切条综艺如 8 期 38 文件；网盘真标题/目录出现连续 ≥2 字无关中文剧名且与 TMDB 简繁/去声调拼音/GB2312 首字母零重叠时硬拦，完整保护 `Y-云-C-令`/`YUNCHU`/`【Y】ún丨示刀丨今丶-1209`/`Y-雲-衤刀-另` 等防和谐混淆真源）；④ 候选排序将「集数一致度 + 标题/目录正相关度」置于原始文件数之前，并写入 `skip_content_mismatch` 可观测运行日志。
+> 4. **7 层验证金字塔自动化基建接入 CI（`requirements-dev.txt` + `test_v2612_drama_fixes_and_properties.py` + `frontend/vitest.config.ts` + `.github/workflows/ci.yml` + `scripts/run_tests.sh`）**：
+>    - 后端开发依赖引入 `hypothesis==6.170.36`（零侵入生产 `requirements.txt`），落地 `INV-07` `RuleBasedStateMachine` 状态机、`INV-08` 跨盘重锚性质、`INV-09` 年份季号/标题清洗/反串剧性质与真实对抗夹具，以及历史高危不变量 `INV-06`（`is_path_within` 路径穿越与同前缀兄弟目录 fuzz）样板；
+>    - 前端引入 `vitest`（`pnpm test`）交付 `savepathRecommend.spec.ts` 7 项矩阵不变量测试并焊入 4-Job CI Job 3 与 `scripts/run_tests.sh`（顺手修复 `useDl302State.ts` 与 `Dl302CasTaskDialog.vue` `window.setTimeout` 句柄类型为 `number | null`）。
+> 5. **123 云盘 `media load failed` 根治：探测 Fail-Closed + `params` Base64 解包加固 + 三模式传输策略（`INV-11` · `pan123_adapter.py` + `playback_contract.py` + `dl302_settings.py` + `dl2_redirect*.py` + `routes/dl2.py` + `dl2_reverse_proxy.py` + `webdav_service.py` + `backup_restore.py` + `Dl302RoutingPanel.vue`）**：
+>    - **探测严格 Fail-Closed 与故障切换闭环**：`Pan123Adapter._decode_123_download_params` 兼容标准、无 `=` padding、URL-safe `-`/`_` 及 `parse_qs` 将 `+` 变空格的变体并拒绝非 HTTP(S) / 控制字符；探测请求清除 `Authorization`/`content-type`/`platform`/`LoginUuid` 等 API 污染头并携带 `Range: bytes=0-0`、`Accept-Encoding: identity`、`Referer: https://www.123pan.cn/`，对 `4xx/5xx`、HTTP 200 无 `redirect_url` 的 JSON 错页（`code=1010 forbidden realc` / `steal link v6`）与 HTML 拦截页一律抛 `RuntimeError`（杜绝伪绿返死链并毒化 20 分钟缓存）；同步修复 `dl2_redirect._dl2_exc_text()` 合并 `Dl2Error.detail` 透传至 `dl2_account_router` 冷却与适配器驱逐，并扩充 `steal link`/`realc`/`解包失败`/`非媒体响应` 冷却关键词；`resolve_download_by_path()` 补齐 `size` 与 `headers`，`probe_redirect_head_meta()` 对 123 附带 `Referer`；
+>    - **123 三模式播放传输策略（零迁移）**：新增 `pan123_transport`（`redirect` 默认 / `wan_proxy` 仅外网单跳流代 / `proxy` 全局单跳流代），在 `/dl2/123/`、`:8097` 反代与 `/dav/` WebDAV 三入口统一经 `should_proxy_pan123()` 生效并经 `ensure_upstream_playback_headers()` 补齐 `Referer` 与 `User-Agent`；接入 `backup_restore` 声明式白名单与严格枚举校验，不触发 `:8097` 重载踢断在播流；前端「302 路由与加速」卡片内置三选项按钮组并在 `:8097` 劫持路径补充仅记主机名的脱敏 DEBUG 日志。
+> 6. **双进程 `:8001` 播放面诊断日志独立落盘与热同步 + Telegram Bot Token 安全脱敏修复（`INV-10` · `net_safety.py` + `diagnostics.py` + `playback_sync.py` + `routes/dl2.py` + `main.py`）**：
+>    - **P1 安全脱敏修复**：`net_safety.mask_secrets()` 与 `diagnostics._DIAG_EXTRA_MASK_PATTERNS` 同步补齐 URL 路径型（`/bot<id>:<token>/getUpdates`）与裸 Telegram Bot Token 正则脱敏，杜绝开启诊断模式后 `urllib3` DEBUG 日志泄露明文 Bot Token；
+>    - **播放面 `:8001` 诊断日志全链路同步**：播放面按角色独立写入 `logs/diagnostic_playback.log`（彻底避免双进程争抢轮转损坏），冷启自动调用 `restore_diagnostic_mode_on_startup()`；控制面 `set_diagnostic_mode()` / `clear_diagnostic_logs()` 经 `/api/dl2/internal/sync` 实时同步（纯诊断同步提前短路，绝不重启 `:8097` 或清空直链缓存），`PlaybackStateWatcher` 增补向后兼容 5-tuple `diag_sig` 5 秒自动收敛，诊断包 ZIP 自动打包双进程日志。
+> 7. **CI 跨测试 `SessionLocal` 污染根治与 `conftest.py` 永久不变量门禁（`INV-12` · `tests/conftest.py` + `test_v2455`/`test_v2480`/`test_v2481`/`test_v2490`/`test_audit_v2570_p0` + `test_v2612_123pan_diag_and_isolation.py`）**：
+>    - 根治 `test_v2480 -> test_v2530` 及全仓另外 4 处测试在 monkeypatch `app.db.session.SessionLocal` 期间首次惰性导入服务模块导致临时库工厂跨测试泄漏的根因；在 `tests/conftest.py` teardown 落地 `INV-12` 机器门禁，扫描全部已加载 `app.*` 模块校验 `SessionLocal is _CANONICAL_SESSION_LOCAL`（发现泄漏立即自愈并当场 `pytest.fail` 精准指向污染源）；新增 `test_v2612_123pan_diag_and_isolation.py` 覆盖 5 项 `Hypothesis` 属性测试与 3 项零 Mock 隔离库闭环测试。
+
+---
+
 ## [v2.61.1] - 2026-12-10（4K 画质等待识别与立刻转存后置联动全链修复 + 跨盘同步类 CASX 单文件实时进度细节闭环 + `:8097` HTTPS Brotli / 115 空 UA 防 403 / 零配置 STRM 自适应路径与客户端兼容加固，零新迁移）
 
 > **数据库迁移**：**零新迁移**（保持单一 Alembic head **`20261208_mysql_dedup_unique_indexes`**，`Base.metadata` 双库零差异；OpenAPI 升级至 **`v2.61.1`** / **`511`** 条路径；6 道本地静态/换行门禁全 `0`〔含 `NO_SHELL_IMPORT_CORE=0`〕；`scripts/sync_public_oss.py --dry-run --version v2.61.1` 8/8 防泄露门禁全绿；12 套隔离库联跑回归全绿〔含 `test_v2611_quality_sync_and_proxy.py` 17 项全绿〕；前端 `gen-types`〔`511` paths〕+ `vue-tsc -b` + `vite build` **`0`** 错误；`Dockerfile` 与 `Dockerfile.oss` `BUILD_TAG=v2.61.1`，PWA `sw.js` 升级至 `cloudautostrm-shell-v2.61.1`）。

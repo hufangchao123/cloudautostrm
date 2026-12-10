@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 DIAGNOSTIC_CONFIG_KEY = "diagnostic_mode_config"
 DIAGNOSTIC_LOG_FILENAME = "diagnostic.log"
+DIAGNOSTIC_PLAYBACK_LOG_FILENAME = "diagnostic_playback.log"
 MAX_FILE_BYTES = 16 * 1024 * 1024  # 单文件 16.0 MB
 BACKUP_COUNT = 3  # 保留 3 个备份，总磁盘上界 64.0 MB
 DISK_CAP_BYTES = MAX_FILE_BYTES * (BACKUP_COUNT + 1)
@@ -120,6 +121,9 @@ _DIAG_EXTRA_MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1***",
     ),
+    # Telegram Bot API 路径型与裸 Bot Token（防御深度，与 net_safety.mask_secrets 双重兜底）
+    (re.compile(r"(?i)\b(bot)(\d{5,}:[A-Za-z0-9_-]{20,})"), r"\1***"),
+    (re.compile(r"\b\d{6,12}:AA[A-Za-z0-9_-]{25,}"), "***TG_BOT_TOKEN***"),
 )
 
 
@@ -151,6 +155,20 @@ class _MaskingFormatter(logging.Formatter):
 def resolve_logs_dir() -> Path:
     base = Path(str(settings.resolved_app_data_dir or ".")).resolve()
     return base / "logs"
+
+
+def _resolve_diagnostic_log_filename() -> str:
+    """按进程角色分文件落盘：播放面 :8001 独立写 diagnostic_playback.log，杜绝双进程争抢轮转损坏。"""
+    from app.services.playback_sync import get_app_role
+
+    if get_app_role() == "playback":
+        return DIAGNOSTIC_PLAYBACK_LOG_FILENAME
+    return DIAGNOSTIC_LOG_FILENAME
+
+
+def _is_diagnostic_log_name(name: str) -> bool:
+    s = str(name or "")
+    return s.startswith(DIAGNOSTIC_LOG_FILENAME) or s.startswith(DIAGNOSTIC_PLAYBACK_LOG_FILENAME)
 
 
 def _is_safe_log_file(path: Path, logs_dir: Path) -> bool:
@@ -191,7 +209,7 @@ def _list_log_sources(logs_dir: Path) -> list[dict[str, Any]]:
                 "rel_path": f"logs/{p.name}",
                 "size_bytes": size,
                 "updated_at": mtime,
-                "is_diagnostic": p.name.startswith(DIAGNOSTIC_LOG_FILENAME),
+                "is_diagnostic": _is_diagnostic_log_name(p.name),
             }
         )
     return entries
@@ -222,7 +240,7 @@ def _apply_runtime_diagnostic_mode(enabled: bool) -> None:
         if enabled:
             logs_dir = resolve_logs_dir()
             logs_dir.mkdir(parents=True, exist_ok=True)
-            log_file = logs_dir / DIAGNOSTIC_LOG_FILENAME
+            log_file = logs_dir / _resolve_diagnostic_log_filename()
             handler = RotatingFileHandler(
                 filename=str(log_file),
                 maxBytes=MAX_FILE_BYTES,
@@ -277,8 +295,52 @@ def restore_diagnostic_mode_on_startup(db: Session) -> bool:
     enabled = _read_persisted_enabled(db)
     if enabled:
         _apply_runtime_diagnostic_mode(True)
-        logger.info("诊断模式已按持久化配置自动恢复（DEBUG -> %s）", resolve_logs_dir() / DIAGNOSTIC_LOG_FILENAME)
+        logger.info("诊断模式已按持久化配置自动恢复（DEBUG -> %s）", resolve_logs_dir() / _resolve_diagnostic_log_filename())
     return enabled
+
+
+def apply_playback_diagnostic_sync(*, enabled: bool | None = None, clear_logs: bool = False) -> dict[str, Any]:
+    """供播放面 :8001 热同步/清理自身 diagnostic_playback.log，不重启 :8097 也不清直链缓存。"""
+    deleted_files = 0
+    freed_bytes = 0
+    if clear_logs:
+        logs_dir = resolve_logs_dir()
+        was_enabled = bool(_DIAGNOSTIC_ENABLED)
+        if was_enabled:
+            _apply_runtime_diagnostic_mode(False)
+        if logs_dir.exists() and logs_dir.is_dir():
+            for p in list(logs_dir.iterdir()):
+                if not _is_safe_log_file(p, logs_dir):
+                    continue
+                if not p.name.startswith(DIAGNOSTIC_PLAYBACK_LOG_FILENAME):
+                    continue
+                try:
+                    sz = int(p.stat().st_size)
+                    p.unlink()
+                    deleted_files += 1
+                    freed_bytes += sz
+                except OSError as exc:
+                    logger.warning("diagnostics remove playback log failed path=%s: %s", p, exc)
+        target_enabled = bool(enabled) if enabled is not None else was_enabled
+        if target_enabled:
+            _apply_runtime_diagnostic_mode(True)
+        return {
+            "ok": True,
+            "enabled": bool(_DIAGNOSTIC_ENABLED),
+            "deleted_files": deleted_files,
+            "freed_bytes": freed_bytes,
+        }
+    if enabled is not None:
+        target_enabled = bool(enabled)
+        if target_enabled != bool(_DIAGNOSTIC_ENABLED):
+            _apply_runtime_diagnostic_mode(target_enabled)
+            logger.info("播放面诊断模式已同步为 enabled=%s", target_enabled)
+    return {
+        "ok": True,
+        "enabled": bool(_DIAGNOSTIC_ENABLED),
+        "deleted_files": deleted_files,
+        "freed_bytes": freed_bytes,
+    }
 
 
 def get_diagnostic_status(db: Session) -> dict[str, Any]:
@@ -366,18 +428,33 @@ def _snapshot_static_probe_safe() -> dict[str, Any]:
 
 
 def set_diagnostic_mode(db: Session, *, enabled: bool) -> dict[str, Any]:
+    from app.services.playback_sync import notify_playback_sync
+
     _write_persisted_enabled(db, bool(enabled))
     _apply_runtime_diagnostic_mode(bool(enabled))
+    notify_playback_sync(diagnostic_mode=bool(enabled))
     logger.info("诊断模式已切换为 enabled=%s", bool(enabled))
     return get_diagnostic_status(db)
 
 
 def clear_diagnostic_logs(db: Session) -> dict[str, Any]:
     """清理落盘目录中的诊断日志文件（不影响当前开启状态；开启中时会自动重建空文件）。"""
+    from app.services.playback_sync import is_control_with_split_playback, notify_playback_sync
+
     logs_dir = resolve_logs_dir()
     was_enabled = bool(_DIAGNOSTIC_ENABLED)
     deleted_files = 0
     freed_bytes = 0
+    remote_cleared_playback = False
+
+    # 双进程控制面：先通知 :8001 优雅释放 diagnostic_playback.log 句柄并清理，避免 Linux 删打开 fd 留空洞
+    if is_control_with_split_playback():
+        remote_res = notify_playback_sync(diagnostic_clear_logs=True, return_detail=True)
+        if isinstance(remote_res, dict) and remote_res.get("ok"):
+            remote_cleared_playback = True
+            diag_detail = remote_res.get("diagnostic_sync") if isinstance(remote_res.get("diagnostic_sync"), dict) else {}
+            deleted_files += int(diag_detail.get("deleted_files") or 0)
+            freed_bytes += int(diag_detail.get("freed_bytes") or 0)
 
     if was_enabled:
         _apply_runtime_diagnostic_mode(False)
@@ -386,7 +463,10 @@ def clear_diagnostic_logs(db: Session) -> dict[str, Any]:
         for p in list(logs_dir.iterdir()):
             if not _is_safe_log_file(p, logs_dir):
                 continue
-            if not p.name.startswith(DIAGNOSTIC_LOG_FILENAME):
+            if remote_cleared_playback:
+                if not p.name.startswith(DIAGNOSTIC_LOG_FILENAME):
+                    continue
+            elif not _is_diagnostic_log_name(p.name):
                 continue
             try:
                 sz = int(p.stat().st_size)

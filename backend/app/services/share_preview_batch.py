@@ -353,10 +353,14 @@ def _auto_resolve_latest_video(adapter, pwd_id: str, stoken: str, start_fid: str
         "total_bytes": 0,
         "max_file_size": 0,
         "sample_names": [],
+        "root_dir_names": [],
     }
     for _depth in range(10):
         detail = adapter.get_detail(pwd_id, stoken, current_fid)
         raw_items = (((detail or {}).get("data") or {}).get("list")) or []
+        if _depth == 0:
+            top_dirs = [str(_pick_name(x) or "").strip() for x in raw_items if _bool_is_dir(x)]
+            stats["root_dir_names"] = [n for n in top_dirs if n][:8]
         files = [x for x in raw_items if not _bool_is_dir(x)]
         videos = [x for x in files if _is_video_name(_pick_name(x))]
         if videos:
@@ -629,11 +633,19 @@ def preview_share_batch(
                     except Exception as e:
                         last_error_inner = f"账号 {acc_name}: {_safe_error(e)}"
                         continue
-                    stoken = ((token_response or {}).get("data") or {}).get("stoken")
+                    token_data = (token_response or {}).get("data") or {}
+                    stoken = token_data.get("stoken")
                     if not stoken:
                         message = (token_response or {}).get("message") or "获取分享 token 失败"
                         last_error_inner = f"账号 {acc_name}: {str(message)}"
                         continue
+                    share_title_inner = str(
+                        token_data.get("title")
+                        or token_data.get("share_title")
+                        or token_data.get("share_name")
+                        or token_data.get("name")
+                        or ""
+                    ).strip() or None
                     try:
                         with acc_lock:
                             resolved_pdir_fid_inner, latest_video_inner, video_stats_inner = _auto_resolve_latest_video(
@@ -642,6 +654,8 @@ def preview_share_batch(
                     except Exception as e:
                         last_error_inner = f"账号 {acc_name}: {_safe_error(e)}"
                         continue
+                    if share_title_inner and isinstance(video_stats_inner, dict):
+                        video_stats_inner["share_title"] = share_title_inner
                     if latest_video_inner and latest_video_inner.get("name"):
                         try:
                             from app.services.library_episode_dedup import extract_episode_signature
@@ -728,6 +742,8 @@ def preview_share_batch(
                 total_bytes=int(video_stats.get("total_bytes") or 0) if ok else None,
                 max_file_size=int(video_stats.get("max_file_size") or 0) if ok else None,
                 sample_names=list(video_stats.get("sample_names") or []) if ok else [],
+                share_title=(str(video_stats.get("share_title") or "").strip() or None) if ok else None,
+                root_dir_names=list(video_stats.get("root_dir_names") or []) if ok else [],
             )
             if ok or _should_persist_invalid_share_link(out.message):
                 _share_preview_batch_cache_set(shareurl=url, item=out)

@@ -19,9 +19,15 @@ from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.extensions.runtime.guessit_fallback import guessit_title_episode_numbers
 from app.models.drive_account import DriveAccount
 from app.schemas.task_browse import SharePreviewBatchIn, SharePreviewBatchItemOut
+from app.services.drama_content_guard import (
+    estimate_expected_aired_episodes,
+    evaluate_share_content_mismatch,
+    resolve_dynamic_initial_min_files,
+)
 from app.services.library_episode_dedup import extract_episode_signature
 from app.services.outbound_probe_coordinator import outbound_probe_coordinator
 from app.services.resource_search import ensure_default_sources, fetch_task_suggestions
+from app.services.savepath_reanchor import reanchor_task_savepath_for_drive
 from app.services.share_preview_batch import preview_share_batch
 from app.services.task_share_links import replace_active_link
 from app.services.title_match import extract_progress, title_matches_names
@@ -363,6 +369,8 @@ def evaluate_share_candidate_upgrade(
     candidate: dict[str, Any],
     *,
     allow_downgrade: bool = False,
+    expected_episodes: int | None = None,
+    media_type: str = "tv",
 ) -> tuple[bool, str, dict[str, Any]]:
     """T4 (R2-111): 多维换链守门 —— 覆盖集数 → 容量/单集大小 → 分辨率 → 更新时间。
 
@@ -416,16 +424,33 @@ def evaluate_share_candidate_upgrade(
 
             min_files = max(1, int(getattr(_app_settings, "drama_initial_search_min_files", 10) or 10))
             min_bytes = max(0, int(getattr(_app_settings, "drama_initial_search_min_bytes", 5 * 1024 * 1024 * 1024) or 0))
+            effective_min_files = (
+                resolve_dynamic_initial_min_files(
+                    min_files,
+                    expected_episodes=expected_episodes,
+                    media_type=media_type,
+                )
+                if (expected_episodes is not None or str(media_type or "").strip().lower() == "movie")
+                else min_files
+            )
             if new_bytes > 0 and new_bytes < 200 * 1024 * 1024:
                 diff["reason"] = f"needs_manual: 首次搜源体积过小（{new_bytes} < 200 MiB）"
                 return False, "needs_manual", diff
             if new_se is not None and new_se[1] >= 4 and new_files == 1:
                 diff["reason"] = f"needs_manual: 宣称已至 {candidate.get('max_ep')} 但仅含 1 个视频文件"
                 return False, "needs_manual", diff
-            if (new_files > 0 or new_bytes > 0) and (new_files < min_files and new_bytes < min_bytes):
+            if effective_min_files < min_files and new_files > 0 and new_bytes > 0:
+                avg_bytes = new_bytes / new_files
+                if avg_bytes < 80 * 1024 * 1024:
+                    diff["reason"] = (
+                        f"needs_manual: 新剧动态门槛命中但均集体积过小"
+                        f"（avg={int(avg_bytes)} < 80 MiB，疑似预告片/广告）"
+                    )
+                    return False, "needs_manual", diff
+            if (new_files > 0 or new_bytes > 0) and (new_files < effective_min_files and new_bytes < min_bytes):
                 diff["reason"] = (
                     f"needs_manual: 零链接首次搜源未达绝对质量下限"
-                    f"（files={new_files} < {min_files} 且 bytes={new_bytes} < {min_bytes}，请人工确认）"
+                    f"（files={new_files} < {effective_min_files} 且 bytes={new_bytes} < {min_bytes}，请人工确认）"
                 )
                 return False, "needs_manual", diff
         if cur_files > 0 and new_files > 0 and new_files < cur_files * 0.5:
@@ -526,6 +551,7 @@ def _pick_suggestions_for_preview(
     tv_seasons: list[dict[str, Any]] | None = None,
     allow_same_episode_higher_quality: bool = False,
     current_resolution_rank: int = 1,
+    expected_aired_episodes: int | None = None,
 ) -> list[dict[str, Any]]:
     current_key = (int(current_season), int(current_episode)) if current_season is not None and current_episode is not None else None
     prepared_items: list[_PreparedSuggestion] = []
@@ -559,18 +585,48 @@ def _pick_suggestions_for_preview(
         )
 
     if parsed_candidates:
-        best_progress = max((int(item.season), int(item.episode)) for item in parsed_candidates if item.season is not None and item.episode is not None)
-        selected = [item for item in parsed_candidates if (int(item.season), int(item.episode)) == best_progress]
-        selected.sort(
-            key=lambda item: (detect_resolution_rank(item.taskname)[0], _pick_datetime_value(item.datetime_value)),
-            reverse=True,
-        )
-        if allow_same_episode_higher_quality and same_ep_hq_candidates:
-            top_hq = same_ep_hq_candidates[:3]
-            hq_urls = {item.shareurl for item in top_hq}
-            primary = [item for item in selected if item.shareurl not in hq_urls][: max(0, 10 - len(top_hq))]
-            return [item.suggestion for item in primary] + [item.suggestion for item in top_hq]
-        return [item.suggestion for item in selected[:10]]
+        # INV-09: 按 (season, episode) 分档倒序择优，避免单条夸大集数假源（如“全40集”）独占 max() 挤掉全部真实连载源
+        tier_map: dict[tuple[int, int], list[_PreparedSuggestion]] = {}
+        for item in parsed_candidates:
+            if item.season is not None and item.episode is not None:
+                tier_map.setdefault((int(item.season), int(item.episode)), []).append(item)
+        ordered_tiers = sorted(tier_map.keys(), reverse=True)
+        for tier_key in ordered_tiers:
+            tier_map[tier_key].sort(
+                key=lambda item: (detect_resolution_rank(item.taskname)[0], _pick_datetime_value(item.datetime_value)),
+                reverse=True,
+            )
+
+        top_hq = same_ep_hq_candidates[:3] if (allow_same_episode_higher_quality and same_ep_hq_candidates) else []
+        hq_urls = {item.shareurl for item in top_hq}
+        primary_budget = max(0, 10 - len(top_hq))
+
+        selected: list[_PreparedSuggestion] = []
+        seen_sel_urls: set[str] = set(hq_urls)
+        for idx_tier, tier_key in enumerate(ordered_tiers):
+            if len(selected) >= primary_budget:
+                break
+            tier_items = [it for it in tier_map[tier_key] if it.shareurl not in seen_sel_urls]
+            if not tier_items:
+                continue
+            # 若存在明确 TMDB 已播集数上限且该档集数异常远超（疑似假全集/串剧），单档最多占 2 槽，保留名额给真实连载档
+            is_outlier_tier = (
+                expected_aired_episodes is not None
+                and expected_aired_episodes > 0
+                and tier_key[1] > max(expected_aired_episodes + 6, expected_aired_episodes * 2)
+                and len(ordered_tiers) > 1
+            )
+            if is_outlier_tier:
+                take_limit = min(2, primary_budget - len(selected))
+            elif idx_tier == 0 and len(ordered_tiers) > 1 and len(tier_items) < primary_budget:
+                take_limit = len(tier_items)
+            else:
+                take_limit = primary_budget - len(selected)
+            for it in tier_items[:take_limit]:
+                seen_sel_urls.add(it.shareurl)
+                selected.append(it)
+
+        return [item.suggestion for item in selected] + [item.suggestion for item in top_hq]
 
     if same_ep_hq_candidates:
         return [item.suggestion for item in same_ep_hq_candidates[:10]]
@@ -1061,6 +1117,11 @@ def resolve_drama_shareurl_update(
         except Exception as qp_exc:
             logger.debug("resolve_drama_shareurl_update quality policy lookup skipped: %s", qp_exc)
 
+    task_media_type = str(getattr(task, "tmdb_media_type", "") or "tv").strip().lower() or "tv"
+    expected_aired_eps = estimate_expected_aired_episodes(
+        tmdb_context.detail if tmdb_context is not None else None,
+        media_type=task_media_type,
+    )
     preview_suggestions = _pick_suggestions_for_preview(
         suggestions,
         current_season=current_season,
@@ -1068,6 +1129,7 @@ def resolve_drama_shareurl_update(
         tv_seasons=tv_seasons if isinstance(tv_seasons, list) else None,
         allow_same_episode_higher_quality=allow_same_ep_hq,
         current_resolution_rank=int(current_metrics.get("resolution_rank") or 1),
+        expected_aired_episodes=expected_aired_eps,
     )
     if not preview_suggestions:
         logger.info(
@@ -1125,13 +1187,15 @@ def resolve_drama_shareurl_update(
     )
 
     best: _ResolvedCandidate | None = None
-    best_key: tuple[int, int, int, int, int, int] | None = None
+    best_key: tuple[int, ...] | None = None
     best_diff: dict[str, Any] | None = None
     downgrade_blocked_diffs: list[dict[str, Any]] = []
+    content_mismatch_blocked: list[dict[str, Any]] = []
     preview_stats: dict[str, Any] = {
         "preview_candidates": len(preview_suggestions),
         "resolved_candidates": 0,
         "skip_unpreviewable": 0,
+        "skip_content_mismatch": 0,
         "skip_not_higher": 0,
         "skip_downgrade": 0,
     }
@@ -1159,10 +1223,48 @@ def resolve_drama_shareurl_update(
             episode=candidate.episode,
             updated_ts=_pick_datetime_value(candidate.datetime_value),
         )
+        _title_sn, title_ep = _resolve_title_progress(
+            candidate.taskname,
+            tv_seasons=tv_seasons if isinstance(tv_seasons, list) else None,
+        )
+        _prev_sn, preview_ep = _resolve_current_progress(candidate.preview)
+        cand_expected_eps = estimate_expected_aired_episodes(
+            tmdb_context.detail if tmdb_context is not None else None,
+            title_episode=title_ep,
+            media_type=task_media_type,
+        )
+        content_check = evaluate_share_content_mismatch(
+            tmdb_names=tmdb_context.names if tmdb_context is not None else [],
+            share_title=getattr(candidate.preview, "share_title", None),
+            root_dir_names=list(getattr(candidate.preview, "root_dir_names", None) or []),
+            sample_names=list(getattr(candidate.preview, "sample_names", None) or []),
+            claimed_episode=title_ep,
+            expected_aired_episodes=expected_aired_eps,
+            actual_video_count=int(cand_metrics.get("files") or 0),
+            actual_max_episode=preview_ep,
+        )
+        if content_check.blocked:
+            preview_stats["skip_content_mismatch"] = int(preview_stats.get("skip_content_mismatch") or 0) + 1
+            content_mismatch_blocked.append(
+                {
+                    "shareurl": candidate.shareurl,
+                    "taskname": candidate.taskname,
+                    "share_title": getattr(candidate.preview, "share_title", None),
+                    "root_dir_names": list(getattr(candidate.preview, "root_dir_names", None) or []),
+                    "files": int(cand_metrics.get("files") or 0),
+                    "preview_ep": preview_ep,
+                    "claimed_ep": title_ep,
+                    "reason": content_check.reason,
+                }
+            )
+            continue
+
         should_switch, eval_reason, eval_diff = evaluate_share_candidate_upgrade(
             current_metrics,
             cand_metrics,
             allow_downgrade=allow_downgrade,
+            expected_episodes=cand_expected_eps,
+            media_type=task_media_type,
         )
         if not should_switch:
             if eval_reason == "skip_downgrade":
@@ -1175,16 +1277,18 @@ def resolve_drama_shareurl_update(
         cand_bytes = int(cand_metrics.get("bytes") or candidate.size)
         cand_dt = str(AdapterRegistry.detect_drive_type(candidate.shareurl) or "").strip().lower()
         cand_drive_rank = int(drive_priority_bonus.get(cand_dt, 0))
-        # R2-121 + v2.40.0: 零链接首次搜源兼顾任务级网盘优先级与全集覆盖率
+        # D3 (v2.61.2): 集数一致度与标题/目录正相关度优先于原始文件数，防多文件异剧碾压刚开播真源
         is_initial_search = not old_shareurl
         if is_initial_search:
             min_expected = max(3, int(candidate.episode * 0.3)) if candidate.episode >= 6 else 1
             coverage_ok = 1 if (cand_files == 0 or cand_files >= min_expected) else 0
             sort_key = (
                 coverage_ok,
+                int(content_check.episode_consistency_score),
                 cand_drive_rank,
-                cand_files,
+                int(content_check.relevance_score),
                 int(cand_metrics.get("resolution_rank") or 1),
+                cand_files,
                 cand_bytes,
                 int(candidate.season),
                 int(candidate.episode),
@@ -1194,9 +1298,11 @@ def resolve_drama_shareurl_update(
             sort_key = (
                 int(candidate.season),
                 int(candidate.episode),
+                int(content_check.episode_consistency_score),
                 cand_drive_rank,
-                cand_files,
+                int(content_check.relevance_score),
                 int(cand_metrics.get("resolution_rank") or 1),
+                cand_files,
                 cand_bytes,
                 _pick_datetime_value(candidate.datetime_value),
             )
@@ -1206,6 +1312,43 @@ def resolve_drama_shareurl_update(
             best_diff = eval_diff
 
     if best is None:
+        if content_mismatch_blocked and not downgrade_blocked_diffs:
+            first_mm = content_mismatch_blocked[0]
+            try:
+                from app.services import operation_logs
+
+                operation_logs.write_operation_log(
+                    db,
+                    module="drama_auto_search",
+                    action="skip_content_mismatch",
+                    status="skipped",
+                    trigger=trigger,
+                    target_type="task",
+                    target_id=str(getattr(task, "id", "") or ""),
+                    target_name=str(getattr(task, "taskname", "") or ""),
+                    summary=f"拦截疑似串剧假源：{first_mm.get('reason') or '包内容与剧集不符'}",
+                    detail={
+                        "blocked_samples": content_mismatch_blocked[:5],
+                        "blocked_count": len(content_mismatch_blocked),
+                        "search": search_stats,
+                        "preview": preview_stats,
+                    },
+                )
+            except Exception as exc:
+                logger.warning("写入 skip_content_mismatch 运行日志失败 task_id=%s err=%s", getattr(task, "id", None), exc)
+            return {
+                "checked": True,
+                "updated": False,
+                "reason": "skip_content_mismatch",
+                "current_season": current_season,
+                "current_episode": current_episode,
+                "reason_detail": {
+                    "search": search_stats,
+                    "preview": preview_stats,
+                    "blocked_samples": content_mismatch_blocked[:5],
+                },
+                "db_changed": bool(current_preview_changed or suggestions_changed or preview_changed),
+            }
         if downgrade_blocked_diffs:
             first_diff = downgrade_blocked_diffs[0]
             try:
@@ -1304,13 +1447,27 @@ def resolve_drama_shareurl_update(
 
     # 新链接插入多链接列表首位成为活跃链接（旧链接保留在列表尾部，同时清空 shareurl_ban）
     replace_active_link(db, task, new_shareurl, source="auto_search" if is_generic_auto else "repair")
-    # v2.40.0: 若任务配置了多账号优先级且中标链接属于某个已选网盘，同步 task.account_name 至顺位最前的匹配账号
-    if preferred_accounts:
-        win_dt = str(AdapterRegistry.detect_drive_type(new_shareurl) or "").strip().lower()
-        if win_dt:
-            matched_acc = next((pname for pname in preferred_accounts if pref_acc_to_drive.get(pname) == win_dt), None)
-            if matched_acc:
-                task.account_name = matched_acc
+    # v2.40.0 + v2.61.2 (D1 / INV-08): 同步匹配账号，并在跨盘切源且用户未手改路径时自动重锚 savepath 至目标网盘受管根
+    win_dt = str(AdapterRegistry.detect_drive_type(new_shareurl) or "").strip().lower()
+    matched_acc: str | None = None
+    if preferred_accounts and win_dt:
+        matched_acc = next((pname for pname in preferred_accounts if pref_acc_to_drive.get(pname) == win_dt), None)
+        if matched_acc:
+            task.account_name = matched_acc
+    savepath_reanchored = False
+    reanchored_savepath = str(getattr(task, "savepath", "") or "").strip()
+    if win_dt:
+        try:
+            savepath_reanchored, reanchored_savepath, reanchor_reason = reanchor_task_savepath_for_drive(
+                db,
+                task,
+                target_drive_type=win_dt,
+                target_account_name=matched_acc or getattr(task, "account_name", None),
+            )
+            if savepath_reanchored and reanchor_reason:
+                switch_diff["savepath_reanchored"] = {"path": reanchored_savepath, "reason": reanchor_reason}
+        except Exception as reanchor_exc:
+            logger.debug("savepath_reanchor skipped task_id=%s err=%s", getattr(task, "id", None), reanchor_exc)
     # T4: 将结构化换链 diff 落到 task.extra_json.auto_search.last_switch_diff，支持一键回滚
     try:
         updated_extra = _task_extra(task)
@@ -1365,6 +1522,8 @@ def resolve_drama_shareurl_update(
         "episode": best.episode,
         "size": best.size,
         "taskname": best.taskname,
+        "savepath": reanchored_savepath,
+        "savepath_reanchored": savepath_reanchored,
         "diff": switch_diff,
         "db_changed": True,
     }

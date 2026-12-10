@@ -81,6 +81,8 @@ class SharePreviewBatchItemOut(BaseModel):
     total_bytes: int | None = None
     max_file_size: int | None = None
     sample_names: list[str] = Field(default_factory=list)
+    share_title: str | None = None
+    root_dir_names: list[str] = Field(default_factory=list)
 
 
 class SharePreviewBatchOut(BaseModel):

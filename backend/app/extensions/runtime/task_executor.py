@@ -360,6 +360,139 @@ class TaskExecutor:
             logger.debug("task_executor set _transfer_count skipped: %s", exc)
         return tree
 
+    def _prepare_zero_link_drama_backfill(
+        self,
+        *,
+        task: Task,
+        task_data: dict[str, Any],
+        log: ExecutionLog,
+        persist_execution: bool,
+    ) -> tuple[bool, TaskExecution | None]:
+        """INV-07: 零链接追剧任务必须在选账号适配器前先完成自动搜源回填，避免无链接时误报「没有可用的驱动账号」。"""
+        is_drama_task = str(task_data.get("task_type") or "drama").strip().lower() in ("drama", "generic", "")
+        if not is_drama_task:
+            return False, None
+
+        task_id = int(getattr(task, "id", 0) or 0)
+        payload_urls = task_data.get("shareurls")
+        if task_id <= 0 and isinstance(payload_urls, list) and payload_urls:
+            candidates = list(dict.fromkeys(str(x or "").strip() for x in payload_urls if str(x or "").strip()))
+        else:
+            candidates = pick_run_link_candidates(task)
+        active_url = str(task_data.get("shareurl") or "").strip()
+        if not candidates and active_url:
+            candidates = [active_url]
+        if candidates:
+            return False, None
+
+        task_data["_zero_link_backfill_attempted"] = True
+        log.set_stage("auto_search_backfill")
+        log.section("零链接自动搜源")
+
+        backfill: dict[str, Any] = {}
+        if task_id > 0:
+            def _run_backfill_tx(db: Session) -> dict[str, Any]:
+                db_task = db.get(Task, task_id)
+                if db_task is None:
+                    return {"updated": False, "reason": "task_not_found"}
+                res = resolve_drama_shareurl_update(
+                    db,
+                    db_task,
+                    respect_toggle=False,
+                    trigger="task_run",
+                )
+                return {
+                    **(res or {}),
+                    "db_shareurl": str(getattr(db_task, "shareurl", "") or "").strip(),
+                    "db_account_name": getattr(db_task, "account_name", None),
+                    "db_savepath": str(getattr(db_task, "savepath", "") or "").strip(),
+                    "db_extra_json": getattr(db_task, "extra_json", None),
+                }
+
+            try:
+                backfill = self._write_with_session(_run_backfill_tx) or {}
+            except Exception as exc:
+                log.line(f"WARN: 自动搜源异常 err={exc}")
+                backfill = {"updated": False, "reason": f"error:{type(exc).__name__}"}
+
+            new_url = str(backfill.get("new_shareurl") or backfill.get("db_shareurl") or "").strip()
+            if new_url:
+                task_data["shareurl"] = new_url
+                task_data["shareurls"] = [new_url]
+                try:
+                    task.shareurl = new_url
+                except Exception as exc:
+                    logger.debug("sync task.shareurl skipped: %s", exc)
+                db_acc = str(backfill.get("db_account_name") or "").strip() or None
+                if db_acc:
+                    task_data["account_name"] = db_acc
+                    try:
+                        task.account_name = db_acc
+                    except Exception as exc:
+                        logger.debug("sync task.account_name skipped: %s", exc)
+                db_sp = str(backfill.get("db_savepath") or "").strip()
+                old_sp = str(task_data.get("savepath") or "").strip()
+                if db_sp and db_sp != old_sp:
+                    task_data["savepath"] = db_sp
+                    try:
+                        task.savepath = db_sp
+                    except Exception as exc:
+                        logger.debug("sync task.savepath skipped: %s", exc)
+                    log.line(f"OK: 跨盘自动重锚保存路径 {old_sp} -> {db_sp}")
+                db_extra_json = backfill.get("db_extra_json")
+                if isinstance(db_extra_json, str) and db_extra_json.strip():
+                    try:
+                        task.extra_json = db_extra_json
+                        parsed_ex = json.loads(db_extra_json)
+                        if isinstance(parsed_ex, dict):
+                            merged_extra = dict(task_data.get("extra") or {})
+                            merged_extra.update(parsed_ex)
+                            task_data["extra"] = merged_extra
+                    except Exception as exc:
+                        logger.debug("sync task.extra_json skipped: %s", exc)
+                log.line(f"OK: 自动搜源命中并回填分享链接 {new_url}")
+                return True, None
+
+            reason = str(backfill.get("reason") or "no_candidates").strip()
+            log.line(f"提示: 暂未搜到可用分享链接（{reason}）")
+        else:
+            reason = "unsaved_zero_link"
+            log.line("提示: 临时运行未填写分享链接")
+
+        auto_search_enabled = bool(((task_data.get("extra") or {}).get("auto_search") or {}).get("enabled"))
+        if auto_search_enabled:
+            status = "skipped"
+            if task_id > 0:
+                message = f"暂未搜到可用分享链接（{reason}），等待下轮自动搜源"
+            else:
+                message = "暂未填写分享链接，请先保存任务后由后台自动搜源"
+        else:
+            status = "failed"
+            message = "没有可用的分享链接"
+
+        log.set_stage("end")
+        log.section("程序结束")
+        finished_at_local = datetime.now(timezone.utc).replace(tzinfo=None)
+        duration_s = (finished_at_local - log.started_at).total_seconds()
+        log.line(f"状态: {status}")
+        log.line(f"运行时长: {duration_s:.2f}s")
+        execution = TaskExecution(
+            task_id=task_id,
+            status=status,
+            started_at=log.started_at,
+            finished_at=finished_at_local,
+            message=message,
+            stage="auto_search_backfill",
+            run_log=log.render(),
+            adapter_snapshot=json.dumps({}, ensure_ascii=False),
+            plugins_snapshot=json.dumps([], ensure_ascii=False),
+        )
+        if not persist_execution:
+            execution.id = 0
+            return False, execution
+        self._persist_execution_detached(execution)
+        return False, execution
+
     def _execute_drama_all_links(
         self,
         *,
@@ -380,8 +513,8 @@ class TaskExecutor:
         active_url = str(task_data.get("shareurl") or "").strip()
         if not candidates:
             candidates = [active_url] if active_url else []
-        if not candidates and task_id > 0:
-            # F-073: 零链接任务执行时先尝试即时自动搜源回填链接
+        if not candidates and task_id > 0 and not task_data.get("_zero_link_backfill_attempted"):
+            # F-073: 零链接任务执行时先尝试即时自动搜源回填链接（兜底直调路径）
             log.set_stage("auto_search_backfill")
             log.section("零链接自动搜源")
             try:
@@ -1049,7 +1182,16 @@ class TaskExecutor:
                     task_data["tmdb_series_title"] = None
             else:
                 task_data["tmdb_series_title"] = None
-        if init_account_for_task:
+        zero_link_backfilled, early_execution = self._prepare_zero_link_drama_backfill(
+            task=task,
+            task_data=task_data,
+            log=log,
+            persist_execution=persist_execution,
+        )
+        if early_execution is not None:
+            return early_execution
+
+        if init_account_for_task or zero_link_backfilled:
             account_manager.init_for_tasks([task_data])
         default_adapter = account_manager.get_default_adapter()
         plugins = []

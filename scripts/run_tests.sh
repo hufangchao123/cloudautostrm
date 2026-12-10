@@ -46,7 +46,8 @@ echo "==> [2/4] Backend 5 static gates (F823 + error_catalog + cross_module_call
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_architecture_bounds.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_swallow.py" --baseline
 
-echo "==> [3/4] Frontend type-check & build"
+echo "==> [3/4] Frontend unit tests, type-check & build"
+pnpm --dir "$ROOT_DIR/frontend" test
 pnpm --dir "$ROOT_DIR/frontend" build
 
 echo "==> [4/4] Hygiene reminder"

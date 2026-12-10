@@ -919,14 +919,19 @@ def sanitize_query_string(raw_query: str) -> str:
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(?P<prefix>(?:[?&,\s\"']|\b)(?:api[_-]?key|auth[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|edge[_-]?ticket|token|passcode|password|pwd|secret|key)\s*[=:]\s*)(?P<val>[^&\s\"',;)}\]]+)"
 )
+_TG_BOT_URL_TOKEN_RE = re.compile(r"(?i)\b(bot)(\d{5,}:[A-Za-z0-9_-]{20,})")
+_TG_BARE_BOT_TOKEN_RE = re.compile(r"\b\d{6,12}:AA[A-Za-z0-9_-]{25,}")
 
 
 def mask_secrets(text: Any) -> str:
-    """R2-77: 对任意日志/异常文本中的 api_key/key/token/passcode/pwd/secret 值及 URL 内嵌口令做 *** 脱敏。"""
+    """R2-77 / v2.61.2: 对任意日志/异常文本中的凭据键、URL 内嵌口令与 Telegram Bot Token 做脱敏。"""
     raw = str(text or "")
     if not raw:
         return ""
-    return _SECRET_TEXT_RE.sub(r"\g<prefix>***", mask_url_credentials(raw))
+    masked = _SECRET_TEXT_RE.sub(r"\g<prefix>***", mask_url_credentials(raw))
+    masked = _TG_BOT_URL_TOKEN_RE.sub(r"\1***", masked)
+    masked = _TG_BARE_BOT_TOKEN_RE.sub("***TG_BOT_TOKEN***", masked)
+    return masked
 
 
 _ALLOWED_ACCOUNT_PROXY_SCHEMES: frozenset[str] = frozenset({"http", "https", "socks5", "socks5h", "socks4", "socks4a"})

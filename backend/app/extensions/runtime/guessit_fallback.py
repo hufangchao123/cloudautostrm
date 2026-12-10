@@ -628,6 +628,30 @@ def _pick_latest_season(tv_seasons: list[dict] | None) -> tuple[int, int] | None
     return seasons[-1]
 
 
+def _has_explicit_tv_season_number(tv_seasons: list[dict] | None, season_number: int) -> bool:
+    if not tv_seasons:
+        return False
+    for raw in tv_seasons:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            if int(raw.get("season_number") or 0) == season_number:
+                return True
+        except (TypeError, ValueError) as exc:
+            logger.debug("guessit season_number parse skipped: %s", exc)
+            continue
+    return False
+
+
+def _sanitize_guessit_season(season_raw: object, tv_seasons: list[dict] | None = None) -> int:
+    """INV-09A: 防止 guessit 把标题/文件名中的括号年份（1900–2100）误判为季号（如 S2026E05）。"""
+    if not isinstance(season_raw, int) or season_raw <= 0:
+        return 0
+    if 1900 <= season_raw <= 2100 and not _has_explicit_tv_season_number(tv_seasons, season_raw):
+        return 0
+    return season_raw
+
+
 def _pick_year(value: object) -> int | None:
     try:
         y = int(value) if value is not None else 0
@@ -867,7 +891,8 @@ def guessit_episode_target(
     matched_ep_title = ""
 
     # 显式 SxxExx 优先于宽松规则，但若 TMDB 播出日期/期数已命中则直接采用
-    explicit_se_season = info.get("season") if isinstance(info.get("season"), int) and info.get("season") > 0 else None
+    explicit_se_season_val = _sanitize_guessit_season(info.get("season"), tv_seasons)
+    explicit_se_season = explicit_se_season_val if explicit_se_season_val > 0 else None
     explicit_se_episode = _pick_episode(info.get("episode")) if (guessed_is_episode and explicit_se_season) else None
 
     if explicit_se_season is not None and explicit_se_episode is not None and re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
@@ -905,8 +930,8 @@ def guessit_episode_target(
         if strict_known_episode is not None:
             _trace(trace_tag, f"match strict-known pattern -> episode={strict_known_episode!r}")
 
-        season_raw = info.get("season")
-        season = int(season_raw) if isinstance(season_raw, int) and season_raw > 0 else (signals["cn_season"] or 0)
+        season_raw = _sanitize_guessit_season(info.get("season"), tv_seasons)
+        season = season_raw if season_raw > 0 else (signals["cn_season"] or 0)
         episode = _pick_episode(info.get("episode")) if guessed_is_episode else None
         inferred_abs = False
         if strict_known_episode is not None:
@@ -1089,8 +1114,7 @@ def _guessit_episode_numbers_cached(
     info = _guessit_parse(sanitized_base, media_type="tv")
     guessed_is_episode = str(info.get("type") or "").lower() == "episode"
 
-    season_raw = info.get("season")
-    season = int(season_raw) if isinstance(season_raw, int) and season_raw > 0 else 0
+    season = _sanitize_guessit_season(info.get("season"), tv_seasons)
     episode = _pick_episode(info.get("episode")) if guessed_is_episode else None
     inferred_abs = False
 
@@ -1147,10 +1171,9 @@ def _guessit_title_episode_numbers_cached(
     if not guessed_is_episode:
         return None, None
 
-    season_raw = info.get("season")
-    season = int(season_raw) if isinstance(season_raw, int) and season_raw > 0 else 0
+    season = _sanitize_guessit_season(info.get("season"), tv_seasons)
     episode = _pick_episode(info.get("episode"))
-    if episode is None:
+    if episode is None or (1900 <= episode <= 2100):
         return None, None
 
     if season <= 0:

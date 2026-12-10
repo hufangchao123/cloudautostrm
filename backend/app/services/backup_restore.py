@@ -82,6 +82,7 @@ _DECLARATIVE_DL302_KEYS: tuple[str, ...] = (
     "dl2_prefer_cached_account",
     "quark_download_api",
     "quark_intranet_transport",
+    "pan123_transport",
     "quark_play_mode",
     "quark_wan_streaming_enabled",
     "quark_lan_default_quality",
@@ -747,6 +748,7 @@ def import_declarative_config(
     dl302_proxy_changed = False
     if isinstance(config.get("dl302_settings"), dict):
         from app.services.dl302_settings import (
+            PAN123_TRANSPORTS,
             get_or_create_dl302_setting,
             load_dl302_config,
             update_dl302_setting,
@@ -766,6 +768,10 @@ def import_declarative_config(
                 if not isinstance(val, str) or val.strip() not in {"0", "1"}:
                     raise ValueError("dl302_settings.copy_download_mode 仅支持 '0' 或 '1'")
                 val = val.strip()
+            if dk == "pan123_transport" and val is not None:
+                if not isinstance(val, str) or val.strip().lower() not in PAN123_TRANSPORTS:
+                    raise ValueError("dl302_settings.pan123_transport 仅支持 'redirect'、'proxy' 或 'wan_proxy'")
+                val = val.strip().lower()
             if dk == "dl2_url_token":
                 if val is None or is_masked_secret_placeholder(val):
                     continue

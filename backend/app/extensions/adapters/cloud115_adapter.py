@@ -1699,6 +1699,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                 "message": data.get("data", {}).get("shareinfo",{}).get("forbid_reason","分享链接无效或已失效"),
             }
             if data.get("state") and data.get("data", {}).get("list"):
+                share_title_115 = str((data.get("data") or {}).get("shareinfo", {}).get("share_title") or "").strip()
                 return {
                     "status": 200,
                     "code": 0,
@@ -1706,6 +1707,7 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
                         "stoken": f"{pwd_id}:{passcode}",
                         "share_code": pwd_id,
                         "receive_code": passcode,
+                        "title": share_title_115,
                     },
                     "message": "success",
                 }

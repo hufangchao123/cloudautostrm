@@ -69,6 +69,7 @@ DL302_DL2_ROUTE_STRATEGY_KEY = "Dl2RouteStrategy"
 DL302_DL2_PREFER_CACHED_ACCOUNT_KEY = "Dl2PreferCachedAccount"
 DL302_QUARK_DOWNLOAD_API_KEY = "QuarkDownloadAPI"
 DL302_QUARK_INTRANET_TRANSPORT_KEY = "QuarkIntranetTransport"
+DL302_PAN123_TRANSPORT_KEY = "Pan123Transport"
 DL302_QUARK_PLAY_MODE_KEY = "QuarkPlayMode"
 DL302_QUARK_WAN_STREAMING_KEY = "QuarkWanStreamingEnabled"
 DL302_QUARK_LAN_QUALITY_KEY = "QuarkLanDefaultQuality"
@@ -78,6 +79,7 @@ DL302_DL2_URL_TOKEN_KEY = "Dl2UrlToken"
 DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart", "sticky_ip")
 QUARK_DOWNLOAD_APIS = ("auto", "tv", "web")
 QUARK_INTRANET_TRANSPORTS = ("auto", "redirect", "proxy")
+PAN123_TRANSPORTS = ("redirect", "proxy", "wan_proxy")
 QUARK_PLAY_MODES = ("all_streaming", "wan_streaming", "download")
 QUARK_STREAMING_FALLBACKS = ("fallback_raw", "strict")
 QUARK_STREAMING_QUALITIES = ("4k", "super", "high", "low")
@@ -170,6 +172,7 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_DL2_PREFER_CACHED_ACCOUNT_KEY,
         DL302_QUARK_DOWNLOAD_API_KEY,
         DL302_QUARK_INTRANET_TRANSPORT_KEY,
+        DL302_PAN123_TRANSPORT_KEY,
         DL302_QUARK_PLAY_MODE_KEY,
         DL302_QUARK_WAN_STREAMING_KEY,
         DL302_QUARK_LAN_QUALITY_KEY,
@@ -251,6 +254,9 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     quark_intranet_transport = str(payload.get(DL302_QUARK_INTRANET_TRANSPORT_KEY, "") or "").strip().lower() or "auto"
     if quark_intranet_transport not in QUARK_INTRANET_TRANSPORTS:
         quark_intranet_transport = "auto"
+    pan123_transport = str(payload.get(DL302_PAN123_TRANSPORT_KEY, "") or "").strip().lower() or "redirect"
+    if pan123_transport not in PAN123_TRANSPORTS:
+        pan123_transport = "redirect"
     quark_wan_raw = str(payload.get(DL302_QUARK_WAN_STREAMING_KEY, "") or "").strip().lower()
     quark_wan_streaming_enabled = quark_wan_raw in {"1", "true", "yes", "on"}
     quark_play_mode = str(payload.get(DL302_QUARK_PLAY_MODE_KEY, "") or "").strip().lower()
@@ -296,6 +302,7 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         "dl2_prefer_cached_account": dl2_prefer_cached_account,
         "quark_download_api": quark_download_api,
         "quark_intranet_transport": quark_intranet_transport,
+        "pan123_transport": pan123_transport,
         "quark_play_mode": quark_play_mode,
         "quark_wan_streaming_enabled": quark_wan_streaming_enabled,
         "quark_lan_default_quality": quark_lan_default_quality,
@@ -1148,6 +1155,16 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
             if norm not in QUARK_INTRANET_TRANSPORTS:
                 raise bad_request("VALIDATION_ERROR", f"不支持的夸克传输策略：{value}（仅支持 auto/redirect/proxy）")
             current[DL302_QUARK_INTRANET_TRANSPORT_KEY] = norm
+
+    if "pan123_transport" in payload:
+        value = payload.get("pan123_transport")
+        if value is None:
+            current.pop(DL302_PAN123_TRANSPORT_KEY, None)
+        else:
+            norm = str(value).strip().lower()
+            if norm not in PAN123_TRANSPORTS:
+                raise bad_request("VALIDATION_ERROR", f"不支持的 123 云盘播放传输策略：{value}（仅支持 redirect/proxy/wan_proxy）")
+            current[DL302_PAN123_TRANSPORT_KEY] = norm
 
     if "quark_wan_streaming_enabled" in payload:
         value = payload.get("quark_wan_streaming_enabled")
