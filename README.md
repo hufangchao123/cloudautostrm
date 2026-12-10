@@ -130,7 +130,7 @@ services:
       SCHEDULER_ENABLED: "true"
       DB_DRIVER: sqlite
       DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"
-      DUAL_PROCESS_PLAYBACK: "1"
+      # DUAL_PROCESS_PLAYBACK: "0"  # 默认已开启双进程隔离（控制面 + 播放面分离，看片不卡后台）；内存 <=512MB 可取消注释设为 "0" 退回单进程
       REVERSE_PROXY_302_ENABLED: auto
       DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "2"
       DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "1.0"
@@ -221,7 +221,7 @@ services:
       DATABASE_URL: mysql+pymysql://cloudautostrm:请替换为强密码_APP@mysql:3306/cloudautostrm?charset=utf8mb4
       RUN_MIGRATIONS: "1"
       DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"
-      DUAL_PROCESS_PLAYBACK: "1"
+      # DUAL_PROCESS_PLAYBACK: "0"  # 默认已开启双进程隔离（控制面 + 播放面分离，看片不卡后台）；内存 <=512MB 可取消注释设为 "0" 退回单进程
       REVERSE_PROXY_302_ENABLED: auto
     volumes:
       - ./data:/app/backend/data
