@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 /* ===== Register semantic color tokens for Tailwind v4 =====
    cloudautostrm Visual System (B × C Hybrid):

@@ -496,21 +496,47 @@ def delete_drive_account(db: Session, account_id: int, *, force: bool = False) -
         if st_cnt > 0:
             disabled["云盘同步任务"] = st_cnt
 
-    # 清理该账号独占的运行态表（lsdir 缓存 / STRM 同步水位 / Token 锁）
+    # 清理该账号独占的运行态表（lsdir 缓存 / STRM 同步水位 / Token 锁 / 统一副本账本）
     db.execute(delete(DriveAccountLsdirCache).where(DriveAccountLsdirCache.account_id == account_id))
     db.execute(delete(StrmSyncState).where(StrmSyncState.account_id == account_id))
     db.execute(delete(DriveAccountTokenLock).where(DriveAccountTokenLock.account_id == account_id))
+    import importlib.util as _importlib_util
+
+    if _importlib_util.find_spec("app.models.media_replica") is not None:
+        from app.models.media_replica import MediaReplica
+
+        db.execute(
+            delete(MediaReplica).where(
+                or_(
+                    MediaReplica.origin_account_id == int(account_id),
+                    MediaReplica.replica_account_id == int(account_id),
+                )
+            )
+        )
+    acc_id_int = int(account.id)
+    acc_name_str = str(account.name or "")
+    acc_drive_str = str(account.drive_type or "")
     _write_drive_account_oplog(
         db,
         action="delete",
         status="success",
-        account_id=int(account.id),
-        account_name=account.name,
-        drive_type=account.drive_type,
+        account_id=acc_id_int,
+        account_name=acc_name_str,
+        drive_type=acc_drive_str,
         stage="delete",
         extra={"force": bool(force), "disabled_refs": disabled},
     )
     db.delete(account)
+    from app.services import core_client
+
+    core_client.run_after_commit(
+        db,
+        lambda aid=acc_id_int, aname=acc_name_str, adrive=acc_drive_str: core_client.notify_cas_account_deleted(
+            aid,
+            account_name=aname,
+            drive_type=adrive,
+        ),
+    )
     return {"ok": True, "refs": refs, "disabled": disabled}
 
 

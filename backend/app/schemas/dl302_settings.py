@@ -89,6 +89,8 @@ class DL302SupportedAccountOut(BaseModel):
     credential_mode: str = "cookie"
     supports_302: bool = True
     supports_cas: bool = True
+    supports_cas_source: bool = False
+    supports_cas_target: bool = False
     unsupported_reason: str | None = None
     cas_task: DL302CASTaskOut | None = None
 

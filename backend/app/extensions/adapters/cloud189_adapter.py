@@ -2733,6 +2733,11 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         if item_fid:
                             seen_fids.add(item_fid)
                         is_folder = bool(it.get("isFolder"))
+                        content_hash = (
+                            ""
+                            if is_folder
+                            else str(it.get("md5") or it.get("fileMd5") or it.get("content_hash") or "").strip().lower()
+                        )
                         merged.append(
                             {
                                 "fid": item_fid,
@@ -2740,6 +2745,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                                 "dir": bool(is_folder),
                                 "size": it.get("fileSize", 0) or 0,
                                 "updated_at": self._parse_time_to_ts(it.get("lastOpTime") or it.get("createTime")),
+                                "content_hash": content_hash,
                                 "share_fid_token": "",
                             }
                         )
@@ -2816,21 +2822,24 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                     }
                 folder_list = raw_folders or []
                 file_list = raw_files or []
-                batch = []
+                batch: List[Tuple[bool, Dict[str, Any]]] = []
                 if isinstance(folder_list, list):
-                    batch.extend(folder_list)
+                    batch.extend((True, it) for it in folder_list if isinstance(it, dict))
                 if isinstance(file_list, list):
-                    batch.extend(file_list)
+                    batch.extend((False, it) for it in file_list if isinstance(it, dict))
                 added_in_page = 0
-                for it in batch:
-                    if not isinstance(it, dict):
-                        continue
+                for from_folder_list, it in batch:
                     item_fid = str(it.get("id", "") or "")
                     if item_fid and item_fid in seen_fids:
                         continue
                     if item_fid:
                         seen_fids.add(item_fid)
-                    is_folder = "fileCount" in it or bool(it.get("isFolder"))
+                    is_folder = from_folder_list or ("fileCount" in it) or bool(it.get("isFolder"))
+                    content_hash = (
+                        ""
+                        if is_folder
+                        else str(it.get("md5") or it.get("fileMd5") or it.get("content_hash") or "").strip().lower()
+                    )
                     merged.append(
                         {
                             "fid": item_fid,
@@ -2838,6 +2847,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                             "dir": bool(is_folder),
                             "size": it.get("size", 0) or 0,
                             "updated_at": self._parse_time_to_ts(it.get("lastOpTime") or it.get("createDate")),
+                            "content_hash": content_hash,
                             "share_fid_token": "",
                         }
                     )
@@ -3443,6 +3453,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             "url": direct_url,
             "fid": file_id,
             "file_name": str(current.get("file_name") or ""),
+            "size": file_size,
             "config": self.export_runtime_config(),
         }
 

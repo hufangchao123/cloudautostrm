@@ -830,13 +830,17 @@ class DramaTaskExecutor:
         # 4. 跨账号保护：严禁拿当前账号适配器去删其他账号的旧文件 fid
         cur_acc_name = str(
             self.task_data.get("_runtime_account_name")
+            or getattr(self, "account_name", None)
             or getattr(self.adapter, "account_name", None)
             or self.task_data.get("account_name")
             or ""
         ).strip()
         cur_acc_id = self.task_data.get("_runtime_account_id")
+        if cur_acc_id is None:
+            cur_acc_id = getattr(self, "account_id", None)
         cur_drive_type = str(
             self.task_data.get("_runtime_drive_type")
+            or getattr(self, "drive_type", None)
             or getattr(self.adapter, "DRIVE_TYPE", None)
             or ""
         ).strip().lower()
@@ -927,6 +931,26 @@ class DramaTaskExecutor:
                         )
                     except Exception as strm_exc:
                         logger.warning("drama_quality_upgrade strm delete sync skipped: %s", strm_exc)
+
+                if old_full_path:
+                    from app.services import core_client
+
+                    core_client.mark_media_replicas_orphaned(
+                        db,
+                        account_id=int(cur_acc_id),
+                        rel_paths=[old_full_path],
+                    )
+                    db.commit()
+
+            if old_full_path:
+                from app.services import core_client
+
+                core_client.notify_cas_source_lifecycle_change(
+                    event="upgrade_replace",
+                    account_id=int(cur_acc_id),
+                    rel_paths=[old_full_path],
+                    new_rel_path=new_full_path or None,
+                )
 
             self._line(
                 f"OK: 洗版升级完成并安全移旧入回收站/隔离区 {ep_key}（{old_quality} → {new_quality_label}）：{old_full_path or old_fid}"

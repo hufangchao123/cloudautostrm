@@ -1936,6 +1936,8 @@ def execute_plan(
     circuit_limit = 10
     ops_done = 0
     stopped = False
+    cas_renamed_items: list[tuple[str, str]] = []
+    cas_upgraded_paths: list[str] = []
 
     _flush_run_progress(
         db,
@@ -2068,6 +2070,30 @@ def execute_plan(
                 stats=stats,
             )
             consecutive_failures = (consecutive_failures + 1) if failed_this else 0
+            if not ctx.is_local and _acc_id_meta > 0:
+                from app.services import core_client
+
+                if (
+                    result.status == "applied"
+                    and result.dest_path
+                    and (result.old_redundant_path or eff_conflict_policy == "replace")
+                ):
+                    core_client.mark_media_replicas_orphaned(
+                        db,
+                        account_id=_acc_id_meta,
+                        rel_paths=[str(result.dest_path)],
+                    )
+                    cas_upgraded_paths.append(str(result.dest_path))
+                if result.status in ("applied", "redundant") and item.origin_path:
+                    orig_p = str(item.origin_path)
+                    dest_p = str(result.dest_path or "")
+                    if not dest_p or orig_p != dest_p:
+                        core_client.mark_media_replicas_orphaned(
+                            db,
+                            account_id=_acc_id_meta,
+                            rel_paths=[orig_p],
+                        )
+                        cas_renamed_items.append((orig_p, dest_p))
             hb.beat("apply", progress=f"已处理 {ops_done}/{planned_total}: {item.origin_name[:40]}", done=ops_done, total=planned_total)
             # v2.41.3 / v2.60.4: 逐项短事务同步更新实时进度并提交，释放 SQLite 全局写锁
             _flush_run_progress(
@@ -2090,6 +2116,26 @@ def execute_plan(
     log.append(f"执行完成：成功 {stats['applied']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}{sidecar_msg}{redundant_msg}")
     if not stopped and getattr(ctx.task, "clean_empty_dirs", False) and moved_source_dirs:
         _clean_moved_empty_dirs(ctx, moved_source_dirs=moved_source_dirs, stats=stats, log=log)
+    if not ctx.is_local and _acc_id_meta > 0 and (cas_upgraded_paths or cas_renamed_items):
+        from app.services import core_client
+
+        if cas_upgraded_paths:
+            core_client.notify_cas_source_lifecycle_change(
+                event="upgrade_replace",
+                account_id=_acc_id_meta,
+                rel_paths=cas_upgraded_paths,
+            )
+        if cas_renamed_items:
+            core_client.notify_cas_source_lifecycle_change(
+                event="rename",
+                account_id=_acc_id_meta,
+                rel_paths=[p for p, _ in cas_renamed_items],
+                new_rel_path=(
+                    cas_renamed_items[0][1]
+                    if len(cas_renamed_items) == 1 and cas_renamed_items[0][1]
+                    else None
+                ),
+            )
     return stopped
 
 

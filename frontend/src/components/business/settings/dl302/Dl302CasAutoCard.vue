@@ -14,12 +14,48 @@ import {
 } from '@/api/webdav'
 import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
+import type { DL302SupportedAccount } from '@/types/dl302'
 import { useDl302Context } from './useDl302State'
 
-const { canWrite, drivers } = useDl302Context()
+type CasAccountItem = DL302SupportedAccount & {
+  supports_cas_source?: boolean
+  supports_cas_target?: boolean
+}
+
+const { canWrite, drivers, casEngine } = useDl302Context()
 const { toast } = useToast()
 
-const flatAccounts = computed(() => (drivers.value || []).flatMap((g) => g.accounts || []))
+const flatAccounts = computed<CasAccountItem[]>(() => (drivers.value || []).flatMap((g) => (g.accounts || []) as CasAccountItem[]))
+const supportedRapidDrives = computed<string[]>(() => casEngine.value?.supported_rapid_drives ?? [])
+
+function isRapidTargetSupported(acc: CasAccountItem): boolean {
+  if (
+    acc.supports_cas_target === false ||
+    acc.supports_cas === false ||
+    acc.supports_302 === false ||
+    acc.credential_mode === 'tv_only'
+  ) {
+    return false
+  }
+  if (casEngine.value) {
+    if (!casEngine.value.native_enabled) return false
+    return supportedRapidDrives.value.includes(acc.drive_type)
+  }
+  return true
+}
+
+function rapidTargetHint(acc: CasAccountItem): string {
+  if (casEngine.value && !casEngine.value.native_enabled) {
+    return 'CAS 核心引擎离线或处于开源壳模式，暂不支持作为秒传目标'
+  }
+  if (acc.supports_cas === false || acc.supports_302 === false || acc.credential_mode === 'tv_only') {
+    return '缺少网页 Cookie（TV 模式），不支持作为秒传目标'
+  }
+  if ((casEngine.value && !supportedRapidDrives.value.includes(acc.drive_type)) || acc.supports_cas_target === false) {
+    return `${acc.drive_type} 不在当前引擎 supported_rapid_drives（${supportedRapidDrives.value.join(' / ') || '无'}）范围内`
+  }
+  return `选择 ${acc.account_name} (${acc.drive_type}) 作为自动秒传备源目标`
+}
 
 function formatTs(raw: string | null | undefined): string {
   const dt = parseServerDate(raw)
@@ -31,6 +67,7 @@ function errMsg(err: any, fallback: string): string {
 }
 
 const loading = ref(false)
+const statusLoaded = ref(false)
 const saving = ref(false)
 const runningNow = ref(false)
 
@@ -63,6 +100,7 @@ async function loadStatus() {
   try {
     const res = await fetchCasAutomationStatus()
     applyStatus(res.config, res.runtime)
+    statusLoaded.value = true
   } catch (err) {
     toast.error(errMsg(err, '加载 CAS 自动化配置失败'))
   } finally {
@@ -76,11 +114,25 @@ function toggleId(list: number[], id: number) {
   else list.push(id)
 }
 
+function toggleTargetId(acc: CasAccountItem) {
+  if (!isRapidTargetSupported(acc)) return
+  toggleId(form.target_account_ids, acc.account_id)
+}
+
 async function handleSave() {
+  if (!statusLoaded.value || saving.value) return
   saving.value = true
   try {
+    const canFilterTargets = Boolean(casEngine.value?.native_enabled && flatAccounts.value.length > 0)
+    const filteredTargetIds = canFilterTargets
+      ? form.target_account_ids.filter((id) => {
+          const acc = flatAccounts.value.find((a) => a.account_id === id)
+          return acc ? isRapidTargetSupported(acc) : false
+        })
+      : [...form.target_account_ids]
     const res = await updateCasAutomationConfig({
       ...form,
+      target_account_ids: filteredTargetIds,
       debounce_seconds: Number(form.debounce_seconds) || 60,
       schedule_hour: Number(form.schedule_hour) || 0,
       schedule_minute: Number(form.schedule_minute) || 0,
@@ -137,7 +189,7 @@ onMounted(() => {
           <Play class="mr-1 h-3.5 w-3.5" />
           {{ runningNow ? '检查中...' : '立即增量补漏' }}
         </Button>
-        <Button v-if="canWrite" size="sm" class="h-8 text-xs" :disabled="saving" @click="handleSave">
+        <Button v-if="canWrite" size="sm" class="h-8 text-xs" :disabled="saving || !statusLoaded" @click="handleSave">
           <Save class="mr-1 h-3.5 w-3.5" />
           {{ saving ? '保存中...' : '保存自动化配置' }}
         </Button>
@@ -261,25 +313,31 @@ onMounted(() => {
 
         <div class="rounded-xl border border-[hsl(var(--border)/0.8)] p-3 space-y-2">
           <div class="text-xs font-semibold text-[hsl(var(--foreground))]">
-            限定自动秒传备源盘（如 189 / 139；不选则自动探测全部支持秒传盘）
+            限定自动秒传备源盘（仅支持 supported_rapid_drives；不选则自动探测全部支持秒传盘）
           </div>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="d in flatAccounts"
               :key="`dst-${d.account_id}`"
               type="button"
-              class="rounded-lg border px-2.5 py-1 text-xs transition cursor-pointer"
+              class="rounded-lg border px-2.5 py-1 text-xs transition"
               :class="
-                form.target_account_ids.includes(d.account_id)
-                  ? 'border-emerald-500 bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300'
-                  : 'border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+                !isRapidTargetSupported(d)
+                  ? 'cursor-not-allowed border-[hsl(var(--border)/0.6)] bg-[hsl(var(--muted)/0.35)] text-[hsl(var(--muted-foreground))] opacity-55'
+                  : form.target_account_ids.includes(d.account_id)
+                    ? 'cursor-pointer border-emerald-500 bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300'
+                    : 'cursor-pointer border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
               "
-              :disabled="!canWrite"
-              @click="toggleId(form.target_account_ids, d.account_id)"
+              :disabled="!canWrite || !isRapidTargetSupported(d)"
+              :title="rapidTargetHint(d)"
+              @click="toggleTargetId(d)"
             >
-              {{ d.account_name }} ({{ d.drive_type }})
+              {{ d.account_name }} ({{ d.drive_type }})<span v-if="!isRapidTargetSupported(d)" class="ml-1 text-[10px]">· 不支持秒传</span>
             </button>
           </div>
+          <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+            当前引擎支持秒传目标盘：{{ supportedRapidDrives.length ? supportedRapidDrives.join(' / ') : (casEngine ? '当前引擎离线或未开启秒传' : '加载中...') }}
+          </p>
         </div>
       </div>
 

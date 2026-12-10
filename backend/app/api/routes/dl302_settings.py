@@ -8,12 +8,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps.long_task import long_task
-from app.core.deps import CurrentUser, get_current_user, require_permissions, require_permissions_scoped
+from app.core.deps import CurrentUser, get_current_user, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.errors import bad_request, unauthorized
 from app.core.permissions import DRIVE_ACCOUNT_WRITE, TASK_READ, TASK_WRITE
 from app.core.settings import settings
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.schemas.dl302_settings import (
     DL302CASRapidDryRunIn,
     DL302CASRapidDryRunOut,
@@ -1218,126 +1218,196 @@ class DL302CasLegacyMigrateIn(BaseModel):
 
 class DL302CasAssetCleanupIn(BaseModel):
     dry_run: bool = True
+    include_remote_replicas: bool = False
 
 
-@router.get("/cas/assets", dependencies=[Depends(require_permissions(TASK_READ))])
+def _run_with_short_db(request: Request, fn, *, commit: bool = False):
+    """短会话执行 DB 读写，兼容单测 `app.dependency_overrides[get_db]`，绝不跨 `:8001` HTTP I/O 占连接池。"""
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    override_fn = overrides.get(get_db)
+    if callable(override_fn):
+        res = override_fn()
+        if hasattr(res, "__next__"):
+            try:
+                test_db = next(res)
+                out = fn(test_db)
+                if commit:
+                    test_db.commit()
+                return out
+            finally:
+                next(res, None)
+        out = fn(res)
+        if commit:
+            res.commit()
+        return out
+    with session_scope(auto_commit=commit) as short_db:
+        return fn(short_db)
+
+
+@router.get("/cas/assets", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def get_dl302_cas_assets(
+    request: Request,
     filter_mode: str = Query(default="all", pattern="^(all|multi|single|orphan)$"),
     q: str = Query(default="", max_length=200),
     limit: int = Query(default=100, ge=1, le=500),
-    db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """返回本地 CAS 多源灾备资产覆盖率、各盘副本分布与孤儿清单列表。"""
     from app.services import core_client
 
-    return core_client.list_cas_assets(db, filter_mode=filter_mode, q=q, limit=limit)
+    if core_client.get_core_mode() == "inprocess":
+        return _run_with_short_db(
+            request,
+            lambda db: core_client.list_cas_assets(db, filter_mode=filter_mode, q=q, limit=limit),
+        )
+    return core_client.list_cas_assets(filter_mode=filter_mode, q=q, limit=limit)
 
 
-@router.post("/cas/assets/cleanup", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/cas/assets/cleanup", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_dl302_cas_assets_cleanup(
     request: Request,
     payload: DL302CasAssetCleanupIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ) -> dict[str, object]:
-    """预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单。"""
+    """预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单（可选同步回收远端孤儿副本）。"""
     from app.services import core_client
 
     body = payload or DL302CasAssetCleanupIn()
-    res = core_client.cleanup_orphan_cas_manifests(db, dry_run=bool(body.dry_run))
-    if not body.dry_run:
-        audit.write_audit_log(
-            db,
-            actor_user_id=current.user.id,
-            action="dl302.cas.purge",
-            target_type="dl302_cas",
-            target_id="orphan_manifests",
-            ip=get_client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            success=True,
-            detail=f"deleted_orphans={res.get('deleted', 0)}",
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    if core_client.get_core_mode() == "inprocess" and callable(overrides.get(get_db)):
+        res = _run_with_short_db(
+            request,
+            lambda db: core_client.cleanup_orphan_cas_manifests(
+                db,
+                dry_run=bool(body.dry_run),
+                include_remote_replicas=bool(body.include_remote_replicas),
+            ),
+            commit=False,
         )
-        db.commit()
+    else:
+        res = core_client.cleanup_orphan_cas_manifests(
+            None,
+            dry_run=bool(body.dry_run),
+            include_remote_replicas=bool(body.include_remote_replicas),
+        )
+    if not body.dry_run:
+        _run_with_short_db(
+            request,
+            lambda db: audit.write_audit_log(
+                db,
+                actor_user_id=current.user.id,
+                action="dl302.cas.purge",
+                target_type="dl302_cas",
+                target_id="orphan_manifests",
+                ip=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                success=True,
+                detail=f"deleted_orphans={res.get('deleted', 0)} include_remote={bool(body.include_remote_replicas)}",
+            ),
+            commit=True,
+        )
     return res
 
 
-@router.post("/cas/migrate-legacy", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/cas/migrate-legacy", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_dl302_cas_migrate_legacy(
     request: Request,
     payload: DL302CasLegacyMigrateIn | None = Body(default=None),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ) -> dict[str, object]:
     """扫描目录缓存中尚未被本地 cas_store 纳管的旧版 CASX `.cas` 侧车，支持预览统计或批量跨盘秒传转换。"""
     from app.services import core_client
 
     body = payload or DL302CasLegacyMigrateIn()
-    res = core_client.migrate_legacy_casx_files(
-        db,
-        dry_run=bool(body.dry_run),
-        limit=int(body.limit),
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    if core_client.get_core_mode() == "inprocess" and callable(overrides.get(get_db)):
+        res = _run_with_short_db(
+            request,
+            lambda db: core_client.migrate_legacy_casx_files(
+                db,
+                dry_run=bool(body.dry_run),
+                limit=int(body.limit),
+            ),
+            commit=not bool(body.dry_run),
+        )
+    else:
+        res = core_client.migrate_legacy_casx_files(
+            None,
+            dry_run=bool(body.dry_run),
+            limit=int(body.limit),
+        )
+    _run_with_short_db(
+        request,
+        lambda db: audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="dl302.cas.migrate_legacy",
+            target_type="dl302_cas",
+            target_id="legacy_casx",
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=bool(res.get("ok")),
+            detail=f"dry_run={body.dry_run} unmanaged={res.get('unmanaged_count', 0)} converted={res.get('converted', 0)}",
+        ),
+        commit=True,
     )
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.cas.migrate_legacy",
-        target_type="dl302_cas",
-        target_id="legacy_casx",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
-        detail=f"dry_run={body.dry_run} unmanaged={res.get('unmanaged_count', 0)} converted={res.get('converted', 0)}",
-    )
-    db.commit()
     return res
 
 
-@router.post("/cas/tasks/purge", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.post("/cas/tasks/purge", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_dl302_cas_tasks_purge(
     request: Request,
     payload: DL302CasTaskPurgeIn | None = None,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ) -> dict[str, object]:
-    result = purge_dl302_cas_tasks(
-        db,
-        account_id=payload.account_id if payload else None,
-        statuses=payload.statuses if payload else None,
+    req_account_id = payload.account_id if payload else None
+    req_statuses = payload.statuses if payload else None
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    if req_account_id is not None and callable(overrides.get(get_db)):
+        result = _run_with_short_db(
+            request,
+            lambda db: purge_dl302_cas_tasks(db, account_id=req_account_id, statuses=req_statuses),
+        )
+    else:
+        result = purge_dl302_cas_tasks(None, account_id=req_account_id, statuses=req_statuses)
+    _run_with_short_db(
+        request,
+        lambda db: audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="dl302.cas.purge",
+            target_type="dl302_cas_task",
+            target_id=str(req_account_id) if req_account_id is not None else "all",
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+            detail=f"deleted_tasks={result.get('deleted_tasks', 0)} statuses={result.get('statuses')}",
+        ),
+        commit=True,
     )
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.cas.purge",
-        target_type="dl302_cas_task",
-        target_id=str(payload.account_id) if (payload and payload.account_id is not None) else "all",
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=True,
-        detail=f"deleted_tasks={result.get('deleted_tasks', 0)} statuses={result.get('statuses')}",
-    )
-    db.commit()
     return result
 
 
-@router.delete("/cas/tasks/{task_id}", dependencies=[Depends(require_permissions(TASK_WRITE))])
+@router.delete("/cas/tasks/{task_id}", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def delete_dl302_cas_task_route(
     request: Request,
     task_id: str,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current: CurrentUser = Depends(get_current_user_scoped),
 ) -> dict[str, object]:
-    result = delete_dl302_cas_task(task_id, db=db)
-    audit.write_audit_log(
-        db,
-        actor_user_id=current.user.id,
-        action="dl302.cas.delete",
-        target_type="dl302_cas_task",
-        target_id=str(task_id),
-        ip=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        success=True,
+    result = delete_dl302_cas_task(task_id)
+    _run_with_short_db(
+        request,
+        lambda db: audit.write_audit_log(
+            db,
+            actor_user_id=current.user.id,
+            action="dl302.cas.delete",
+            target_type="dl302_cas_task",
+            target_id=str(task_id),
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+        ),
+        commit=True,
     )
-    db.commit()
     return result
 
 

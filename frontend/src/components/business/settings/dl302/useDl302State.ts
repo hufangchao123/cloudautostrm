@@ -1065,7 +1065,11 @@ export function useDl302State(props: Dl302SectionProps) {
   const casActionLoading = reactive<Record<string, boolean>>({})
 
   const taskDialog = reactive({ open: false, accountId: 0, accountName: '' })
-  const fastComputeDialog = reactive({ open: false, account: null as DL302SupportedAccount | null })
+  const fastComputeDialog = reactive({
+    open: false,
+    account: null as DL302SupportedAccount | null,
+    forceRehash: false,
+  })
 
   let pollTimer: number | null = null
   let pollInFlight = false
@@ -1342,12 +1346,9 @@ export function useDl302State(props: Dl302SectionProps) {
   // --- CAS actions ---
   function handleGenerateCas(account: DL302SupportedAccount) {
     if (!canWrite.value || !canGenerateCas(account)) return
-    if (account.drive_type === 'cloud139') {
-      fastComputeDialog.account = account
-      fastComputeDialog.open = true
-      return
-    }
-    void doGenerate(account, false)
+    fastComputeDialog.account = account
+    fastComputeDialog.forceRehash = false
+    fastComputeDialog.open = true
   }
   async function doGenerate(
     account: DL302SupportedAccount,
@@ -1382,7 +1383,8 @@ export function useDl302State(props: Dl302SectionProps) {
     account: null as DL302SupportedAccount | null,
     dirPathsText: '',
     filePathsText: '',
-    fastCompute: false,
+    fastCompute: true,
+    forceRehash: false,
   })
 
   function openScopedCasDialog(account: DL302SupportedAccount) {
@@ -1390,7 +1392,8 @@ export function useDl302State(props: Dl302SectionProps) {
     scopedCasDialog.account = account
     scopedCasDialog.dirPathsText = ''
     scopedCasDialog.filePathsText = ''
-    scopedCasDialog.fastCompute = account.drive_type === 'cloud139'
+    scopedCasDialog.fastCompute = true
+    scopedCasDialog.forceRehash = false
     scopedCasDialog.open = true
   }
 
@@ -1409,18 +1412,23 @@ export function useDl302State(props: Dl302SectionProps) {
       toast.error('请至少填写一个作品目录路径或单个文件路径')
       return
     }
+    const fastCompute = !scopedCasDialog.forceRehash
     scopedCasDialog.open = false
     scopedCasDialog.account = null
-    void doGenerate(account, scopedCasDialog.fastCompute, {
+    scopedCasDialog.forceRehash = false
+    void doGenerate(account, fastCompute, {
       dir_paths: dirPaths,
       file_paths: filePaths,
     })
   }
-  function confirmFastCompute(fastCompute: boolean) {
+  function confirmFastCompute(fastCompute?: boolean) {
     const account = fastComputeDialog.account
+    const resolvedFastCompute =
+      typeof fastCompute === 'boolean' ? fastCompute : !fastComputeDialog.forceRehash
     fastComputeDialog.open = false
     fastComputeDialog.account = null
-    if (account) void doGenerate(account, fastCompute)
+    fastComputeDialog.forceRehash = false
+    if (account) void doGenerate(account, resolvedFastCompute)
   }
 
   async function runTaskAction(

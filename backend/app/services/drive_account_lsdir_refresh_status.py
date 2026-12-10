@@ -340,7 +340,32 @@ def _public(state: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def get_status(account_id: int) -> dict[str, Any]:
+def _read_disk_status_raw(account_id: int) -> dict[str, Any] | None:
+    """只读读取磁盘持久化状态文件（不做重启中断改写，供双进程跨进程读取最新刷新态）。"""
+    directory = resolve_drive_account_lsdir_refresh_state_dir()
+    path = os.path.join(directory, f"account_{int(account_id)}.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, json.JSONDecodeError) as _exc:
+        logger.debug("read disk lsdir refresh status skipped account_id=%s err=%s", account_id, _exc)
+        return None
+    if not isinstance(payload, dict):
+        return None
+    merged = _blank_state(int(account_id))
+    merged.update({key: value for key, value in payload.items() if key in merged})
+    return merged
+
+
+def get_status(account_id: int, *, refresh_from_disk: bool = False) -> dict[str, Any]:
+    if refresh_from_disk:
+        disk_state = _read_disk_status_raw(int(account_id))
+        if disk_state is not None:
+            with _lock:
+                _states[int(account_id)] = dict(disk_state)
+            return _public(disk_state)
     with _lock:
         return _public(_state_locked(account_id))
 

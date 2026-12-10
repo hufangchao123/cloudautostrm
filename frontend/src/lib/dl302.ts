@@ -150,27 +150,29 @@ export function formatStageProgress(item: DL302CASTaskItem): string {
 }
 
 export function isTaskActive(status?: string | null): boolean {
-  return status === 'running' || status === 'pending' || status === 'pausing'
+  const normalized = String(status || '').toLowerCase()
+  return normalized === 'running' || normalized === 'pending' || normalized === 'pausing'
 }
 
 export function canPauseTask(task?: DL302CASTask | null): boolean {
   if (!task) return false
-  return task.status === 'running' || task.status === 'pending'
+  const normalized = String(task.status || '').toLowerCase()
+  return normalized === 'running' || normalized === 'pending'
 }
 
 export function canResumeTask(task?: DL302CASTask | null): boolean {
   if (!task) return false
-  return task.status === 'paused' || task.status === 'failed'
+  return String(task.status || '').toLowerCase() === 'paused'
 }
 
 export function canCancelTask(task?: DL302CASTask | null): boolean {
   if (!task) return false
+  const normalized = String(task.status || '').toLowerCase()
   return (
-    task.status === 'running' ||
-    task.status === 'pending' ||
-    task.status === 'pausing' ||
-    task.status === 'failed' ||
-    task.status === 'paused'
+    normalized === 'running' ||
+    normalized === 'pending' ||
+    normalized === 'pausing' ||
+    normalized === 'paused'
   )
 }
 

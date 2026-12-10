@@ -151,6 +151,10 @@ def create_app(app_role: str | None = None) -> FastAPI:
                 playback_accel.refresh_accel_config_from_db()
             except Exception as e:
                 logger.debug("播放面预加载 playback_accel 配置跳过: %s", e)
+            try:
+                _core_client.reconcile_zombie_cas_tasks_on_startup()
+            except Exception as e:
+                logger.debug("播放面 CAS 僵尸任务启动自愈跳过: %s", e)
             playback_state_watcher.start()
             yield
             playback_state_watcher.stop()
@@ -200,6 +204,13 @@ def create_app(app_role: str | None = None) -> FastAPI:
             recover_library_repair_jobs_on_startup(mark_running_interrupted=True)
         except Exception as e:
             logger.warning("库内重整历史任务恢复失败: %s", e, exc_info=True)
+        if _core_client.get_core_mode() != "external":
+            try:
+                from app.services.startup_sequencer import reconcile_zombie_cas_tasks_wave0
+
+                reconcile_zombie_cas_tasks_wave0()
+            except Exception as e:
+                logger.warning("Wave 0 CAS 僵尸任务自愈失败: %s", e, exc_info=True)
         if not split_playback and local_core_ready:
             try:
                 from app.services import dl2_reverse_proxy
@@ -232,6 +243,15 @@ def create_app(app_role: str | None = None) -> FastAPI:
             StartupStep(name="telegram_user_monitor", wave=1, delay_seconds=4.0, fn=_start_tg_user_monitor),
             StartupStep(name="local_monitor_watcher", wave=1, delay_seconds=5.0, fn=_start_local_monitor_watcher),
         ]
+        if _core_client.get_core_mode() == "external":
+            wave_steps.append(
+                StartupStep(
+                    name="cas_zombie_reconcile",
+                    wave=1,
+                    delay_seconds=5.5,
+                    fn=_core_client.reconcile_zombie_cas_tasks_on_startup,
+                )
+            )
         if bool(getattr(settings, "scheduler_enabled", True)):
             wave_steps.append(
                 StartupStep(name="task_scheduler", wave=1, delay_seconds=8.0, fn=task_scheduler_manager.start)

@@ -33,6 +33,7 @@ _ADAPTER_SESSION_ATTRS: tuple[str, ...] = (
     "_open_session",
     "_proapi_life_session",
     "_market_session",
+    "_oss_upload_session",
 )
 
 

@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import struct
 import tempfile
 import threading
@@ -34,6 +35,11 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import requests
 
 logger = logging.getLogger(__name__)
+
+_ORIG_SESSION_CLS = requests.Session
+_ORIG_REQUESTS_METHODS: dict[str, Any] = {
+    m: getattr(requests, m) for m in ("get", "post", "put", "delete")
+}
 
 API_UPLOAD_INFO = "https://proapi.115.com/app/uploadinfo"
 API_UPLOAD_ENDPOINT = "https://uplb.115.com/3.0/getuploadinfo.php"
@@ -210,6 +216,116 @@ def _cookie_headers(adapter: Any) -> dict[str, str]:
     }
 
 
+def _apply_adapter_proxy(sess: Any, adapter: Any) -> None:
+    if sess is None or adapter is None or not hasattr(sess, "proxies"):
+        return
+    cfg = getattr(adapter, "config", None)
+    raw_proxy = (
+        str((cfg or {}).get("proxy_url") or getattr(adapter, "proxy_url", "") or "").strip()
+        if isinstance(cfg, dict)
+        else str(getattr(adapter, "proxy_url", "") or "").strip()
+    )
+    if not raw_proxy:
+        return
+    from app.core.net_safety import normalize_account_proxy_url
+
+    norm_proxy = normalize_account_proxy_url(raw_proxy)
+    if not norm_proxy:
+        return
+    cur_proxies = getattr(sess, "proxies", None) or {}
+    if not cur_proxies.get("http") and not cur_proxies.get("https"):
+        sess.trust_env = False
+        sess.proxies = {"http": norm_proxy, "https": norm_proxy}
+
+
+def _get_115_session(adapter: Any) -> tuple[Any, bool]:
+    """返回 115 API 请求 Session（优先复用 adapter.auth_session，缺失时构建带代理 Session）。"""
+    for attr in ("auth_session", "_session", "session"):
+        sess = getattr(adapter, attr, None)
+        if sess is not None and callable(getattr(sess, "request", None)):
+            _apply_adapter_proxy(sess, adapter)
+            return sess, False
+    sess = requests.Session()
+    _apply_adapter_proxy(sess, adapter)
+    return sess, True
+
+
+def _get_oss_session(adapter: Any) -> tuple[Any, bool]:
+    """返回阿里云 OSS 上传 Session（继承 proxy_url 且不向 OSS 泄露 115 Cookie/Origin）。"""
+    auth_sess = getattr(adapter, "auth_session", None) if adapter is not None else None
+    if auth_sess is not None:
+        if not isinstance(auth_sess, _ORIG_SESSION_CLS) or "request" in getattr(auth_sess, "__dict__", {}):
+            _apply_adapter_proxy(auth_sess, adapter)
+            return auth_sess, False
+        cached = getattr(adapter, "_oss_upload_session", None)
+        if isinstance(cached, _ORIG_SESSION_CLS):
+            return cached, False
+        oss_sess = requests.Session()
+        _apply_adapter_proxy(auth_sess, adapter)
+        if getattr(auth_sess, "proxies", None):
+            oss_sess.trust_env = getattr(auth_sess, "trust_env", False)
+            oss_sess.proxies = dict(auth_sess.proxies)
+        else:
+            _apply_adapter_proxy(oss_sess, adapter)
+        try:
+            setattr(adapter, "_oss_upload_session", oss_sess)
+        except Exception as exc:
+            logger.debug("cache 115 _oss_upload_session skipped: %s", exc)
+        return oss_sess, False
+    oss_sess = requests.Session()
+    _apply_adapter_proxy(oss_sess, adapter)
+    return oss_sess, True
+
+
+def _session_request(sess: Any, method: str, url: str, **kwargs: Any) -> requests.Response:
+    m_low = str(method or "GET").strip().lower()
+    cur_mod_fn = getattr(requests, m_low, None)
+    orig_mod_fn = _ORIG_REQUESTS_METHODS.get(m_low)
+    if cur_mod_fn is not None and orig_mod_fn is not None and cur_mod_fn is not orig_mod_fn:
+        return cur_mod_fn(url, **kwargs)
+    return sess.request(m_low.upper(), url, **kwargs)
+
+
+def ensure_user_id(adapter: Any) -> str:
+    """从适配器属性、缓存或 Cookie 中懒提取 115 user_id 并回写 adapter.user_id。"""
+    if adapter is None:
+        return ""
+    uid = str(getattr(adapter, "user_id", "") or getattr(adapter, "uid", "") or "").strip()
+    if uid:
+        return uid
+    cached = getattr(adapter, "_upload_info_cache", None)
+    if isinstance(cached, dict):
+        uid = str(cached.get("user_id") or "").strip()
+    if not uid:
+        extract_fn = getattr(adapter, "_extract_uid_from_cookie", None)
+        if callable(extract_fn):
+            try:
+                uid = str(extract_fn() or "").strip()
+            except Exception as exc:
+                logger.debug("115 _extract_uid_from_cookie failed: %s", exc)
+    if not uid:
+        auth_sess = getattr(adapter, "auth_session", None)
+        cookies_jar = getattr(auth_sess, "cookies", None)
+        raw_uid = ""
+        if cookies_jar is not None and callable(getattr(cookies_jar, "get", None)):
+            raw_uid = str(cookies_jar.get("UID") or "").strip()
+        if not raw_uid:
+            cookie_str = str(getattr(adapter, "cookie", "") or "").strip()
+            m = re.search(r"(?:^|;\s*)UID=([^;\s]+)", cookie_str)
+            if m:
+                raw_uid = m.group(1).strip()
+        if "_" in raw_uid:
+            uid = raw_uid.split("_", 1)[0].strip()
+        else:
+            uid = raw_uid.strip()
+    if uid:
+        try:
+            setattr(adapter, "user_id", uid)
+        except Exception as exc:
+            logger.debug("cache 115 user_id skipped: %s", exc)
+    return uid
+
+
 def get_upload_info(adapter: Any, *, force_refresh: bool = False, timeout: float = 15.0) -> dict[str, Any]:
     """获取 115 上传所需 user_id / userkey / size_limit，并在适配器实例内缓存（支持强刷防 userkey 过期）。"""
     if force_refresh:
@@ -221,7 +337,12 @@ def get_upload_info(adapter: Any, *, force_refresh: bool = False, timeout: float
         cached = getattr(adapter, "_upload_info_cache", None)
         if isinstance(cached, dict) and cached.get("user_id") and cached.get("userkey"):
             return cached
-    resp = requests.post(API_UPLOAD_INFO, headers=_cookie_headers(adapter), timeout=timeout)
+    sess, own_sess = _get_115_session(adapter)
+    try:
+        resp = _session_request(sess, "POST", API_UPLOAD_INFO, headers=_cookie_headers(adapter), timeout=timeout)
+    finally:
+        if own_sess and callable(getattr(sess, "close", None)):
+            sess.close()
     if resp.status_code != 200:
         raise Cloud115UploadError(f"获取 115 uploadinfo 失败 HTTP {resp.status_code}")
     try:
@@ -248,7 +369,12 @@ def get_upload_info(adapter: Any, *, force_refresh: bool = False, timeout: float
 
 
 def get_oss_token(adapter: Any, *, timeout: float = 15.0) -> dict[str, str]:
-    resp = requests.get(API_UPLOAD_OSS_TOKEN, headers=_cookie_headers(adapter), timeout=timeout)
+    sess, own_sess = _get_115_session(adapter)
+    try:
+        resp = _session_request(sess, "GET", API_UPLOAD_OSS_TOKEN, headers=_cookie_headers(adapter), timeout=timeout)
+    finally:
+        if own_sess and callable(getattr(sess, "close", None)):
+            sess.close()
     if resp.status_code != 200:
         raise Cloud115UploadError(f"获取 115 OSS Token 失败 HTTP {resp.status_code}")
     data = resp.json() if resp.text.strip().startswith("{") else {}
@@ -266,8 +392,9 @@ def get_oss_token(adapter: Any, *, timeout: float = 15.0) -> dict[str, str]:
 
 
 def get_oss_endpoint(adapter: Any, *, timeout: float = 10.0) -> str:
+    sess, own_sess = _get_115_session(adapter)
     try:
-        resp = requests.get(API_UPLOAD_ENDPOINT, headers=_cookie_headers(adapter), timeout=timeout)
+        resp = _session_request(sess, "GET", API_UPLOAD_ENDPOINT, headers=_cookie_headers(adapter), timeout=timeout)
         if resp.status_code == 200 and resp.text.strip().startswith("{"):
             ep = str((resp.json() or {}).get("endpoint") or "").strip()
             if ep:
@@ -276,6 +403,9 @@ def get_oss_endpoint(adapter: Any, *, timeout: float = 10.0) -> str:
                     return parsed.netloc
     except Exception as exc:
         logger.debug("115 getuploadinfo fallback default endpoint: %s", exc)
+    finally:
+        if own_sess and callable(getattr(sess, "close", None)):
+            sess.close()
     return DEFAULT_OSS_ENDPOINT
 
 
@@ -321,113 +451,120 @@ def init_upload(
     sign_key = ""
     sign_val = ""
     refreshed_upload_info = False
-    for attempt_idx in range(4):
-        ts_sec = int(time.time())
-        ts_str = str(ts_sec)
-        k_ec = cipher.encode_token(ts_sec)
-        form: dict[str, str] = {
-            "appid": "0",
-            "appversion": _APP_VER,
-            "userid": uid,
-            "filename": file_name,
-            "filesize": str(int(file_size)),
-            "fileid": sha1_up,
-            "target": target,
-            "sig": sig,
-            "topupload": "true",
-            "t": ts_str,
-            "token": _generate_token(uid, sha1_up, int(file_size), ts_str, sign_key, sign_val),
-        }
-        if pre_up:
-            form["preid"] = pre_up
-        if sign_key and sign_val:
-            form["sign_key"] = sign_key
-            form["sign_val"] = sign_val
+    sess, own_sess = _get_115_session(adapter)
+    try:
+        for attempt_idx in range(4):
+            ts_sec = int(time.time())
+            ts_str = str(ts_sec)
+            k_ec = cipher.encode_token(ts_sec)
+            form: dict[str, str] = {
+                "appid": "0",
+                "appversion": _APP_VER,
+                "userid": uid,
+                "filename": file_name,
+                "filesize": str(int(file_size)),
+                "fileid": sha1_up,
+                "target": target,
+                "sig": sig,
+                "topupload": "true",
+                "t": ts_str,
+                "token": _generate_token(uid, sha1_up, int(file_size), ts_str, sign_key, sign_val),
+            }
+            if pre_up:
+                form["preid"] = pre_up
+            if sign_key and sign_val:
+                form["sign_key"] = sign_key
+                form["sign_val"] = sign_val
 
-        # D-46 关键根因修复：必须按 key 字典序编码（对齐 Go url.Values.Encode 与 p115cipher），
-        # 使 `userid` 位于末尾，避免 115 服务端未剥离 AES-CBC PKCS#7 填充字节而污染 `token` 或 `sign_val`！
-        encrypted = cipher.encrypt(urlencode(sorted(form.items())).encode("utf-8"))
-        resp = requests.post(
-            API_UPLOAD_INIT,
-            params={"k_ec": k_ec},
-            data=encrypted,
-            headers=headers,
-            timeout=timeout,
-        )
-        if resp.status_code == 401 and not refreshed_upload_info:
-            refreshed_upload_info = True
-            info = get_upload_info(adapter, force_refresh=True, timeout=timeout)
-            uid = str(info["user_id"])
-            ukey = str(info["userkey"])
-            sig = _generate_signature(uid, ukey, sha1_up, target)
-            logger.warning(
-                "115 initupload HTTP 401，已刷新 uploadinfo 重试 user_id=%s userkey_len=%d",
-                uid,
-                len(ukey),
+            # D-46 关键根因修复：必须按 key 字典序编码（对齐 Go url.Values.Encode 与 p115cipher），
+            # 使 `userid` 位于末尾，避免 115 服务端未剥离 AES-CBC PKCS#7 填充字节而污染 `token` 或 `sign_val`！
+            encrypted = cipher.encrypt(urlencode(sorted(form.items())).encode("utf-8"))
+            resp = _session_request(
+                sess,
+                "POST",
+                API_UPLOAD_INIT,
+                params={"k_ec": k_ec},
+                data=encrypted,
+                headers=headers,
+                timeout=timeout,
             )
-            continue
-        if resp.status_code != 200:
-            raise Cloud115UploadError(
-                f"115 initupload HTTP {resp.status_code} "
-                f"(size={int(file_size)} fileid={sha1_up[:8]} target={target} has_preid={bool(pre_up)} attempt={attempt_idx + 1})"
-            )
-
-        raw_content = resp.content or b""
-        if raw_content.lstrip().startswith(b"{"):
-            result = json.loads(raw_content.decode("utf-8", errors="replace"))
-        else:
-            decrypted = cipher.decrypt(raw_content)
-            result = json.loads(decrypted.decode("utf-8", errors="replace"))
-
-        status_code = int(result.get("statuscode") or 0)
-        if status_code not in (0, 701):
-            msg_text = str(result.get("statusmsg") or result)
-            msg_low = msg_text.lower()
-            if (
-                not refreshed_upload_info
-                and (status_code == 400 or any(k in msg_low for k in ("token", "sig", "key", "auth")))
-            ):
+            if resp.status_code == 401 and not refreshed_upload_info:
                 refreshed_upload_info = True
                 info = get_upload_info(adapter, force_refresh=True, timeout=timeout)
                 uid = str(info["user_id"])
                 ukey = str(info["userkey"])
                 sig = _generate_signature(uid, ukey, sha1_up, target)
                 logger.warning(
-                    "115 initupload 失败 statuscode=%s，已刷新 uploadinfo 重试 user_id=%s userkey_len=%d",
-                    status_code,
+                    "115 initupload HTTP 401，已刷新 uploadinfo 重试 user_id=%s userkey_len=%d",
                     uid,
                     len(ukey),
                 )
                 continue
-            raise Cloud115UploadError(
-                f"115 initupload 失败 statuscode={status_code} msg={msg_text} "
-                f"(size={int(file_size)} fileid={sha1_up[:8]} target={target} "
-                f"has_preid={bool(pre_up)} pre_len={len(pre_up)} has_sign_key={bool(sign_key)} attempt={attempt_idx + 1})"
-            )
+            if resp.status_code != 200:
+                raise Cloud115UploadError(
+                    f"115 initupload HTTP {resp.status_code} "
+                    f"(size={int(file_size)} fileid={sha1_up[:8]} target={target} has_preid={bool(pre_up)} attempt={attempt_idx + 1})"
+                )
 
-        status = int(result.get("status") or 0)
-        if status == 7:
-            sign_key = str(result.get("sign_key") or "").strip()
-            sign_check = str(result.get("sign_check") or "").strip()
-            if not sign_key or "-" not in sign_check:
+            raw_content = resp.content or b""
+            if raw_content.lstrip().startswith(b"{"):
+                result = json.loads(raw_content.decode("utf-8", errors="replace"))
+            else:
+                decrypted = cipher.decrypt(raw_content)
+                result = json.loads(decrypted.decode("utf-8", errors="replace"))
+
+            status_code = int(result.get("statuscode") or 0)
+            if status_code not in (0, 701):
+                msg_text = str(result.get("statusmsg") or result)
+                msg_low = msg_text.lower()
+                if (
+                    not refreshed_upload_info
+                    and (status_code == 400 or any(k in msg_low for k in ("token", "sig", "key", "auth")))
+                ):
+                    refreshed_upload_info = True
+                    info = get_upload_info(adapter, force_refresh=True, timeout=timeout)
+                    uid = str(info["user_id"])
+                    ukey = str(info["userkey"])
+                    sig = _generate_signature(uid, ukey, sha1_up, target)
+                    logger.warning(
+                        "115 initupload 失败 statuscode=%s，已刷新 uploadinfo 重试 user_id=%s userkey_len=%d",
+                        status_code,
+                        uid,
+                        len(ukey),
+                    )
+                    continue
                 raise Cloud115UploadError(
-                    f"115 二次校验响应缺少 sign_key/sign_check (target={target} fileid={sha1_up[:8]})"
+                    f"115 initupload 失败 statuscode={status_code} msg={msg_text} "
+                    f"(size={int(file_size)} fileid={sha1_up[:8]} target={target} "
+                    f"has_preid={bool(pre_up)} pre_len={len(pre_up)} has_sign_key={bool(sign_key)} attempt={attempt_idx + 1})"
                 )
-            if sign_range_reader is None:
-                raise Cloud115UploadError(
-                    f"115 秒传需要区间二次校验（sign_check={sign_check}），但未提供 sign_range_reader"
-                )
-            start_s, end_s = sign_check.split("-", 1)
-            start_i, end_i = int(start_s), int(end_s)
-            expected_range_len = max(0, end_i - start_i + 1)
-            piece = sign_range_reader(start_i, end_i)
-            if not piece or (expected_range_len > 0 and len(piece) != expected_range_len):
-                raise Cloud115UploadError(
-                    f"115 二次校验读取区间 {sign_check} 失败（期望 {expected_range_len} B，实际 {len(piece or b'')} B）"
-                )
-            sign_val = hashlib.sha1(piece).hexdigest().upper()
-            continue
-        return result
+
+            status = int(result.get("status") or 0)
+            if status == 7:
+                sign_key = str(result.get("sign_key") or "").strip()
+                sign_check = str(result.get("sign_check") or "").strip()
+                if not sign_key or "-" not in sign_check:
+                    raise Cloud115UploadError(
+                        f"115 二次校验响应缺少 sign_key/sign_check (target={target} fileid={sha1_up[:8]})"
+                    )
+                if sign_range_reader is None:
+                    raise Cloud115UploadError(
+                        f"115 秒传需要区间二次校验（sign_check={sign_check}），但未提供 sign_range_reader"
+                    )
+                start_s, end_s = sign_check.split("-", 1)
+                start_i, end_i = int(start_s), int(end_s)
+                expected_range_len = max(0, end_i - start_i + 1)
+                piece = sign_range_reader(start_i, end_i)
+                if not piece or (expected_range_len > 0 and len(piece) != expected_range_len):
+                    raise Cloud115UploadError(
+                        f"115 二次校验读取区间 {sign_check} 失败（期望 {expected_range_len} B，实际 {len(piece or b'')} B）"
+                    )
+                sign_val = hashlib.sha1(piece).hexdigest().upper()
+                continue
+            return result
+    finally:
+        if own_sess and callable(getattr(sess, "close", None)):
+            sess.close()
 
     raise Cloud115UploadError("115 initupload 二次校验次数超限")
 
@@ -598,6 +735,7 @@ def _oss_put_single(
     oss_token: dict[str, str],
     callback_headers: dict[str, str],
     timeout: float = 120.0,
+    adapter: Any = None,
 ) -> dict[str, Any]:
     content_md5 = base64.b64encode(hashlib.md5(payload).digest()).decode("ascii")
     content_type = "application/octet-stream"
@@ -613,29 +751,34 @@ def _oss_put_single(
     )
     url = f"https://{bucket}.{endpoint}/{object_key.lstrip('/')}"
     last_err: Exception | None = None
-    # P1-4 (M-29): 单 PUT 补 3 次指数退避重试；仅接受 HTTP 200/201（彻底拒收 203 回调失败码）
-    for attempt in range(1, 4):
-        try:
-            resp = requests.put(url, data=payload, headers=headers, timeout=timeout)
-            if resp.status_code in (200, 201):
-                return _parse_115_callback_result(resp)
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
-                wait_s = min(8.0, 1.5 * attempt)
-                logger.warning("115 OSS PutObject HTTP %s，第 %d 次重试 (%.1fs)", resp.status_code, attempt, wait_s)
-                time.sleep(wait_s)
-                continue
-            raise Cloud115UploadError(f"115 OSS PutObject 失败 HTTP {resp.status_code}: {resp.text[:300]}")
-        except Cloud115UploadError:
-            raise
-        except Exception as exc:
-            last_err = exc
-            if attempt < 3:
-                wait_s = min(8.0, 1.5 * attempt)
-                logger.warning("115 OSS PutObject 网络异常，第 %d 次重试 (%.1fs): %s", attempt, wait_s, exc)
-                time.sleep(wait_s)
-                continue
-            raise Cloud115UploadError(f"115 OSS PutObject 网络失败: {exc}") from exc
-    raise Cloud115UploadError(f"115 OSS PutObject 失败: {last_err}")
+    oss_sess, own_sess = _get_oss_session(adapter)
+    try:
+        # P1-4 (M-29): 单 PUT 补 3 次指数退避重试；仅接受 HTTP 200/201（彻底拒收 203 回调失败码）
+        for attempt in range(1, 4):
+            try:
+                resp = _session_request(oss_sess, "PUT", url, data=payload, headers=headers, timeout=timeout)
+                if resp.status_code in (200, 201):
+                    return _parse_115_callback_result(resp)
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                    wait_s = min(8.0, 1.5 * attempt)
+                    logger.warning("115 OSS PutObject HTTP %s，第 %d 次重试 (%.1fs)", resp.status_code, attempt, wait_s)
+                    time.sleep(wait_s)
+                    continue
+                raise Cloud115UploadError(f"115 OSS PutObject 失败 HTTP {resp.status_code}: {resp.text[:300]}")
+            except Cloud115UploadError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                if attempt < 3:
+                    wait_s = min(8.0, 1.5 * attempt)
+                    logger.warning("115 OSS PutObject 网络异常，第 %d 次重试 (%.1fs): %s", attempt, wait_s, exc)
+                    time.sleep(wait_s)
+                    continue
+                raise Cloud115UploadError(f"115 OSS PutObject 网络失败: {exc}") from exc
+        raise Cloud115UploadError(f"115 OSS PutObject 失败: {last_err}")
+    finally:
+        if own_sess and callable(getattr(oss_sess, "close", None)):
+            oss_sess.close()
 
 
 def _oss_upload_multipart(
@@ -661,148 +804,153 @@ def _oss_upload_multipart(
             token_fetched_at = time.monotonic()
 
     base_url = f"https://{bucket}.{endpoint}/{object_key.lstrip('/')}"
-
-    # 1. InitiateMultipartUpload（OSS 规范：sequential 与 uploads 按字典序签名）
-    init_sub = "sequential&uploads"
-    init_headers = _oss_sign_headers(
-        method="POST",
-        bucket=bucket,
-        object_key=object_key,
-        subresource=init_sub,
-        oss_token=oss_token,
-        extra_oss_headers={"x-oss-enable-sha1": "true"},
-    )
-    init_resp = requests.post(f"{base_url}?{init_sub}", headers=init_headers, timeout=30)
-    if init_resp.status_code not in (200, 201):
-        raise Cloud115UploadError(f"115 OSS InitiateMultipartUpload 失败 HTTP {init_resp.status_code}: {init_resp.text[:300]}")
-    try:
-        root = ET.fromstring(init_resp.text)
-        upload_id = ""
-        for elem in root.iter():
-            if elem.tag.endswith("UploadId") and elem.text:
-                upload_id = elem.text.strip()
-                break
-    except Exception as exc:
-        raise Cloud115UploadError(f"解析 115 OSS UploadId 失败: {exc}") from exc
-    if not upload_id:
-        raise Cloud115UploadError("115 OSS InitiateMultipartUpload 未返回 UploadId")
-
-    part_size = _choose_part_size(file_size)
-    parts: list[tuple[int, str]] = []
-    uploaded_bytes = 0
+    oss_sess, own_sess = _get_oss_session(adapter)
 
     try:
-        for part_num, chunk in enumerate(_iter_fixed_chunks(stream, part_size), start=1):
-            if cancel_event is not None and cancel_event.is_set():
-                raise Cloud115UploadCancelled("115 分片上传已取消")
-
-            content_md5 = base64.b64encode(hashlib.md5(chunk).digest()).decode("ascii")
-            sub = f"partNumber={part_num}&uploadId={upload_id}"
-            etag = ""
-            last_err: Exception | None = None
-            for attempt in range(1, 6):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise Cloud115UploadCancelled("115 分片上传已取消")
-                try:
-                    _maybe_refresh_token()
-                    part_headers = _oss_sign_headers(
-                        method="PUT",
-                        bucket=bucket,
-                        object_key=object_key,
-                        subresource=sub,
-                        oss_token=oss_token,
-                        content_type="application/octet-stream",
-                        content_md5=content_md5,
-                    )
-                    resp = requests.put(f"{base_url}?{sub}", data=chunk, headers=part_headers, timeout=timeout)
-                    if resp.status_code in (200, 201):
-                        etag = str(resp.headers.get("ETag") or resp.headers.get("etag") or "").strip()
-                        last_err = None
-                        break
-                    if resp.status_code in (403, 408, 429, 500, 502, 503, 504) and attempt < 5:
-                        if resp.status_code == 403:
-                            oss_token = get_oss_token(adapter)
-                            token_fetched_at = time.monotonic()
-                        wait_s = min(10.0, 1.5 * attempt)
-                        logger.warning(
-                            "cloud115_upload 分片 PUT 重试 part=%s status=%s attempt=%s/5 wait=%.1fs",
-                            part_num,
-                            resp.status_code,
-                            attempt,
-                            wait_s,
-                        )
-                        time.sleep(wait_s)
-                        continue
-                    raise Cloud115UploadError(f"115 OSS UploadPart #{part_num} 失败 HTTP {resp.status_code}: {resp.text[:200]}")
-                except Cloud115UploadCancelled:
-                    raise
-                except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
-                    last_err = exc
-                    if attempt < 5:
-                        wait_s = min(10.0, 1.5 * attempt)
-                        logger.warning(
-                            "cloud115_upload 分片网络异常重试 part=%s attempt=%s/5 wait=%.1fs err=%s",
-                            part_num,
-                            attempt,
-                            wait_s,
-                            exc,
-                        )
-                        time.sleep(wait_s)
-                        continue
-                    raise Cloud115UploadError(f"115 OSS UploadPart #{part_num} 网络失败: {exc}") from exc
-            if last_err is not None:
-                raise Cloud115UploadError(f"115 OSS UploadPart #{part_num} 失败: {last_err}") from last_err
-
-            parts.append((part_num, etag or f'"{hashlib.md5(chunk).hexdigest()}"'))
-            uploaded_bytes += len(chunk)
-            if callable(progress_cb):
-                try:
-                    progress_cb(uploaded_bytes, file_size)
-                except Exception as cb_exc:
-                    logger.debug("cloud115_upload progress_cb 异常（忽略）: %s", cb_exc)
-
-        # 3. CompleteMultipartUpload 前强校验上传总字节数一致，杜绝截断损坏文件提交入库（P1-4 M-29）
-        if file_size > 0 and uploaded_bytes != file_size:
-            raise Cloud115UploadError(
-                f"115 OSS 分片上传字节数不匹配：已传 {uploaded_bytes} != 预期 {file_size}，已中止提交"
-            )
-        _maybe_refresh_token()
-        xml_parts = "".join(
-            f"<Part><PartNumber>{pn}</PartNumber><ETag>{et}</ETag></Part>"
-            for pn, et in parts
-        )
-        xml_body = f"<CompleteMultipartUpload>{xml_parts}</CompleteMultipartUpload>".encode("utf-8")
-        comp_sub = f"uploadId={upload_id}"
-        comp_headers = _oss_sign_headers(
+        # 1. InitiateMultipartUpload（OSS 规范：sequential 与 uploads 按字典序签名）
+        init_sub = "sequential&uploads"
+        init_headers = _oss_sign_headers(
             method="POST",
             bucket=bucket,
             object_key=object_key,
-            subresource=comp_sub,
+            subresource=init_sub,
             oss_token=oss_token,
-            content_type="application/xml",
-            extra_oss_headers=callback_headers,
+            extra_oss_headers={"x-oss-enable-sha1": "true"},
         )
-        comp_resp = requests.post(f"{base_url}?{comp_sub}", data=xml_body, headers=comp_headers, timeout=60)
-        if comp_resp.status_code not in (200, 201):
-            raise Cloud115UploadError(
-                f"115 OSS CompleteMultipartUpload 失败 HTTP {comp_resp.status_code}: {comp_resp.text[:300]}"
-            )
-        return _parse_115_callback_result(comp_resp)
-    except Exception:
-        # 尝试中止未完成的 OSS MultipartUpload，避免残片滞留
+        init_resp = _session_request(oss_sess, "POST", f"{base_url}?{init_sub}", headers=init_headers, timeout=30)
+        if init_resp.status_code not in (200, 201):
+            raise Cloud115UploadError(f"115 OSS InitiateMultipartUpload 失败 HTTP {init_resp.status_code}: {init_resp.text[:300]}")
         try:
-            abort_sub = f"uploadId={upload_id}"
-            abort_headers = _oss_sign_headers(
-                method="DELETE",
+            root = ET.fromstring(init_resp.text)
+            upload_id = ""
+            for elem in root.iter():
+                if elem.tag.endswith("UploadId") and elem.text:
+                    upload_id = elem.text.strip()
+                    break
+        except Exception as exc:
+            raise Cloud115UploadError(f"解析 115 OSS UploadId 失败: {exc}") from exc
+        if not upload_id:
+            raise Cloud115UploadError("115 OSS InitiateMultipartUpload 未返回 UploadId")
+
+        part_size = _choose_part_size(file_size)
+        parts: list[tuple[int, str]] = []
+        uploaded_bytes = 0
+
+        try:
+            for part_num, chunk in enumerate(_iter_fixed_chunks(stream, part_size), start=1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise Cloud115UploadCancelled("115 分片上传已取消")
+
+                content_md5 = base64.b64encode(hashlib.md5(chunk).digest()).decode("ascii")
+                sub = f"partNumber={part_num}&uploadId={upload_id}"
+                etag = ""
+                last_err: Exception | None = None
+                for attempt in range(1, 6):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise Cloud115UploadCancelled("115 分片上传已取消")
+                    try:
+                        _maybe_refresh_token()
+                        part_headers = _oss_sign_headers(
+                            method="PUT",
+                            bucket=bucket,
+                            object_key=object_key,
+                            subresource=sub,
+                            oss_token=oss_token,
+                            content_type="application/octet-stream",
+                            content_md5=content_md5,
+                        )
+                        resp = _session_request(oss_sess, "PUT", f"{base_url}?{sub}", data=chunk, headers=part_headers, timeout=timeout)
+                        if resp.status_code in (200, 201):
+                            etag = str(resp.headers.get("ETag") or resp.headers.get("etag") or "").strip()
+                            last_err = None
+                            break
+                        if resp.status_code in (403, 408, 429, 500, 502, 503, 504) and attempt < 5:
+                            if resp.status_code == 403:
+                                oss_token = get_oss_token(adapter)
+                                token_fetched_at = time.monotonic()
+                            wait_s = min(10.0, 1.5 * attempt)
+                            logger.warning(
+                                "cloud115_upload 分片 PUT 重试 part=%s status=%s attempt=%s/5 wait=%.1fs",
+                                part_num,
+                                resp.status_code,
+                                attempt,
+                                wait_s,
+                            )
+                            time.sleep(wait_s)
+                            continue
+                        raise Cloud115UploadError(f"115 OSS UploadPart #{part_num} 失败 HTTP {resp.status_code}: {resp.text[:200]}")
+                    except Cloud115UploadCancelled:
+                        raise
+                    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                        last_err = exc
+                        if attempt < 5:
+                            wait_s = min(10.0, 1.5 * attempt)
+                            logger.warning(
+                                "cloud115_upload 分片网络异常重试 part=%s attempt=%s/5 wait=%.1fs err=%s",
+                                part_num,
+                                attempt,
+                                wait_s,
+                                exc,
+                            )
+                            time.sleep(wait_s)
+                            continue
+                        raise Cloud115UploadError(f"115 OSS UploadPart #{part_num} 网络失败: {exc}") from exc
+                if last_err is not None:
+                    raise Cloud115UploadError(f"115 OSS UploadPart #{part_num} 失败: {last_err}") from last_err
+
+                parts.append((part_num, etag or f'"{hashlib.md5(chunk).hexdigest()}"'))
+                uploaded_bytes += len(chunk)
+                if callable(progress_cb):
+                    try:
+                        progress_cb(uploaded_bytes, file_size)
+                    except Exception as cb_exc:
+                        logger.debug("cloud115_upload progress_cb 异常（忽略）: %s", cb_exc)
+
+            # 3. CompleteMultipartUpload 前强校验上传总字节数一致，杜绝截断损坏文件提交入库（P1-4 M-29）
+            if file_size > 0 and uploaded_bytes != file_size:
+                raise Cloud115UploadError(
+                    f"115 OSS 分片上传字节数不匹配：已传 {uploaded_bytes} != 预期 {file_size}，已中止提交"
+                )
+            _maybe_refresh_token()
+            xml_parts = "".join(
+                f"<Part><PartNumber>{pn}</PartNumber><ETag>{et}</ETag></Part>"
+                for pn, et in parts
+            )
+            xml_body = f"<CompleteMultipartUpload>{xml_parts}</CompleteMultipartUpload>".encode("utf-8")
+            comp_sub = f"uploadId={upload_id}"
+            comp_headers = _oss_sign_headers(
+                method="POST",
                 bucket=bucket,
                 object_key=object_key,
-                subresource=abort_sub,
+                subresource=comp_sub,
                 oss_token=oss_token,
+                content_type="application/xml",
+                extra_oss_headers=callback_headers,
             )
-            requests.delete(f"{base_url}?{abort_sub}", headers=abort_headers, timeout=15)
-        except Exception as abort_exc:
-            logger.debug("115 OSS AbortMultipartUpload 跳过 upload_id=%s err=%s", upload_id, abort_exc)
-        raise
+            comp_resp = _session_request(oss_sess, "POST", f"{base_url}?{comp_sub}", data=xml_body, headers=comp_headers, timeout=60)
+            if comp_resp.status_code not in (200, 201):
+                raise Cloud115UploadError(
+                    f"115 OSS CompleteMultipartUpload 失败 HTTP {comp_resp.status_code}: {comp_resp.text[:300]}"
+                )
+            return _parse_115_callback_result(comp_resp)
+        except Exception:
+            # 尝试中止未完成的 OSS MultipartUpload，避免残片滞留
+            try:
+                abort_sub = f"uploadId={upload_id}"
+                abort_headers = _oss_sign_headers(
+                    method="DELETE",
+                    bucket=bucket,
+                    object_key=object_key,
+                    subresource=abort_sub,
+                    oss_token=oss_token,
+                )
+                _session_request(oss_sess, "DELETE", f"{base_url}?{abort_sub}", headers=abort_headers, timeout=15)
+            except Exception as abort_exc:
+                logger.debug("115 OSS AbortMultipartUpload 跳过 upload_id=%s err=%s", upload_id, abort_exc)
+            raise
+    finally:
+        if own_sess and callable(getattr(oss_sess, "close", None)):
+            oss_sess.close()
 
 
 def _iter_file_chunks(fp: Any, chunk_size: int = 1024 * 1024) -> Iterable[bytes]:
@@ -972,6 +1120,7 @@ def upload_stream(
                 payload=payload,
                 oss_token=oss_token,
                 callback_headers=callback_headers,
+                adapter=adapter,
             )
             if callable(progress_cb):
                 try:
@@ -1018,6 +1167,7 @@ __all__ = [
     "Cloud115UploadCancelled",
     "Cloud115UploadError",
     "Ecdh115Cipher",
+    "ensure_user_id",
     "get_oss_endpoint",
     "get_oss_token",
     "get_upload_info",

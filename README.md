@@ -6,7 +6,7 @@
 
 **Open-Core 一体化云盘影视自动化中心：10 大网盘追剧转存 · 自适应监控整理 · NFO 刮削 · STRM 生成 · 302 秒播 / WebDAV / CAS 多盘灾备 · AI 运维助手**
 
-[![Version](https://img.shields.io/badge/Version-v2.61.3-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.62.0-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Compiled%20Core-blue?style=flat-square)](./LICENSE)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -94,7 +94,7 @@ flowchart LR
 - **🎬 三种播放接入 & 全平台首播秒开**：支持本地 `/strm` 挂载直连 Emby/Jellyfin/Plex、内置零 API 扫库只读 WebDAV `/dav/`（适配 Infuse / VidHub / Kodi / SenPlayer）、以及默认 `auto` 就绪的 `:8097` 透明 302 反代（配目标即热启、支持 `PlaybackInfo` 0-RTT 与 WebSocket 转发）；内置新入库增量 MediaInfo 预探测（落盘 `*-mediainfo.json`）、3 层片头首段缓存与一键 **302 播放链路 4 阶段探针**。
 - **🔄 智能追剧、高画质等待窗口与自动洗版**：内置多源发现（`CloudSaver` / `PanSou` / `聚影` / `RE0`）、豆瓣/TMDB 榜单与七日追剧周历；支持按剧集/电影/动漫/综艺配置「黄金观影时刻前先等 4K、超时自动兜底」及「后续发现真 4K 自动洗版升级」（4 道安全护栏 + 10 盘先落地校验再安全回收，Web 与 TG Bot 支持一键「⚡ 立刻转存」）。
 - **🗂️ 云盘 & 本地监控整理 + 乱库挽救**：同时托管网盘目录与宿主机 `/media:ro`，经「规则清洗 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别；强制先 `dry_run` 预演再 `apply`，支持按云盘账号自定义冗余区目录并四方联动防误伤；自带「库内重整」一键梳理历史乱库并支持历史整批回滚。
-- **⚡ 原生 CAS 多盘灾备 & 跨盘搬运**：纯 Python 原生 CAS 引擎优先复用网盘 `content_hash`（+ 128 KiB 头校验）零整片下载跨盘秒传，主盘限流或和谐 404 时 `/dl2/` 自动切源或触发按需重新秒传自愈；支持夸克 → 天翼 / 115 / 139 原生流式跨盘同步搬家。
+- **⚡ CAS 2.0 多盘灾备 & 跨盘搬运**：纯 Python 原生 CAS 引擎统一 `media_replicas` 副本账本与 `.cas` 合并写；各盘按原生算法（`123/189`=MD5、`quark/uc`=MD5+SHA1、`115`=SHA1+128KiB `pre_sha1`、`aliyun`=SHA1+8B `proof_code`、`139`=SHA256）优先复用 `content_hash` 实现同算法零流量秒传（如 `123 ↔ 189` MD5 跨盘零流量秒传与免重算严格去重），支持删片/4K 洗版自动孤儿回收、整库备份纳管与主盘 `403/429/5xx` 全链路透明容灾切源；支持夸克 → 天翼 / 115 / 139 原生流式跨盘同步搬家。
 - **🧲 115 磁力离线 + Telegram / 企业微信 / AI 助手**：支持 Torznab（Prowlarr/Jackett）与 RSS 自动离线并清洗广告视频（绝不误删字幕/NFO）；支持 TG Bot、MTProto 个人号实时抓链、企业微信双向收发以及内置 **AI 智能体（32 项业务工具，删除操作仅限 Web 审批）** 与可视化工作流编排。
 - **🛡️ 全方位安全加固与双库运维**：双进程控制面（`:8000`）与播放面（`:8001`）物理隔离、全 10 盘凭据 Fernet 加密、全 10 盘跨进程 Token 刷新零竞态、三波次错峰开机编排防锁库、11 项系统探针自检、一键导出脱敏诊断包与 SQLite → MySQL 8.0 无损迁移。
 
@@ -310,7 +310,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、架构说明、10 盘矩阵与快速上手
 ├── ORIGIN.md                 # 早期历史起点与开源归属说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.61.3 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v2.62.0 全版本详细变更日志
 ├── Dockerfile                # 纯开源控制面构建文件（官方完整镜像由 CI 发布至 GHCR）
 ├── backend/                  # FastAPI 控制面后端源码、Alembic 迁移、门禁脚本与 pytest
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

@@ -9,7 +9,9 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import stat
 import tempfile
 from typing import Any
 import zipfile
@@ -20,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.core.crypto import decrypt_secret, encrypt_secret, is_encrypted
 from app.core.net_safety import (
     is_masked_secret_placeholder,
+    is_path_within,
     is_same_origin,
     is_secret_key,
     mask_secrets,
@@ -368,6 +371,42 @@ def _resolve_sqlite_path() -> Path | None:
     if not p.is_absolute():
         p = (Path(settings.resolved_app_data_dir).parent / p).resolve()
     return p if p.exists() and p.is_file() else None
+
+
+def _target_dl302_db_path() -> Path:
+    override = str(getattr(settings, "dl302_db_path", "") or "").strip()
+    if override:
+        return Path(override)
+    return Path(settings.resolved_app_data_dir) / "dl302.db"
+
+
+def _resolve_dl302_db_path() -> Path | None:
+    p = _target_dl302_db_path()
+    return p if p.exists() and p.is_file() and not p.is_symlink() else None
+
+
+def _target_cas_store_dir() -> Path:
+    return Path(settings.resolved_app_data_dir) / "cas_store"
+
+
+def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    mode_bits = (int(info.external_attr or 0) >> 16) & 0o170000
+    return stat.S_ISLNK(mode_bits)
+
+
+def _validate_zip_member_path(raw_name: str, *, require_cas_store: bool = False) -> str:
+    name = str(raw_name or "")
+    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+        raise ValueError(f"安全限制：备份包包含非法路径条目 {raw_name!r}")
+    segs = name.split("/")
+    if not segs or any(s in ("", ".", "..") for s in segs):
+        raise ValueError(f"安全限制：备份包包含路径穿越或空段 {raw_name!r}")
+    if ":" in segs[0]:
+        raise ValueError(f"安全限制：备份包包含非法盘符路径 {raw_name!r}")
+    if require_cas_store:
+        if len(segs) < 2 or segs[0] != "cas_store" or not segs[-1].lower().endswith(".cas"):
+            raise ValueError(f"安全限制：cas_store 仅允许合法 .cas 文件条目 {raw_name!r}")
+    return "/".join(segs)
 
 
 # ---------------------------------------------------------------- F-050 配置即代码
@@ -1505,6 +1544,8 @@ def create_backup_snapshot(db: Session, *, tag: str | None = None, include_secre
     included_files: list[str] = ["config_export.json"]
 
     sqlite_path = _resolve_sqlite_path()
+    dl302_path = _resolve_dl302_db_path()
+    cas_store_dir = _target_cas_store_dir()
     secrets_path = Path(settings.resolved_app_data_dir) / "secrets.json"
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1527,6 +1568,41 @@ def create_backup_snapshot(db: Session, *, tag: str | None = None, include_secre
                 zf.writestr("database.sqlite3", db_bytes)
                 checksums["database.sqlite3"] = _sha256_bytes(db_bytes)
                 included_files.append("database.sqlite3")
+
+            if dl302_path is not None and dl302_path.exists():
+                snap_dl302 = Path(tmpdir) / "dl302.sqlite3"
+                src_dl_conn = sqlite3.connect(str(dl302_path))
+                dst_dl_conn = sqlite3.connect(str(snap_dl302))
+                try:
+                    src_dl_conn.backup(dst_dl_conn)
+                finally:
+                    dst_dl_conn.close()
+                    src_dl_conn.close()
+                dl302_bytes = snap_dl302.read_bytes()
+                zf.writestr("dl302.sqlite3", dl302_bytes)
+                checksums["dl302.sqlite3"] = _sha256_bytes(dl302_bytes)
+                included_files.append("dl302.sqlite3")
+
+            if cas_store_dir.exists() and cas_store_dir.is_dir() and not cas_store_dir.is_symlink():
+                cas_root_resolved = cas_store_dir.resolve()
+                cas_files: list[tuple[str, Path]] = []
+                for dirpath, dirnames, filenames in os.walk(cas_root_resolved, followlinks=False):
+                    dirnames[:] = sorted(d for d in dirnames if not (Path(dirpath) / d).is_symlink())
+                    for fname in sorted(filenames):
+                        fpath = Path(dirpath) / fname
+                        if fpath.is_symlink() or not fpath.is_file():
+                            continue
+                        if fpath.suffix.lower() != ".cas":
+                            continue
+                        if not is_path_within(fpath, cas_root_resolved, strict_child=True):
+                            continue
+                        rel_posix = fpath.resolve().relative_to(cas_root_resolved).as_posix()
+                        cas_files.append((f"cas_store/{rel_posix}", fpath))
+                for arcname, fpath in sorted(cas_files, key=lambda x: x[0]):
+                    c_bytes = fpath.read_bytes()
+                    zf.writestr(arcname, c_bytes)
+                    checksums[arcname] = _sha256_bytes(c_bytes)
+                    included_files.append(arcname)
 
             if include_secrets and secrets_path.exists() and secrets_path.is_file():
                 sec_bytes = secrets_path.read_bytes()
@@ -1643,6 +1719,27 @@ def _inspect_sqlite_snapshot(db_bytes: bytes) -> dict[str, Any]:
     return summary
 
 
+def _inspect_dl302_sqlite_snapshot(db_bytes: bytes) -> dict[str, Any]:
+    """校验备份包内 dl302.sqlite3 快照完整性。"""
+    summary: dict[str, Any] = {
+        "integrity_ok": False,
+        "integrity_message": "",
+        "size_bytes": len(db_bytes),
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        snap_path = Path(tmpdir) / "inspect_dl302.sqlite3"
+        snap_path.write_bytes(db_bytes)
+        conn = sqlite3.connect(str(snap_path))
+        try:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            msg = str(row[0]) if row else "unknown"
+            summary["integrity_ok"] = msg.lower() == "ok"
+            summary["integrity_message"] = msg
+        finally:
+            conn.close()
+    return summary
+
+
 def restore_backup_snapshot(
     db: Session,
     filename: str,
@@ -1651,7 +1748,7 @@ def restore_backup_snapshot(
     mode: str = "config_only",
     confirm: bool = False,
 ) -> dict[str, Any]:
-    """R2-92: 校验备份清单 SHA256，显式支持 `config_only`（仅恢复 4 类配置）与 `full_database`（整库快照恢复）两种语义。"""
+    """R2-92 / v2.62.0: 校验备份清单 SHA256 与路径安全，支持 `config_only` 与 `full_database`（含 dl302.db 与 cas_store/*.cas）。"""
     norm_mode = str(mode or "config_only").strip().lower()
     if norm_mode not in {"config_only", "full_database"}:
         raise ValueError(f"不支持的恢复模式：{mode}（可选 config_only / full_database）")
@@ -1660,31 +1757,111 @@ def restore_backup_snapshot(
     if not target.exists():
         raise FileNotFoundError(f"备份文件不存在：{filename}")
 
+    _MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024  # 单成员上限 512 MiB（防 ZIP 炸弹）
+    _MAX_ZIP_TOTAL_BYTES = 1024 * 1024 * 1024  # 总解压上限 1 GiB（防 ZIP 炸弹）
+    _MAX_ZIP_MEMBERS = 10000
+
     db_bytes: bytes | None = None
+    dl302_bytes: bytes | None = None
     secrets_bytes: bytes | None = None
+    cas_store_files: dict[str, bytes] = {}
     with zipfile.ZipFile(target, "r") as zf:
-        names = set(zf.namelist())
+        infos = zf.infolist()
+        if len(infos) > _MAX_ZIP_MEMBERS:
+            raise ValueError(f"安全限制：备份包成员数过多（{len(infos)} > {_MAX_ZIP_MEMBERS}）")
+        info_by_name: dict[str, zipfile.ZipInfo] = {}
+        declared_total_bytes = 0
+        for info in infos:
+            if _is_zip_symlink(info):
+                raise ValueError(f"安全限制：备份包包含非法符号链接条目 {info.filename}")
+            if info.is_dir():
+                continue
+            _validate_zip_member_path(
+                info.filename,
+                require_cas_store=info.filename.startswith("cas_store/"),
+            )
+            if info.filename in info_by_name:
+                raise ValueError(f"安全限制：备份包包含重复成员名 {info.filename}")
+            if int(info.file_size or 0) > _MAX_ZIP_MEMBER_BYTES:
+                raise ValueError(f"安全限制：备份成员体积超过上限（{info.filename}）")
+            declared_total_bytes += max(0, int(info.file_size or 0))
+            if declared_total_bytes > _MAX_ZIP_TOTAL_BYTES:
+                raise ValueError("安全限制：备份包总解压体积超过上限，拒绝恢复")
+            info_by_name[info.filename] = info
+        names = set(info_by_name.keys())
         if "manifest.json" not in names:
             raise ValueError("备份包缺少 manifest.json，拒绝恢复")
-        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        expected_hashes = manifest.get("sha256") or {}
+
+        def _read_bounded_member(member_name: str, remaining_budget: int) -> bytes:
+            cap = min(_MAX_ZIP_MEMBER_BYTES, max(0, remaining_budget))
+            with zf.open(info_by_name[member_name], "r") as fp:
+                chunks: list[bytes] = []
+                got = 0
+                while True:
+                    chunk = fp.read(65536)
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                    if got > cap:
+                        raise ValueError(f"安全限制：备份成员实际解压体积超过上限（{member_name}）")
+                    chunks.append(chunk)
+            return b"".join(chunks)
+
+        actual_total_bytes = 0
+        manifest_raw = _read_bounded_member("manifest.json", _MAX_ZIP_TOTAL_BYTES)
+        actual_total_bytes += len(manifest_raw)
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("备份包 manifest.json 格式非法")
+        expected_hashes = manifest.get("sha256")
+        if not isinstance(expected_hashes, dict):
+            raise ValueError("备份包 manifest.json 缺少 sha256 校验清单")
+
+        non_manifest_members = {n for n in names if n != "manifest.json"}
+        unsigned_members = sorted(n for n in non_manifest_members if n not in expected_hashes)
+        if unsigned_members:
+            raise ValueError(f"备份包包含未纳入清单校验的成员：{unsigned_members[0]}")
+
+        verified_payloads: dict[str, bytes] = {}
         for rel, exp in expected_hashes.items():
-            if rel not in names:
-                raise ValueError(f"备份包缺失文件：{rel}")
-            actual = _sha256_bytes(zf.read(rel))
-            if actual != exp:
-                raise ValueError(f"备份文件校验失败（SHA256 不匹配）：{rel}")
-        config_data = json.loads(zf.read("config_export.json").decode("utf-8")) if "config_export.json" in names else None
-        if "database.sqlite3" in names:
-            db_bytes = zf.read("database.sqlite3")
-        if "secrets.json" in names:
-            secrets_bytes = zf.read("secrets.json")
+            rel_str = str(rel or "")
+            _validate_zip_member_path(rel_str, require_cas_store=rel_str.startswith("cas_store/"))
+            if rel_str not in names:
+                raise ValueError(f"备份包缺失文件：{rel_str}")
+            member_bytes = _read_bounded_member(rel_str, _MAX_ZIP_TOTAL_BYTES - actual_total_bytes)
+            actual_total_bytes += len(member_bytes)
+            if actual_total_bytes > _MAX_ZIP_TOTAL_BYTES:
+                raise ValueError("安全限制：备份包总解压体积超过上限，拒绝恢复")
+            actual = _sha256_bytes(member_bytes)
+            if not isinstance(exp, str) or actual != exp:
+                raise ValueError(f"备份文件校验失败（SHA256 不匹配）：{rel_str}")
+            verified_payloads[rel_str] = member_bytes
+            if rel_str.startswith("cas_store/"):
+                cas_store_files[rel_str[len("cas_store/"):]] = member_bytes
+
+        config_data = (
+            json.loads(verified_payloads["config_export.json"].decode("utf-8"))
+            if "config_export.json" in verified_payloads
+            else None
+        )
+        if "database.sqlite3" in verified_payloads:
+            db_bytes = verified_payloads["database.sqlite3"]
+        if "dl302.sqlite3" in verified_payloads:
+            dl302_bytes = verified_payloads["dl302.sqlite3"]
+        if "secrets.json" in verified_payloads:
+            secrets_bytes = verified_payloads["secrets.json"]
 
     has_db_snapshot = db_bytes is not None and len(db_bytes) > 0
+    has_dl302_snapshot = dl302_bytes is not None and len(dl302_bytes) > 0
+    has_cas_store_snapshot = len(cas_store_files) > 0
     has_secrets = secrets_bytes is not None and len(secrets_bytes) > 0
     db_summary = _inspect_sqlite_snapshot(db_bytes) if has_db_snapshot and db_bytes is not None else None
+    dl302_summary = _inspect_dl302_sqlite_snapshot(dl302_bytes) if has_dl302_snapshot and dl302_bytes is not None else None
     sqlite_target = _resolve_sqlite_path()
-    can_full_restore = bool(has_db_snapshot and sqlite_target is not None and (db_summary or {}).get("integrity_ok"))
+    can_restore_main_sqlite = bool(has_db_snapshot and sqlite_target is not None and (db_summary or {}).get("integrity_ok"))
+    can_restore_dl302 = bool(has_dl302_snapshot and (dl302_summary or {}).get("integrity_ok"))
+    can_restore_cas_assets = bool(can_restore_dl302 or has_cas_store_snapshot)
+    can_full_restore = bool(can_restore_main_sqlite or (sqlite_target is None and can_restore_cas_assets))
 
     sections_text = " / ".join(_DECLARATIVE_CONFIG_SECTIONS)
     sections_count = len(_DECLARATIVE_CONFIG_SECTIONS)
@@ -1699,7 +1876,7 @@ def restore_backup_snapshot(
             "mode": "full_database",
             "label": "整库快照恢复（完整灾备还原）",
             "available": can_full_restore,
-            "scope": "完整恢复包内 database.sqlite3（以及 secrets.json，若存在），覆盖全部任务、账号、订阅、日志与播放记录；恢复前会自动备份当前数据库，完成后建议重启容器。",
+            "scope": "完整恢复包内 database.sqlite3、dl302.sqlite3 与 cas_store/*.cas（以及 secrets.json，若存在），覆盖全部任务、账号、订阅、CAS 资产与日志；恢复前会自动备份当前数据库，完成后建议重启容器。",
         },
     ]
 
@@ -1722,61 +1899,185 @@ def restore_backup_snapshot(
             "mode": norm_mode,
             "restore_mode": norm_mode,
             "has_database_snapshot": has_db_snapshot,
+            "has_dl302_snapshot": has_dl302_snapshot,
+            "has_cas_store_snapshot": has_cas_store_snapshot,
             "has_secrets": has_secrets,
             "can_full_database_restore": can_full_restore,
             "available_modes": mode_descriptions,
             "database_summary": db_summary,
+            "dl302_summary": dl302_summary,
+            "cas_store_files_count": len(cas_store_files),
             "files": vfiles,
             "verified_files": vfiles,
             "config_diff": preview.get("diff"),
             "skipped_system_config_keys": preview.get("skipped_system_config_keys") or [],
             "warning": (
-                "整库快照恢复将覆盖当前 SQLite 数据库内全部业务数据，必须传入 confirm=true 执行"
+                "整库快照恢复将覆盖当前 SQLite 数据库及 CAS 资产（dl302.db / cas_store），必须传入 confirm=true 执行"
                 if norm_mode == "full_database"
-                else f"当前为「仅恢复配置」模式（仅同步 {sections_count} 类声明式配置，不还原数据库任务/账号/日志）；如需整库还原请选择 mode=full_database"
+                else f"当前为「仅恢复配置」模式（仅同步 {sections_count} 类声明式配置，不还原数据库任务/账号/CAS 资产/日志）；如需整库还原请选择 mode=full_database"
             ),
         }
 
     if norm_mode == "full_database":
         if not confirm:
             raise ValueError("整库快照恢复属于高危覆盖操作，必须显式传入 confirm=true")
-        if not has_db_snapshot or db_bytes is None:
-            raise ValueError("该备份包不含 database.sqlite3 整库快照，无法执行整库恢复")
-        if not (db_summary or {}).get("integrity_ok"):
-            raise ValueError(f"备份包内 SQLite 快照完整性校验未通过：{(db_summary or {}).get('integrity_message')}")
-        if sqlite_target is None:
-            raise ValueError("当前部署未使用本地 SQLite 文件数据库，无法执行 SQLite 整库快照恢复")
+        if sqlite_target is not None:
+            if not has_db_snapshot or db_bytes is None:
+                if not can_restore_cas_assets:
+                    raise ValueError("该备份包不含 database.sqlite3 整库快照，无法执行整库恢复")
+            elif not (db_summary or {}).get("integrity_ok"):
+                raise ValueError(f"备份包内 SQLite 快照完整性校验未通过：{(db_summary or {}).get('integrity_message')}")
+        else:
+            if not can_restore_cas_assets:
+                raise ValueError("当前部署未使用本地 SQLite 文件数据库，且备份包不含 dl302.sqlite3 或 cas_store 快照，无法执行整库恢复")
+        if has_dl302_snapshot and not (dl302_summary or {}).get("integrity_ok"):
+            raise ValueError(f"备份包内 dl302.sqlite3 快照完整性校验未通过：{(dl302_summary or {}).get('integrity_message')}")
 
         pre_backup = create_backup_snapshot(db, tag="pre-restore", include_secrets=True)
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-        # 释放当前 SQLAlchemy 连接池，再用 SQLite 在线 backup API 原子写回数据库文件
-        bind_engine = db.get_bind()
-        db.close()
-        if hasattr(bind_engine, "dispose"):
-            bind_engine.dispose()
+        restored_items: list[str] = []
+        main_sqlite_restored = False
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            src_path = Path(tmpdir) / "restore_source.sqlite3"
-            src_path.write_bytes(db_bytes)
-            src_conn = sqlite3.connect(str(src_path))
-            dst_conn = sqlite3.connect(str(sqlite_target))
+        if sqlite_target is not None and has_db_snapshot and db_bytes is not None:
             try:
-                src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-                src_conn.close()
+                db.commit()
+            except Exception:
+                db.rollback()
+            # 释放当前 SQLAlchemy 连接池，再用 SQLite 在线 backup API 原子写回数据库文件
+            bind_engine = db.get_bind()
+            db.close()
+            if hasattr(bind_engine, "dispose"):
+                bind_engine.dispose()
 
-        restored_items = ["database.sqlite3"]
-        if secrets_bytes is not None:
-            secrets_path = Path(settings.resolved_app_data_dir) / "secrets.json"
-            secrets_path.write_bytes(secrets_bytes)
-            restored_items.append("secrets.json")
+            with tempfile.TemporaryDirectory() as tmpdir:
+                src_path = Path(tmpdir) / "restore_source.sqlite3"
+                src_path.write_bytes(db_bytes)
+                src_conn = sqlite3.connect(str(src_path))
+                dst_conn = sqlite3.connect(str(sqlite_target))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+
+            restored_items.append("database.sqlite3")
+            main_sqlite_restored = True
+            if secrets_bytes is not None:
+                secrets_path = Path(settings.resolved_app_data_dir) / "secrets.json"
+                secrets_path.write_bytes(secrets_bytes)
+                restored_items.append("secrets.json")
+
+        if has_dl302_snapshot and dl302_bytes is not None:
+            dl302_target = _target_dl302_db_path()
+            dl302_target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                src_dl302 = Path(tmpdir) / "restore_dl302.sqlite3"
+                src_dl302.write_bytes(dl302_bytes)
+                fd_tmp, tmp_name = tempfile.mkstemp(
+                    prefix=".dl302_restore_",
+                    suffix=".tmp",
+                    dir=str(dl302_target.parent),
+                )
+                os.close(fd_tmp)
+                staging_dl302 = Path(tmp_name)
+                try:
+                    src_dl_conn = sqlite3.connect(str(src_dl302))
+                    dst_dl_conn = sqlite3.connect(str(staging_dl302))
+                    try:
+                        src_dl_conn.backup(dst_dl_conn)
+                        dst_dl_conn.execute("PRAGMA journal_mode=WAL")
+                        dst_dl_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        dst_dl_conn.commit()
+                    finally:
+                        dst_dl_conn.close()
+                        src_dl_conn.close()
+                    for stg_sidecar in ("-wal", "-shm", "-journal"):
+                        sp = Path(f"{staging_dl302}{stg_sidecar}")
+                        if sp.exists() or sp.is_symlink():
+                            sp.unlink()
+                    os.replace(staging_dl302, dl302_target)
+                    for sidecar_suffix in ("-wal", "-shm", "-journal"):
+                        sidecar = Path(f"{dl302_target}{sidecar_suffix}")
+                        if sidecar.exists() or sidecar.is_symlink():
+                            try:
+                                sidecar.unlink()
+                            except OSError as sc_exc:
+                                logger.debug("cleanup old dl302 sidecar skipped path=%s err=%s", sidecar, sc_exc)
+                except Exception:
+                    if staging_dl302.exists():
+                        staging_dl302.unlink()
+                    for stg_sidecar in ("-wal", "-shm", "-journal"):
+                        sp = Path(f"{staging_dl302}{stg_sidecar}")
+                        if sp.exists() or sp.is_symlink():
+                            try:
+                                sp.unlink()
+                            except OSError as sc_exc:
+                                logger.debug("cleanup staging dl302 sidecar skipped path=%s err=%s", sp, sc_exc)
+                    raise
+            restored_items.append("dl302.db")
+
+        if has_cas_store_snapshot:
+            cas_target = _target_cas_store_dir()
+            cas_target.parent.mkdir(parents=True, exist_ok=True)
+            staging_cas = Path(tempfile.mkdtemp(prefix=".cas_store_restore_", dir=str(cas_target.parent)))
+            staging_cas_resolved = staging_cas.resolve()
+            backup_old_cas: Path | None = None
+            try:
+                for rel_posix, raw_cas in cas_store_files.items():
+                    dest_file = (staging_cas_resolved / rel_posix).resolve()
+                    if not is_path_within(dest_file, staging_cas_resolved, strict_child=True):
+                        raise ValueError(f"安全限制：cas_store 目标路径越界 {rel_posix}")
+                    dest_file.parent.mkdir(parents=True, exist_ok=True)
+                    dest_file.write_bytes(raw_cas)
+                if cas_target.exists() or cas_target.is_symlink():
+                    backup_old_cas = Path(
+                        tempfile.mkdtemp(prefix=".cas_store_old_", dir=str(cas_target.parent))
+                    )
+                    backup_old_cas.rmdir()
+                    os.replace(cas_target, backup_old_cas)
+                try:
+                    os.replace(staging_cas, cas_target)
+                except Exception:
+                    if backup_old_cas is not None and backup_old_cas.exists() and not cas_target.exists():
+                        os.replace(backup_old_cas, cas_target)
+                    raise
+            except Exception:
+                if staging_cas.exists():
+                    shutil.rmtree(staging_cas, ignore_errors=True)
+                raise
+            finally:
+                if backup_old_cas is not None and backup_old_cas.exists():
+                    shutil.rmtree(backup_old_cas, ignore_errors=True)
+            restored_items.append("cas_store")
+        elif has_dl302_snapshot:
+            # 快照包含 dl302.sqlite3 但不含任何 cas_store/*.cas 时，清空目标残留 .cas 防止状态漂移
+            cas_target = _target_cas_store_dir()
+            if cas_target.exists() and cas_target.is_dir():
+                cas_target_resolved = cas_target.resolve()
+                cleared_cnt = 0
+                for old_cas in list(cas_target_resolved.rglob("*.cas")):
+                    try:
+                        resolved_old = old_cas.resolve()
+                        if is_path_within(resolved_old, cas_target_resolved, strict_child=True) and resolved_old.is_file():
+                            resolved_old.unlink()
+                            cleared_cnt += 1
+                    except OSError as clr_exc:
+                        logger.debug("clear stale cas manifest after restore skipped path=%s err=%s", old_cas, clr_exc)
+                if cleared_cnt > 0:
+                    restored_items.append(f"cas_store_cleared({cleared_cnt})")
+
+        try:
+            from app.services.playback_sync import notify_playback_sync
+
+            notify_playback_sync(
+                clear_dl2_cache=True,
+                invalidate_accounts=True,
+                return_detail=True,
+            )
+        except Exception as sync_exc:
+            logger.debug("full_database restore post-hook playback sync skipped err=%s", sync_exc)
 
         operation_logs.write_operation_log(
-            None,
+            None if main_sqlite_restored else db,
             module="backup",
             action="snapshot_restore_full",
             status="success",
@@ -1789,6 +2090,8 @@ def restore_backup_snapshot(
                 "pre_backup": pre_backup["filename"],
                 "restored": restored_items,
                 "database_summary": db_summary,
+                "dl302_summary": dl302_summary,
+                "cas_store_files_count": len(cas_store_files),
             },
         )
         return {
@@ -1801,6 +2104,8 @@ def restore_backup_snapshot(
             "pre_restore_backup": pre_backup["filename"],
             "restored": restored_items,
             "database_summary": db_summary,
+            "dl302_summary": dl302_summary,
+            "cas_store_files_count": len(cas_store_files),
             "restart_recommended": True,
             "message": f"已完成整库快照恢复（{filename}），恢复前安全快照：{pre_backup['filename']}，建议重启容器以确保内存缓存同步",
         }

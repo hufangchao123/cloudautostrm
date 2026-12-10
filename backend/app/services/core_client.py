@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 import importlib.util
 import logging
 import os
@@ -845,17 +846,27 @@ def clear_stream_cache() -> dict[str, Any]:
     }
 
 
+def _cas_engine_fallback_stats(*, state: str, error: str) -> dict[str, Any]:
+    return {
+        "backend": "absent" if state == "absent" else "dl302",
+        "native_enabled": False,
+        "state": state,
+        "error": error,
+        "supported_source_drives": [],
+        "supported_rapid_drives": [],
+        "hash_algorithms": [],
+        "hash_cache_entries": 0,
+        "local_cas_files": 0,
+        "total_tasks": 0,
+        "active_tasks": 0,
+    }
+
+
 def get_cas_engine_stats(*, timeout: float = 2.0) -> dict[str, Any]:
     """查询原生 CAS 引擎运行态统计（external 走 /internal/v1/cas/stats，inprocess 本地，absent 返回降级字典）。"""
     mode = get_core_mode()
     if mode == "absent":
-        return {
-            "native_enabled": False,
-            "state": "absent",
-            "error": "CORE_ENGINE_UNAVAILABLE",
-            "rapid_upload_drives": [],
-            "hash_cache": {},
-        }
+        return _cas_engine_fallback_stats(state="absent", error="CORE_ENGINE_UNAVAILABLE")
     if mode == "external":
         try:
             resp = _core_request(
@@ -867,21 +878,9 @@ def get_cas_engine_stats(*, timeout: float = 2.0) -> dict[str, Any]:
                 data = resp.json()
                 if isinstance(data, dict):
                     return data
-            return {
-                "native_enabled": False,
-                "state": "unreachable",
-                "error": f"HTTP {resp.status_code}",
-                "rapid_upload_drives": [],
-                "hash_cache": {},
-            }
+            return _cas_engine_fallback_stats(state="unreachable", error=f"HTTP {resp.status_code}")
         except Exception as exc:
-            return {
-                "native_enabled": False,
-                "state": "unreachable",
-                "error": str(exc)[:140],
-                "rapid_upload_drives": [],
-                "hash_cache": {},
-            }
+            return _cas_engine_fallback_stats(state="unreachable", error=str(exc)[:140])
 
     from app.services import native_cas
 
@@ -924,6 +923,58 @@ def has_playable_cas_manifest(rel_path: str, *, cas_root_dir: str = "") -> bool:
     from app.services import native_cas
 
     return bool(native_cas.has_playable_local_cas_manifest(rel_path, cas_root_dir=cas_root_dir))
+
+
+def has_playable_cas_manifests_batch(
+    rel_paths: Iterable[str],
+    *,
+    cas_root_dir: str = "",
+    batch_size: int = 500,
+) -> dict[str, bool]:
+    """批量判断相对路径列表是否存在可播本地 CAS 清单（external 自动按 <=500 分片，absent 降级全 False）。"""
+    unique_paths: list[str] = []
+    seen: set[str] = set()
+    for raw in rel_paths or ():
+        key = str(raw or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        unique_paths.append(key)
+    if not unique_paths:
+        return {}
+
+    mode = get_core_mode()
+    if mode == "absent":
+        return {p: False for p in unique_paths}
+    if mode == "external":
+        eff_batch = max(1, min(500, int(batch_size or 500)))
+        eff_root = str(cas_root_dir or "")
+        out: dict[str, bool] = {}
+        for i in range(0, len(unique_paths), eff_batch):
+            chunk = unique_paths[i : i + eff_batch]
+            chunk_map = {p: False for p in chunk}
+            try:
+                resp = _core_request(
+                    "POST",
+                    "/internal/v1/cas/manifests/exists-batch",
+                    json_body={"rel_paths": chunk, "cas_root_dir": eff_root},
+                    timeout=(0.8, 5.0),
+                )
+                if resp.status_code == 200 and resp.content:
+                    data = resp.json()
+                    raw_exists = data.get("exists") if isinstance(data, dict) else None
+                    if isinstance(raw_exists, dict):
+                        for p in chunk:
+                            chunk_map[p] = bool(raw_exists.get(p))
+            except Exception as exc:
+                logger.debug("core_client has_playable_cas_manifests_batch degraded to False: %s", exc)
+            out.update(chunk_map)
+        return out
+
+    from app.services import native_cas
+
+    raw_res = native_cas.has_playable_local_cas_manifests_batch(unique_paths, cas_root_dir=cas_root_dir)
+    return {p: bool((raw_res or {}).get(p)) for p in unique_paths}
 
 
 def lookup_cas_cached_hashes(
@@ -1162,6 +1213,71 @@ def cancel_cas_task(task_id: str) -> dict[str, Any]:
     return native_cas.cancel_native_cas_task(task_id)
 
 
+def delete_cas_task(task_id: str) -> dict[str, Any]:
+    """删除单条终态原生 CAS 任务及其明细（absent 抛 503）。"""
+    mode = get_core_mode()
+    if mode == "absent":
+        raise_core_unavailable("原生 CAS 引擎")
+    if mode == "external":
+        return _core_json_call(
+            "DELETE",
+            f"/internal/v1/cas/tasks/{quote(str(task_id or ''), safe='')}",
+            feature="删除原生 CAS 任务",
+            timeout=(0.8, 10.0),
+        )
+    from app.services import native_cas
+
+    return native_cas.delete_native_cas_task(task_id)
+
+
+def purge_cas_tasks(
+    *,
+    drive_type: str | None = None,
+    account: str | None = None,
+    account_id: int | None = None,
+    statuses: list[str] | None = None,
+) -> dict[str, Any]:
+    """批量清理终态原生 CAS 任务（absent 抛 503）。"""
+    mode = get_core_mode()
+    if mode == "absent":
+        raise_core_unavailable("原生 CAS 引擎")
+    if mode == "external":
+        return _core_json_call(
+            "POST",
+            "/internal/v1/cas/tasks/purge",
+            feature="清理原生 CAS 任务",
+            json_body={
+                "account_id": int(account_id) if account_id is not None else None,
+                "drive_type": str(drive_type or "").strip() or None,
+                "account": str(account or "").strip() or None,
+                "statuses": list(statuses) if statuses is not None else None,
+            },
+            timeout=(0.8, 15.0),
+        )
+
+    eff_drive = str(drive_type or "").strip() or None
+    eff_account = str(account or "").strip() or None
+    if account_id is not None and not eff_drive and not eff_account:
+        from app.core.errors import not_found
+        from app.db.session import session_scope
+        from app.models.drive_account import DriveAccount
+
+        with session_scope(auto_commit=False) as short_db:
+            acc = short_db.get(DriveAccount, int(account_id))
+            if acc is None:
+                raise not_found("DL302_CAS_ACCOUNT_NOT_FOUND", "驱动账号不存在")
+            eff_drive = str(acc.drive_type or "").strip() or None
+            eff_account = str(acc.name or "").strip() or None
+
+    from app.services import native_cas
+
+    return native_cas.purge_native_cas_tasks(
+        drive_type=eff_drive,
+        account=eff_account,
+        statuses=statuses,
+    )
+
+
 def dry_run_cas_rapid_probe(
     db: Session | None = None,
     *,
@@ -1257,8 +1373,9 @@ def cleanup_orphan_cas_manifests(
     db: Session | None = None,
     *,
     dry_run: bool = True,
+    include_remote_replicas: bool = False,
 ) -> dict[str, Any]:
-    """清理孤儿 CAS 清单（absent 抛 503）。"""
+    """清理孤儿 CAS 清单（absent 抛 503，支持可选远端 /cas/ 孤儿副本安全清理）。"""
     mode = get_core_mode()
     if mode == "absent":
         raise_core_unavailable("原生 CAS 引擎")
@@ -1267,17 +1384,351 @@ def cleanup_orphan_cas_manifests(
             "POST",
             "/internal/v1/cas/assets/cleanup",
             feature="清理孤儿 CAS 清单",
-            json_body={"dry_run": bool(dry_run)},
+            json_body={
+                "dry_run": bool(dry_run),
+                "include_remote_replicas": bool(include_remote_replicas),
+            },
             timeout=(0.8, 30.0),
         )
 
-    from app.db.session import session_scope
     from app.services import native_cas
 
-    if db is not None:
-        return native_cas.cleanup_orphan_cas_manifests(db, dry_run=bool(dry_run))
-    with session_scope(auto_commit=False) as short_db:
-        return native_cas.cleanup_orphan_cas_manifests(short_db, dry_run=bool(dry_run))
+    return native_cas.cleanup_orphan_cas_manifests(
+        db,
+        dry_run=bool(dry_run),
+        include_remote_replicas=bool(include_remote_replicas),
+    )
+
+
+def run_after_commit(db: Session | None, callback: Callable[[], Any]) -> None:
+    """在当前 SQLAlchemy Session 顶层事务提交后执行回调（防止持 SQLite 写锁跨连接/跨进程死锁）。"""
+    if db is None or not isinstance(db, Session) or not hasattr(db, "info"):
+        try:
+            callback()
+        except Exception as exc:
+            logger.warning("core_client post-commit CAS hook failed: %s", exc)
+        return
+    if not db.in_transaction():
+        try:
+            callback()
+        except Exception as exc:
+            logger.warning("core_client post-commit CAS hook failed (no active tx): %s", exc)
+        return
+
+    hooks: list[Callable[[], Any]] = db.info.setdefault("_post_commit_cas_hooks", [])
+    hooks.append(callback)
+    if not db.info.get("_post_commit_cas_hooks_registered"):
+        from sqlalchemy import event
+
+        db.info["_post_commit_cas_hooks_registered"] = True
+
+        @event.listens_for(db, "after_commit")
+        def _on_after_commit(session: Session) -> None:
+            pending = list(session.info.pop("_post_commit_cas_hooks", None) or [])
+            for fn in pending:
+                try:
+                    fn()
+                except Exception as exc:
+                    logger.warning("core_client post-commit CAS hook failed: %s", exc)
+
+        @event.listens_for(db, "after_rollback")
+        def _on_after_rollback(session: Session) -> None:
+            session.info.pop("_post_commit_cas_hooks", None)
+
+
+def _escape_like_pattern(value: str) -> str:
+    return str(value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _strip_base_prefix(full_path: str, base_paths: list[str]) -> str | None:
+    """最长前缀优先剥离挂载根，防止 `/` 或短父路径提前抢先命中。"""
+    norm_full = "/" + str(full_path or "").strip().replace("\\", "/").strip("/")
+    ordered_bases = sorted(
+        {
+            "/" + str(bp or "").strip().replace("\\", "/").strip("/")
+            for bp in (base_paths or [])
+            if str(bp or "").strip()
+        },
+        key=lambda x: (0 if x == "/" else len(x)),
+        reverse=True,
+    )
+    for norm_bp in ordered_bases:
+        if norm_bp == "/":
+            return norm_full.lstrip("/")
+        if norm_full == norm_bp:
+            return ""
+        if norm_full.startswith(norm_bp + "/"):
+            return norm_full[len(norm_bp) + 1 :]
+    return None
+
+
+def mark_media_replicas_orphaned(
+    db: Session,
+    *,
+    account_id: int,
+    rel_paths: Iterable[str],
+) -> int:
+    """Shell 本地短事务辅助：按 <=100 路径分块将受删除/改名/4K洗版影响的 media_replicas 标记为 orphaned。"""
+    aid = int(account_id or 0)
+    if aid <= 0 or importlib.util.find_spec("app.models.media_replica") is None:
+        return 0
+
+    from datetime import datetime, timezone
+    import hashlib
+    from sqlalchemy import or_, update
+    from app.models.drive_account import DriveAccount
+    from app.models.media_replica import MediaReplica, compute_origin_path_hash, normalize_replica_rel_path
+    from app.services.dl302_settings import (
+        extract_dl302_cache_base_paths,
+        extract_dl302_cas_base_paths,
+        extract_dl302_strm_scan_base_paths,
+    )
+
+    base_paths: list[str] = []
+    try:
+        acc = db.get(DriveAccount, aid)
+        if acc is not None:
+            for getter in (extract_dl302_cas_base_paths, extract_dl302_strm_scan_base_paths, extract_dl302_cache_base_paths):
+                try:
+                    for bp in getter(acc) or []:
+                        nb = "/" + str(bp or "").strip().replace("\\", "/").strip("/")
+                        if nb and nb not in base_paths:
+                            base_paths.append(nb)
+                except Exception as exc:
+                    logger.debug("mark_media_replicas_orphaned extract base paths skipped acc=%s err=%s", aid, exc)
+    except Exception as exc:
+        logger.debug("mark_media_replicas_orphaned load account skipped acc=%s err=%s", aid, exc)
+
+    ordered_cands: list[str] = []
+    seen_norms: set[str] = set()
+    for raw in rel_paths or ():
+        norm_rel = normalize_replica_rel_path(str(raw or ""))
+        if not norm_rel:
+            continue
+        full_p = "/" + norm_rel
+        cands = [norm_rel]
+        if base_paths:
+            stripped_rel = _strip_base_prefix(full_p, base_paths)
+            if stripped_rel:
+                norm_stripped = normalize_replica_rel_path(stripped_rel)
+                if norm_stripped and norm_stripped not in cands:
+                    cands.append(norm_stripped)
+        for cand in cands:
+            if cand not in seen_norms:
+                seen_norms.add(cand)
+                ordered_cands.append(cand)
+
+    if not ordered_cands:
+        return 0
+
+    total_updated = 0
+    now_utc = datetime.now(timezone.utc)
+    try:
+        for chunk_start in range(0, len(ordered_cands), 100):
+            chunk = ordered_cands[chunk_start : chunk_start + 100]
+            path_variants: set[str] = set()
+            hash_variants: set[str] = set()
+            prefix_clauses: list[Any] = []
+            for cand in chunk:
+                hash_variants.add(compute_origin_path_hash(cand))
+                for variant in (cand, "/" + cand):
+                    path_variants.add(variant)
+                    hash_variants.add(hashlib.sha256(variant.encode("utf-8")).hexdigest())
+                    esc = _escape_like_pattern(variant)
+                    prefix_clauses.append(MediaReplica.origin_rel_path.like(f"{esc}/%", escape="\\"))
+            conds: list[Any] = []
+            if hash_variants:
+                conds.append(MediaReplica.origin_path_hash.in_(sorted(hash_variants)))
+            if path_variants:
+                conds.append(MediaReplica.origin_rel_path.in_(sorted(path_variants)))
+            conds.extend(prefix_clauses)
+            if not conds:
+                continue
+            res = db.execute(
+                update(MediaReplica)
+                .where(
+                    MediaReplica.origin_account_id == aid,
+                    MediaReplica.state.notin_(("orphaned", "deleted")),
+                    or_(*conds),
+                )
+                .values(state="orphaned", updated_at=now_utc)
+            )
+            total_updated += max(0, int(getattr(res, "rowcount", 0) or 0))
+        return total_updated
+    except Exception as exc:
+        logger.warning("mark_media_replicas_orphaned failed account_id=%s err=%s", aid, exc)
+        return total_updated
+
+
+def notify_cas_source_lifecycle_change(
+    *,
+    event: str,
+    account_id: int,
+    rel_paths: list[str],
+    new_rel_path: str | None = None,
+) -> dict[str, Any]:
+    """Best-effort 通知 Core (:8001) 源视频删改/洗版失效 CAS 哈希缓存、.cas 清单与 dl2 缓存。"""
+    paths = [str(p or "").strip() for p in (rel_paths or []) if str(p or "").strip()]
+    if not paths:
+        return {"ok": True, "skipped": True, "reason": "empty_paths"}
+
+    mode = get_core_mode()
+    if mode == "absent":
+        return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
+
+    eff_event = str(event or "delete").strip() or "delete"
+    eff_aid = int(account_id or 0)
+    eff_new = str(new_rel_path or "").strip() or None
+
+    if mode == "external":
+        try:
+            resp = _core_request(
+                "POST",
+                "/internal/v1/cas/lifecycle/source-changed",
+                json_body={
+                    "event": eff_event,
+                    "account_id": eff_aid,
+                    "rel_paths": paths,
+                    "new_rel_path": eff_new,
+                },
+                timeout=(0.6, 5.0),
+            )
+            if 200 <= resp.status_code < 300:
+                data = resp.json() if resp.content else {}
+                return {**(data if isinstance(data, dict) else {}), "ok": True, "mode": "external"}
+            logger.warning(
+                "core_client notify_cas_source_lifecycle_change non-2xx status=%s event=%s account_id=%s",
+                resp.status_code,
+                eff_event,
+                eff_aid,
+            )
+            return {"ok": False, "mode": "external", "error": f"HTTP {resp.status_code}"}
+        except Exception as exc:
+            logger.warning(
+                "core_client notify_cas_source_lifecycle_change failed event=%s account_id=%s err=%s",
+                eff_event,
+                eff_aid,
+                exc,
+            )
+            return {"ok": False, "mode": "external", "error": str(exc)[:140]}
+
+    try:
+        from app.services import native_cas
+
+        res = native_cas.handle_source_lifecycle_change(
+            event=eff_event,
+            account_id=eff_aid,
+            rel_paths=paths,
+            new_rel_path=eff_new,
+        )
+        return {**(res if isinstance(res, dict) else {"result": res}), "ok": True, "mode": "inprocess"}
+    except Exception as exc:
+        logger.warning(
+            "core_client notify_cas_source_lifecycle_change inprocess failed event=%s account_id=%s err=%s",
+            eff_event,
+            eff_aid,
+            exc,
+        )
+        return {"ok": False, "mode": "inprocess", "error": str(exc)[:140]}
+
+
+def notify_cas_account_deleted(
+    account_id: int,
+    *,
+    account_name: str = "",
+    drive_type: str = "",
+) -> dict[str, Any]:
+    """Best-effort 通知 Core (:8001) 账号删除级联清理 CAS 缓存与孤儿台账/清单。"""
+    eff_aid = int(account_id or 0)
+    if eff_aid <= 0:
+        return {"ok": True, "skipped": True, "reason": "invalid_account_id"}
+
+    mode = get_core_mode()
+    if mode == "absent":
+        return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
+
+    eff_name = str(account_name or "").strip()
+    eff_drive = str(drive_type or "").strip()
+
+    if mode == "external":
+        try:
+            resp = _core_request(
+                "POST",
+                "/internal/v1/cas/lifecycle/account-deleted",
+                json_body={
+                    "account_id": eff_aid,
+                    "account_name": eff_name,
+                    "drive_type": eff_drive,
+                },
+                timeout=(0.6, 5.0),
+            )
+            if 200 <= resp.status_code < 300:
+                data = resp.json() if resp.content else {}
+                return {**(data if isinstance(data, dict) else {}), "ok": True, "mode": "external"}
+            logger.warning(
+                "core_client notify_cas_account_deleted non-2xx status=%s account_id=%s",
+                resp.status_code,
+                eff_aid,
+            )
+            return {"ok": False, "mode": "external", "error": f"HTTP {resp.status_code}"}
+        except Exception as exc:
+            logger.warning(
+                "core_client notify_cas_account_deleted failed account_id=%s err=%s",
+                eff_aid,
+                exc,
+            )
+            return {"ok": False, "mode": "external", "error": str(exc)[:140]}
+
+    try:
+        from app.services import native_cas
+
+        res = native_cas.handle_account_deleted_cas_cleanup(
+            account_id=eff_aid,
+            account_name=eff_name,
+            drive_type=eff_drive,
+        )
+        return {**(res if isinstance(res, dict) else {"result": res}), "ok": True, "mode": "inprocess"}
+    except Exception as exc:
+        logger.warning(
+            "core_client notify_cas_account_deleted inprocess failed account_id=%s err=%s",
+            eff_aid,
+            exc,
+        )
+        return {"ok": False, "mode": "inprocess", "error": str(exc)[:140]}
+
+
+def reconcile_zombie_cas_tasks_on_startup() -> dict[str, Any]:
+    """Wave 0 启动自愈：将 dl302.db 中重启遗留的 pending/running 僵尸 CAS 任务标为 failed。"""
+    mode = get_core_mode()
+    if mode == "absent":
+        return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
+
+    if mode == "external":
+        try:
+            resp = _core_request(
+                "POST",
+                "/internal/v1/cas/tasks/reconcile-zombies",
+                timeout=(0.4, 2.0),
+            )
+            if 200 <= resp.status_code < 300:
+                data = resp.json() if resp.content else {}
+                return {**(data if isinstance(data, dict) else {}), "ok": True, "mode": "external"}
+            logger.debug("core_client reconcile_zombie_cas_tasks_on_startup non-2xx status=%s", resp.status_code)
+            return {"ok": False, "mode": "external", "error": f"HTTP {resp.status_code}"}
+        except Exception as exc:
+            logger.debug("core_client reconcile_zombie_cas_tasks_on_startup external skipped: %s", exc)
+            return {"ok": False, "mode": "external", "error": str(exc)[:140]}
+
+    try:
+        from app.services import native_cas
+
+        res = native_cas.reconcile_zombie_cas_tasks_on_startup()
+        if isinstance(res, dict):
+            return {**res, "ok": bool(res.get("ok", True)), "mode": "inprocess"}
+        return {"ok": True, "reconciled": int(res or 0), "mode": "inprocess"}
+    except Exception as exc:
+        logger.warning("core_client reconcile_zombie_cas_tasks_on_startup inprocess failed: %s", exc)
+        return {"ok": False, "mode": "inprocess", "error": str(exc)[:140]}
 
 
 def migrate_legacy_casx_files(
@@ -1299,10 +1750,6 @@ def migrate_legacy_casx_files(
             timeout=(0.8, 60.0),
         )
 
-    from app.db.session import session_scope
     from app.services import native_cas
 
-    if db is not None:
-        return native_cas.migrate_legacy_casx_files(db, dry_run=bool(dry_run), limit=int(limit))
-    with session_scope(auto_commit=False) as short_db:
-        return native_cas.migrate_legacy_casx_files(short_db, dry_run=bool(dry_run), limit=int(limit))
+    return native_cas.migrate_legacy_casx_files(db, dry_run=bool(dry_run), limit=int(limit))

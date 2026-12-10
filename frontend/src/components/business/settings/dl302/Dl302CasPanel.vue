@@ -88,25 +88,37 @@ const filteredCasAccounts = computed(() => {
 <template>
     <!-- ================= CAS 管理 ================= -->
     <div v-show="activeTab === 'cas' || (props.mode === 'policy' && policySubTab === 'cas')" class="w-full space-y-5">
-      <div class="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2">
+      <div
+        class="rounded-xl border p-4 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2"
+        :class="casEngine?.native_enabled ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-amber-500/30 bg-amber-500/5'"
+      >
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="font-semibold text-emerald-700 dark:text-emerald-300">
+          <span
+            v-if="casEngine?.native_enabled"
+            class="font-semibold text-emerald-700 dark:text-emerald-300"
+          >
             ⚡ 纯 Python CAS 跨盘秒传引擎在线
+          </span>
+          <span
+            v-else
+            class="font-semibold text-amber-700 dark:text-amber-300"
+          >
+            {{ casEngine ? '⏸ CAS 核心引擎离线或开源壳模式' : '⏸ CAS 引擎状态未知（离线或加载中）' }}
           </span>
           <div v-if="casEngine" class="flex flex-wrap items-center gap-2 text-[11px]">
             <span class="rounded bg-[hsl(var(--background))] px-2 py-0.5 border border-[hsl(var(--border))]">
-              哈希缓存：<b>{{ casEngine.hash_cache_entries }}</b> 条
+              哈希缓存：<b>{{ casEngine.hash_cache_entries ?? 0 }}</b> 条
             </span>
             <span class="rounded bg-[hsl(var(--background))] px-2 py-0.5 border border-[hsl(var(--border))]">
-              本地 .cas 清单：<b>{{ casEngine.local_cas_files }}</b> 份
+              本地 .cas 清单：<b>{{ casEngine.local_cas_files ?? 0 }}</b> 份
             </span>
             <span class="rounded bg-[hsl(var(--background))] px-2 py-0.5 border border-[hsl(var(--border))]">
-              支持秒传：<b>{{ casEngine.supported_rapid_drives.length }}</b> 盘
+              支持秒传：<b>{{ (casEngine?.supported_rapid_drives ?? []).length }}</b> 盘
             </span>
           </div>
         </div>
         <div>
-          「生成 CAS 数据」复用账号配置中的 <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：优先读取网盘自带文件指纹免整片下载（115 仅拉取前 128 KiB 即可完成快速校验），零流量向其余启用网盘秒传备源并即时写回目录缓存；主盘限速或失效时，普通 STRM 与 CAS 播放链路都会自动切换到可用备源盘。
+          「生成 CAS 数据」复用账号配置中的 <b class="text-[hsl(var(--foreground))]">STRM 扫描路径</b>：默认开启快算复用（优先读取本地哈希缓存与网盘自带文件指纹免整片下载，115 仅拉取前 128 KiB 即可完成快速校验），零流量向其余启用网盘秒传备源并即时写回目录缓存；主盘限速或失效时，普通 STRM 与 CAS 播放链路都会自动切换到可用备源盘。
         </div>
       </div>
 
@@ -439,19 +451,38 @@ const filteredCasAccounts = computed(() => {
     @close="taskDialog.open = false"
   />
 
-  <!-- cloud139 fast compute confirm -->
-  <AlertDialog :open="fastComputeDialog.open" @update:open="(v: boolean) => { if (!v) { fastComputeDialog.open = false; fastComputeDialog.account = null } }">
+  <!-- 生成 CAS 确认弹窗（默认开启 fast_compute，支持勾选强制重新流式算哈希） -->
+  <AlertDialog
+    :open="fastComputeDialog.open"
+    @update:open="(v: boolean) => { if (!v) { fastComputeDialog.open = false; fastComputeDialog.account = null; fastComputeDialog.forceRehash = false } }"
+  >
     <AlertDialogContent>
       <AlertDialogHeader>
-        <AlertDialogTitle>使用快速计算能力？</AlertDialogTitle>
+        <AlertDialogTitle>
+          生成 CAS 数据{{ fastComputeDialog.account?.account_name ? ` · ${fastComputeDialog.account.account_name}` : '' }}
+        </AlertDialogTitle>
         <AlertDialogDescription>
-          启用后会优先通过云端目录列表返回的 SHA256(contentHash) 生成 CAS，显著减少下载 + 本地哈希；拿不到 hash 时会自动回退原流程。
+          默认启用快速计算（fast_compute = true）：优先复用本地哈希缓存与网盘原生文件指纹免整片下载，拿不到指纹或缓存未命中时自动流式计算并向其余启用网盘秒传备源。
         </AlertDialogDescription>
       </AlertDialogHeader>
+      <label class="flex items-start gap-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-3 py-2.5 text-xs cursor-pointer select-none">
+        <input
+          v-model="fastComputeDialog.forceRehash"
+          type="checkbox"
+          class="mt-0.5 rounded border-[hsl(var(--border))]"
+        />
+        <span class="space-y-0.5">
+          <span class="block font-medium text-[hsl(var(--foreground))]">强制重新流式算哈希</span>
+          <span class="block text-[11px] text-[hsl(var(--muted-foreground))]">
+            默认不勾选；勾选后将跳过本地哈希缓存与网盘原生哈希（传入 fast_compute: false），强制重新流式下载校验。
+          </span>
+        </span>
+      </label>
       <AlertDialogFooter>
-        <AlertDialogCancel @click="fastComputeDialog.open = false; fastComputeDialog.account = null">取消</AlertDialogCancel>
-        <Button variant="outline" size="sm" @click="confirmFastCompute(false)">按原方式</Button>
-        <Button size="sm" @click="confirmFastCompute(true)">使用快速计算</Button>
+        <AlertDialogCancel @click="fastComputeDialog.open = false; fastComputeDialog.account = null; fastComputeDialog.forceRehash = false">取消</AlertDialogCancel>
+        <Button size="sm" @click="confirmFastCompute(!fastComputeDialog.forceRehash)">
+          {{ fastComputeDialog.forceRehash ? '强制流式生成 CAS' : '确认生成 CAS' }}
+        </Button>
       </AlertDialogFooter>
     </AlertDialogContent>
   </AlertDialog>
@@ -459,7 +490,7 @@ const filteredCasAccounts = computed(() => {
   <!-- v2.35.0: 单作品/指定文件 CAS 提交弹窗 -->
   <AlertDialog
     :open="scopedCasDialog.open"
-    @update:open="(v: boolean) => { if (!v) { scopedCasDialog.open = false; scopedCasDialog.account = null } }"
+    @update:open="(v: boolean) => { if (!v) { scopedCasDialog.open = false; scopedCasDialog.account = null; scopedCasDialog.forceRehash = false } }"
   >
     <AlertDialogContent class="max-w-lg">
       <AlertDialogHeader>
@@ -487,13 +518,22 @@ const filteredCasAccounts = computed(() => {
             class="w-full rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-1.5 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-[hsl(var(--ring))]"
           />
         </div>
-        <label class="flex items-center gap-2 cursor-pointer select-none">
-          <input v-model="scopedCasDialog.fastCompute" type="checkbox" class="rounded border-[hsl(var(--border))]" />
-          <span>优先复用本地哈希缓存 / 云端快速哈希（fast_compute）</span>
+        <label class="flex items-start gap-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-3 py-2.5 cursor-pointer select-none">
+          <input
+            v-model="scopedCasDialog.forceRehash"
+            type="checkbox"
+            class="mt-0.5 rounded border-[hsl(var(--border))]"
+          />
+          <span class="space-y-0.5">
+            <span class="block font-medium text-[hsl(var(--foreground))]">强制重新流式算哈希</span>
+            <span class="block text-[11px] text-[hsl(var(--muted-foreground))]">
+              默认不勾选，优先复用本地哈希缓存与网盘原生指纹（fast_compute: true）；勾选后强制重新流式计算（fast_compute: false）。
+            </span>
+          </span>
         </label>
       </div>
       <AlertDialogFooter>
-        <AlertDialogCancel @click="scopedCasDialog.open = false; scopedCasDialog.account = null">取消</AlertDialogCancel>
+        <AlertDialogCancel @click="scopedCasDialog.open = false; scopedCasDialog.account = null; scopedCasDialog.forceRehash = false">取消</AlertDialogCancel>
         <Button size="sm" @click="submitScopedCas">提交单作品 CAS 任务</Button>
       </AlertDialogFooter>
     </AlertDialogContent>

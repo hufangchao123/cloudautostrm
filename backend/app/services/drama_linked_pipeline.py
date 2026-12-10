@@ -434,20 +434,32 @@ def run_cas_strm_stage(
     source: str,
     log: ExecutionLog,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    from app.services.cas_automation import enqueue_cas_auto_paths, load_cas_automation_config
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
 
     cas_tasks: list[dict[str, Any]] = []
 
-    # 检查是否配置了 CAS 文件生成目录，未配置则跳过 CAS 增量生成
+    # 检查是否配置了 CAS 文件生成目录及 CAS 自动化开关，未配置则跳过 CAS 增量生成
     with SessionLocal() as db:
         setting = get_or_create_dl302_setting(db)
         pipeline_config = load_dl302_config(setting)
+        cas_auto_cfg = load_cas_automation_config(db)
     cas_root_dir_configured = bool(str(pipeline_config.get("cas_root_dir") or "").strip())
+    cas_auto_enabled = bool(cas_auto_cfg.get("enabled", False))
 
     log.set_stage("linked_cas_delta")
     log.section("增量 CAS 生成")
     if not cas_root_dir_configured:
         log.line("SKIP: 未配置 CAS 文件生成目录，跳过 CAS 增量生成")
+    elif cas_auto_enabled:
+        for account_id, payload in sorted(delta_by_account.items(), key=lambda it: it[0]):
+            file_paths = sorted(payload.get("file_paths") or set())
+            if file_paths:
+                try:
+                    enqueue_cas_auto_paths(int(account_id), file_paths=file_paths, source=f"{source}.sync")
+                except Exception as cas_exc:
+                    logger.debug("同步后投递 CAS 自动化防抖队列失败 account_id=%s err=%s", account_id, cas_exc)
+        log.line("OK: 已统一通过 CAS 自动化防抖队列按护栏策略增量处理")
     else:
         for account_id, payload in sorted(delta_by_account.items(), key=lambda it: it[0]):
             dir_paths = sorted(payload.get("dir_paths") or set())
@@ -460,6 +472,7 @@ def run_cas_strm_stage(
                         base_path=cas_base_path_by_account.get(account_id),
                         dir_paths=dir_paths,
                         file_paths=file_paths,
+                        fast_compute=True,
                     )
                     db.commit()
                     cas_tasks.append(task)

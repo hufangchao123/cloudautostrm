@@ -16,6 +16,7 @@ from app.models.invalid_share_link import InvalidShareLink
 from app.models.item_template import ItemTemplate
 from app.models.magic_regex_rule import MagicRegexRule
 from app.models.media_post import ExternalMediaTarget, MediaRefreshLog
+from app.models.media_replica import MediaReplica
 from app.models.monitor_file_record import MonitorFileRecord
 from app.models.monitor_organize_lock import MonitorOrganizeTaskLock
 from app.models.monitor_organize_override import MonitorOrganizeOverride
@@ -83,6 +84,7 @@ __all__ = [
     "ExternalMediaTarget",
     "MagicRegexRule",
     "MediaRefreshLog",
+    "MediaReplica",
     "MonitorFileRecord",
     "MonitorOrganizeOverride",
     "MonitorOrganizePlanItem",

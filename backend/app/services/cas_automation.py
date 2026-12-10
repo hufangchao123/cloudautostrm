@@ -184,15 +184,28 @@ def _select_missing_cas_files_with_budget(
     limit_files = max(1, int(max_files or 20))
     limit_bytes = max(1, int(max_bytes or 1))
 
+    normalized_items: list[tuple[str, str, int]] = []
+    rel_paths_to_check: list[str] = []
     for item in candidates:
         fpath = str(item.get("file_path") or "").strip()
         if not fpath:
             continue
         rel_path = rel_media_path(fpath, base_paths)
-        if rel_path and core_client.has_playable_cas_manifest(rel_path, cas_root_dir=cas_root_dir):
+        fsize = max(0, int(item.get("size") or 0))
+        normalized_items.append((fpath, rel_path, fsize))
+        if rel_path:
+            rel_paths_to_check.append(rel_path)
+
+    exists_map = (
+        core_client.has_playable_cas_manifests_batch(rel_paths_to_check, cas_root_dir=cas_root_dir)
+        if rel_paths_to_check
+        else {}
+    )
+
+    for fpath, rel_path, fsize in normalized_items:
+        if rel_path and exists_map.get(rel_path):
             already_done += 1
             continue
-        fsize = max(0, int(item.get("size") or 0))
         if len(selected) >= limit_files:
             deferred += 1
             continue
@@ -252,7 +265,7 @@ def run_cas_automation_for_account(
             "reason": "no_media_base_paths",
         }
 
-    # P2-2 (M-23): 活跃任务去重——同账号已有 queued/running/paused CAS 任务时拒绝并发重提
+    # P2-2 (M-23): 活跃任务去重——同账号已有 pending/running/paused CAS 任务时拒绝并发重提
     try:
         recent_tasks = core_client.list_cas_tasks(
             drive_type=str(account.drive_type or ""),
@@ -260,7 +273,7 @@ def run_cas_automation_for_account(
             limit=5,
         )
         active_task = next(
-            (t for t in recent_tasks if str(t.get("status") or "").lower() in {"queued", "running", "paused"}),
+            (t for t in recent_tasks if str(t.get("status") or "").lower() in {"pending", "running", "paused"}),
             None,
         )
         if active_task is not None:

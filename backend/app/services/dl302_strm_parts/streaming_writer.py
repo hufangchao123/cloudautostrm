@@ -301,22 +301,17 @@ def iter_strm_entries(
                     )
                 )
 
-            for raw_full_path, raw_fid, raw_pick_code, raw_size in row_iter:
-                if strm._is_internal_legacy_casx_path(raw_full_path):
-                    continue
-                if not include_staging and strm.is_staging_path(raw_full_path):
-                    continue
-                full_path = strm._normalize_relative_media_path(raw_full_path)
-                relative_path = strm._to_relative_media_path(full_path, source.scan_base_path)
-                output_relative_path = strm._normalize_strm_output_relative_path(relative_path)
-                if not relative_path or not output_relative_path:
-                    continue
-                is_cas = full_path.lower().endswith(".cas")
-                if is_cas and not strm._is_cas_file_playable_locally(full_path, relative_path, cas_root_dir):
-                    skipped_unmanaged_cas += 1
-                    acc_skipped_cas += 1
-                    continue
-
+            def _emit_source_item(
+                full_path: str,
+                relative_path: str,
+                output_relative_path: str,
+                raw_fid: str | None,
+                raw_pick_code: str | None,
+                raw_size: int,
+                *,
+                is_cas: bool,
+            ) -> tuple[str, str] | None:
+                nonlocal acc_cached_count, collisions, acc_generated, candidate_count
                 if acc_seen_digests is not None:
                     fp_dig = _digest8(full_path)
                     if fp_dig not in acc_seen_digests:
@@ -333,7 +328,7 @@ def iter_strm_entries(
                     if seen_global_digests is not None:
                         k_dig = _digest16(output_key)
                         if k_dig in seen_global_digests:
-                            continue
+                            return None
                         seen_global_digests.add(k_dig)
                     url_path = full_path if source.use_full_path_for_url else relative_path
                     strm_url = strm._append_dl2_url_token(strm.render_auto_strm_url(prefix_url, url_path), url_token)
@@ -350,7 +345,7 @@ def iter_strm_entries(
                                     plan.drive_type,
                                     scoped_rel,
                                 )
-                                continue
+                                return None
                             seen_global_digests.add(k_dig)
                     else:
                         output_key = strm._join_relative_output(plan.account_dir, scoped_rel)
@@ -378,7 +373,62 @@ def iter_strm_entries(
 
                 acc_generated += 1
                 candidate_count += 1
-                yield output_key, strm_url
+                return output_key, strm_url
+
+            cas_pending: list[tuple[str, str, str, str | None, str | None, int]] = []
+
+            def _flush_cas_pending():
+                nonlocal skipped_unmanaged_cas, acc_skipped_cas
+                if not cas_pending:
+                    return
+                playable_map = strm._are_cas_files_playable_locally_batch(
+                    [(it[0], it[1]) for it in cas_pending],
+                    cas_root_dir=cas_root_dir,
+                )
+                batch_items = list(cas_pending)
+                cas_pending.clear()
+                for c_fp, c_rel, c_out_rel, c_fid, c_pc, c_sz in batch_items:
+                    if not playable_map.get((c_fp, c_rel), False):
+                        skipped_unmanaged_cas += 1
+                        acc_skipped_cas += 1
+                        continue
+                    emitted = _emit_source_item(c_fp, c_rel, c_out_rel, c_fid, c_pc, c_sz, is_cas=True)
+                    if emitted is not None:
+                        yield emitted
+
+            for raw_full_path, raw_fid, raw_pick_code, raw_size in row_iter:
+                if strm._is_internal_legacy_casx_path(raw_full_path):
+                    continue
+                if not include_staging and strm.is_staging_path(raw_full_path):
+                    continue
+                full_path = strm._normalize_relative_media_path(raw_full_path)
+                relative_path = strm._to_relative_media_path(full_path, source.scan_base_path)
+                output_relative_path = strm._normalize_strm_output_relative_path(relative_path)
+                if not relative_path or not output_relative_path:
+                    continue
+                is_cas = full_path.lower().endswith(".cas")
+                if is_cas:
+                    cas_pending.append(
+                        (full_path, relative_path, output_relative_path, raw_fid, raw_pick_code, raw_size)
+                    )
+                    if len(cas_pending) >= 250:
+                        yield from _flush_cas_pending()
+                    continue
+                if cas_pending:
+                    yield from _flush_cas_pending()
+                emitted = _emit_source_item(
+                    full_path,
+                    relative_path,
+                    output_relative_path,
+                    raw_fid,
+                    raw_pick_code,
+                    raw_size,
+                    is_cas=False,
+                )
+                if emitted is not None:
+                    yield emitted
+            if cas_pending:
+                yield from _flush_cas_pending()
 
         warn: str | None = None
         if acc_cached_count == 0 and since is None:
@@ -433,6 +483,37 @@ def collect_strm_safe_keys(
         if eff_mode == "independent" and not plan.drive_route:
             continue
         for source in plan.sources:
+            cas_pending: list[tuple[str, str, str]] = []
+
+            def _record_safe_key(output_rel: str) -> None:
+                strm_rel = strm._media_path_to_strm_relative_path(output_rel)
+                scoped_rel = strm._join_relative_output(plan.output_subdir, strm_rel) if plan.output_subdir else strm_rel
+                if eff_mode == "independent" and layout != "flat":
+                    output_key = strm._join_relative_output(plan.account_dir, scoped_rel)
+                else:
+                    output_key = scoped_rel
+                raw_parts = PurePosixPath(str(output_key).replace("\\", "/")).parts
+                if ".." in raw_parts:
+                    return
+                clean_parts = [p for p in raw_parts if p not in ("", "/", ".", "..")]
+                if not clean_parts:
+                    return
+                safe_parts = strm._safe_strm_path_parts(clean_parts)
+                keys.add("/".join(safe_parts))
+
+            def _flush_safe_cas_pending() -> None:
+                if not cas_pending:
+                    return
+                playable_map = strm._are_cas_files_playable_locally_batch(
+                    [(it[0], it[1]) for it in cas_pending],
+                    cas_root_dir=cas_root_dir,
+                )
+                batch_items = list(cas_pending)
+                cas_pending.clear()
+                for c_fp, c_rel, c_out_rel in batch_items:
+                    if playable_map.get((c_fp, c_rel), False):
+                        _record_safe_key(c_out_rel)
+
             for raw_full_path in strm.iter_cached_media_items_batched(
                 db,
                 plan.account_id,
@@ -449,24 +530,16 @@ def collect_strm_safe_keys(
                 output_relative_path = strm._normalize_strm_output_relative_path(relative_path)
                 if not relative_path or not output_relative_path:
                     continue
-                if full_path.lower().endswith(".cas") and not strm._is_cas_file_playable_locally(
-                    full_path, relative_path, cas_root_dir
-                ):
+                if full_path.lower().endswith(".cas"):
+                    cas_pending.append((full_path, relative_path, output_relative_path))
+                    if len(cas_pending) >= 250:
+                        _flush_safe_cas_pending()
                     continue
-                strm_rel = strm._media_path_to_strm_relative_path(output_relative_path)
-                scoped_rel = strm._join_relative_output(plan.output_subdir, strm_rel) if plan.output_subdir else strm_rel
-                if eff_mode == "independent" and layout != "flat":
-                    output_key = strm._join_relative_output(plan.account_dir, scoped_rel)
-                else:
-                    output_key = scoped_rel
-                raw_parts = PurePosixPath(str(output_key).replace("\\", "/")).parts
-                if ".." in raw_parts:
-                    continue
-                clean_parts = [p for p in raw_parts if p not in ("", "/", ".", "..")]
-                if not clean_parts:
-                    continue
-                safe_parts = strm._safe_strm_path_parts(clean_parts)
-                keys.add("/".join(safe_parts))
+                if cas_pending:
+                    _flush_safe_cas_pending()
+                _record_safe_key(output_relative_path)
+            if cas_pending:
+                _flush_safe_cas_pending()
     return keys
 
 

@@ -3351,6 +3351,15 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                         continue
                     if fid_key:
                         seen_fids.add(fid_key)
+                    content_hash = ""
+                    if not is_dir:
+                        hash_alg = str(item.get("contentHashAlgorithm") or "").strip().upper()
+                        if not hash_alg or hash_alg == "SHA256":
+                            content_hash = str(
+                                item.get("contentHash") or item.get("content_hash") or item.get("sha256") or ""
+                            ).strip().lower()
+                        elif item.get("sha256"):
+                            content_hash = str(item.get("sha256") or "").strip().lower()
                     items.append(
                         {
                             "fid": fid_key,
@@ -3358,6 +3367,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                             "dir": is_dir,
                             "size": size,
                             "updated_at": self._parse_timestamp(item.get("updatedAt") or item.get("updateTime")),
+                            "content_hash": content_hash,
                             "share_fid_token": "",
                         }
                     )
@@ -3521,7 +3531,12 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             raise RuntimeError(f"路径不存在：{normalized}")
         fid = str(target_item["fid"])
         url = self.get_download_url_by_fid(fid, user_agent=user_agent)
-        return {"fid": fid, "url": url, "file_name": str(target_item.get("file_name") or "")}
+        return {
+            "fid": fid,
+            "url": url,
+            "file_name": str(target_item.get("file_name") or ""),
+            "size": int(target_item.get("size") or 0),
+        }
 
     def save_file(
         self,

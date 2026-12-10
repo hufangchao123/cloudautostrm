@@ -1404,7 +1404,7 @@ export interface paths {
         put?: never;
         /**
          * Post Dl302 Cas Assets Cleanup
-         * @description 预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单。
+         * @description 预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单（可选同步回收远端孤儿副本）。
          */
         post: operations["post_dl302_cas_assets_cleanup_api_dl302_cas_assets_cleanup_post"];
         delete?: never;
@@ -10737,6 +10737,11 @@ export interface components {
              * @default true
              */
             dry_run: boolean;
+            /**
+             * Include Remote Replicas
+             * @default false
+             */
+            include_remote_replicas: boolean;
         };
         /** DL302CasGenerateIn */
         DL302CasGenerateIn: {
@@ -11874,6 +11879,16 @@ export interface components {
              * @default true
              */
             supports_cas: boolean;
+            /**
+             * Supports Cas Source
+             * @default false
+             */
+            supports_cas_source: boolean;
+            /**
+             * Supports Cas Target
+             * @default false
+             */
+            supports_cas_target: boolean;
             /** Unsupported Reason */
             unsupported_reason?: string | null;
             /** Username */

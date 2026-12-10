@@ -158,7 +158,7 @@ def _invoke_targeted_scan_worker(
     allow_static_path_rescan: bool,
     include_static_base: bool,
     *,
-    include_cas_root_dir: bool = True,
+    include_cas_root_dir: bool = False,
     status_kind: str = "",
     job_ctx: Any = None,
     force_empty_overwrite: bool = False,
@@ -217,7 +217,7 @@ def _drain_pending_targeted_scan(account_id: int) -> bool:
     job_recursive = bool(next_job.get("recursive_savepath"))
     job_allow_static = bool(next_job.get("allow_static_path_rescan"))
     job_include_static = bool(next_job.get("include_static_base"))
-    job_include_cas = bool(next_job.get("include_cas_root_dir", True))
+    job_include_cas = bool(next_job.get("include_cas_root_dir", False))
     job_status_kind = str(next_job.get("status_kind") or refresh_status.KIND_TARGETED)
     job_force_empty = bool(next_job.get("force_empty_overwrite", False))
     refresh_status.mark_queued(
@@ -793,6 +793,7 @@ def trigger_drive_account_lsdir_targeted_scan(
     recursive_savepath: bool = False,
     allow_static_path_rescan: bool = False,
     include_static_base: bool = False,
+    include_cas_root_dir: bool = False,
     force_empty_overwrite: bool = False,
 ) -> bool:
     account_key = int(account_id)
@@ -826,6 +827,8 @@ def trigger_drive_account_lsdir_targeted_scan(
                     existing_match["allow_static_path_rescan"] = True
                 if bool(include_static_base):
                     existing_match["include_static_base"] = True
+                if bool(include_cas_root_dir):
+                    existing_match["include_cas_root_dir"] = True
             elif len(queue_list) < 16:
                 queue_list.append(
                     {
@@ -835,7 +838,7 @@ def trigger_drive_account_lsdir_targeted_scan(
                         "recursive_savepath": bool(recursive_savepath),
                         "allow_static_path_rescan": bool(allow_static_path_rescan),
                         "include_static_base": bool(include_static_base),
-                        "include_cas_root_dir": True,
+                        "include_cas_root_dir": bool(include_cas_root_dir),
                         "status_kind": refresh_status.KIND_TARGETED,
                         "force_empty_overwrite": bool(force_empty_overwrite),
                     }
@@ -868,7 +871,7 @@ def trigger_drive_account_lsdir_targeted_scan(
             bool(recursive_savepath),
             bool(allow_static_path_rescan),
             bool(include_static_base),
-            include_cas_root_dir=True,
+            include_cas_root_dir=bool(include_cas_root_dir),
             status_kind=refresh_status.KIND_TARGETED,
             job_ctx=ctx,
             force_empty_overwrite=bool(force_empty_overwrite),
@@ -1078,7 +1081,7 @@ def refresh_drive_account_lsdir_paths(
     wait_if_busy: bool = False,
     max_wait_seconds: float = 30.0,
     progress_hook=None,
-    include_cas_root_dir: bool = True,
+    include_cas_root_dir: bool = False,
     allow_static_path_rescan: bool = False,
     include_static_base: bool = False,
     status_kind: str = "",
@@ -1775,7 +1778,7 @@ def _scan_drive_account_targeted_worker(
     allow_static_path_rescan: bool,
     include_static_base: bool,
     *,
-    include_cas_root_dir: bool = True,
+    include_cas_root_dir: bool = False,
     status_kind: str = "",
     job_ctx: Any = None,
     force_empty_overwrite: bool = False,

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import logging
-import sqlite3
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 
-from sqlalchemy import select, text
+from sqlalchemy import or_, select
 
 from app.core.errors import ApiError, bad_request, not_found
 from app.core.settings import settings
@@ -85,7 +84,7 @@ def _require_native_cas_enabled(action: str) -> None:
         code="DL302_RPC_UNAVAILABLE",
         message=f"内置纯 Python CAS 引擎已禁用，无法执行{action}（Go dl302 gRPC 引擎已于 v2.33.0 移除）",
         http_status=503,
-        detail="请确保 NATIVE_CAS_ENABLED=1（默认开启）",
+        detail="请确保 CAS_BACKEND=native（默认开启）",
     )
 
 
@@ -120,6 +119,10 @@ _CAS_VIDEO_EXTS = frozenset(
 )
 
 
+def _escape_like_pattern(value: str) -> str:
+    return str(value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def collect_cas_target_files(
     db,
     *,
@@ -128,42 +131,85 @@ def collect_cas_target_files(
     dir_paths: list[str] | None = None,
     file_paths: list[str] | None = None,
 ) -> list[dict[str, object]]:
-    """纯 Shell DB 辅助：从本地 lsdir 缓存筛选待检查的视频候选文件（供 CAS 自动化使用）。"""
-    rows = db.execute(
-        select(DriveAccountLsdirCache)
-        .where(
-            DriveAccountLsdirCache.account_id == int(account_id),
-            DriveAccountLsdirCache.is_dir.is_(False),
-        )
-        .order_by(DriveAccountLsdirCache.full_path.asc())
-    ).scalars().all()
-
+    """纯 Shell DB 辅助：从本地 lsdir 缓存筛选待检查的视频候选文件（供 CAS 自动化使用，游标分页防大表 OOM）。"""
     norm_bases = ["/" + str(b or "").strip().strip("/") for b in base_paths if str(b or "").strip()]
     norm_dirs = ["/" + str(d or "").strip().strip("/") for d in (dir_paths or []) if str(d or "").strip()]
     norm_files = {"/" + str(f or "").strip().strip("/") for f in (file_paths or []) if str(f or "").strip()}
     is_delta = bool(norm_dirs or norm_files)
 
+    base_clauses: list[object] = []
+    if norm_bases and "/" not in norm_bases:
+        for b in norm_bases:
+            esc = _escape_like_pattern(b)
+            base_clauses.append(
+                (DriveAccountLsdirCache.full_path == b)
+                | (DriveAccountLsdirCache.full_path.like(f"{esc}/%", escape="\\"))
+            )
+
+    delta_clauses: list[object] = []
+    if is_delta and "/" not in norm_dirs:
+        if norm_files and len(norm_files) <= 500:
+            delta_clauses.append(DriveAccountLsdirCache.full_path.in_(list(norm_files)))
+        if norm_dirs and len(norm_dirs) <= 100:
+            for d in norm_dirs:
+                esc_d = _escape_like_pattern(d)
+                delta_clauses.append(
+                    (DriveAccountLsdirCache.full_path == d)
+                    | (DriveAccountLsdirCache.full_path.like(f"{esc_d}/%", escape="\\"))
+                )
+        if (norm_files and len(norm_files) > 500) or (norm_dirs and len(norm_dirs) > 100):
+            delta_clauses = []
+
     out: list[dict[str, object]] = []
-    for row in rows:
-        fp = "/" + str(row.full_path or "").strip().strip("/")
-        suffix = PurePosixPath(fp).suffix.lower()
-        if suffix not in _CAS_VIDEO_EXTS:
-            continue
-        if norm_bases and not any(b == "/" or fp == b or fp.startswith(b + "/") for b in norm_bases):
-            continue
-        if is_delta:
-            matched_file = fp in norm_files
-            matched_dir = any(fp == d or fp.startswith(d + "/") for d in norm_dirs)
-            if not (matched_file or matched_dir):
-                continue
-        out.append(
-            {
-                "file_id": str(row.fid or ""),
-                "file_path": fp,
-                "name": str(row.name or PurePosixPath(fp).name),
-                "size": int(row.size or 0),
-            }
+    last_id = 0
+    batch_size = 2000
+    while True:
+        stmt = (
+            select(
+                DriveAccountLsdirCache.id,
+                DriveAccountLsdirCache.full_path,
+                DriveAccountLsdirCache.fid,
+                DriveAccountLsdirCache.name,
+                DriveAccountLsdirCache.size,
+            )
+            .where(
+                DriveAccountLsdirCache.account_id == int(account_id),
+                DriveAccountLsdirCache.is_dir.is_(False),
+                DriveAccountLsdirCache.id > last_id,
+            )
         )
+        if base_clauses:
+            stmt = stmt.where(or_(*base_clauses))
+        if delta_clauses:
+            stmt = stmt.where(or_(*delta_clauses))
+        stmt = stmt.order_by(DriveAccountLsdirCache.id.asc()).limit(batch_size)
+        rows = db.execute(stmt).all()
+        if not rows:
+            break
+        for row_id, raw_fp, raw_fid, raw_name, raw_size in rows:
+            last_id = int(row_id or 0)
+            fp = "/" + str(raw_fp or "").strip().strip("/")
+            suffix = PurePosixPath(fp).suffix.lower()
+            if suffix not in _CAS_VIDEO_EXTS:
+                continue
+            if norm_bases and not any(b == "/" or fp == b or fp.startswith(b + "/") for b in norm_bases):
+                continue
+            if is_delta:
+                matched_file = fp in norm_files
+                matched_dir = any(d == "/" or fp == d or fp.startswith(d + "/") for d in norm_dirs)
+                if not (matched_file or matched_dir):
+                    continue
+            out.append(
+                {
+                    "file_id": str(raw_fid or ""),
+                    "file_path": fp,
+                    "name": str(raw_name or PurePosixPath(fp).name),
+                    "size": int(raw_size or 0),
+                }
+            )
+        if len(rows) < batch_size:
+            break
+    out.sort(key=lambda item: str(item["file_path"]))
     return out
 
 
@@ -783,9 +829,12 @@ def _is_terminal_cas_status(status: object) -> bool:
 
 
 def _normalize_purge_statuses(statuses: list[str] | None) -> list[str]:
-    raw_list = [str(s or "").strip().lower() for s in (statuses or list(_DEFAULT_PURGE_STATUSES)) if str(s or "").strip()]
-    if not raw_list:
+    if statuses is None:
         raw_list = list(_DEFAULT_PURGE_STATUSES)
+    else:
+        raw_list = [str(s or "").strip().lower() for s in statuses if str(s or "").strip()]
+        if not raw_list:
+            return []
     out: list[str] = []
     for st in raw_list:
         if not _is_terminal_cas_status(st):
@@ -807,21 +856,8 @@ def _normalize_purge_statuses(statuses: list[str] | None) -> list[str]:
     return out
 
 
-def _resolve_dl302_sqlite_path() -> Path:
-    override = str(getattr(settings, "dl302_db_path", "") or "").strip()
-    if override:
-        return Path(override)
-    data_candidate = Path(settings.resolved_app_data_dir) / "dl302.db"
-    if data_candidate.exists():
-        return data_candidate
-    sqlite_sibling = Path(settings.resolved_sqlite_path).parent / "dl302.db"
-    if sqlite_sibling.exists():
-        return sqlite_sibling
-    return data_candidate
-
-
 def _live_cas_task_status(task_id: str) -> str | None:
-    """尽力向 dl302 gRPC 查一次实时状态，防止误删内存仍在跑但 DB 尚未落盘的任务。"""
+    """尽力向 Core RPC 查一次实时状态（兼容历史单测钩子）。"""
     try:
         info = get_dl302_cas_task(task_id)
         st = str(info.get("status") or "").strip().lower()
@@ -829,185 +865,56 @@ def _live_cas_task_status(task_id: str) -> str | None:
     except ApiError as exc:
         if exc.code == "DL302_CAS_TASK_NOT_FOUND":
             return None
-        logger.debug("dl302 gRPC 查询实时状态失败，回退任务存储库校验 task_id=%s err=%s", task_id, exc.code)
+        logger.debug("CAS RPC 查询实时状态失败 task_id=%s err=%s", task_id, exc.code)
         return None
     except Exception as exc:
-        logger.debug("dl302 gRPC 不可用，回退任务存储库校验 task_id=%s err=%s", task_id, exc)
+        logger.debug("CAS RPC 查询实时状态异常 task_id=%s err=%s", task_id, exc)
         return None
-
-
-def _delete_tasks_in_mysql(
-    db,
-    *,
-    task_id: str | None = None,
-    drive_type: str | None = None,
-    account: str | None = None,
-    statuses: list[str] | None = None,
-) -> tuple[int, int, list[str], dict[str, str]]:
-    where: list[str] = []
-    params: dict[str, object] = {}
-    if task_id is not None:
-        where.append("task_id = :task_id")
-        params["task_id"] = task_id
-    if drive_type:
-        where.append("drive_type = :drive_type")
-        params["drive_type"] = drive_type
-    if account:
-        where.append("account = :account")
-        params["account"] = account
-    if statuses:
-        placeholders = ", ".join(f":st_{i}" for i in range(len(statuses)))
-        where.append(f"LOWER(status) IN ({placeholders})")
-        for i, st in enumerate(statuses):
-            params[f"st_{i}"] = st
-    clause = " AND ".join(where) if where else "1=1"
-    rows = db.execute(text(f"SELECT task_id, status FROM dl302_cas_tasks WHERE {clause}"), params).fetchall()
-    status_map = {str(r[0]): str(r[1] or "").strip().lower() for r in rows if r and r[0]}
-    if task_id is not None:
-        if not status_map:
-            raise not_found("DL302_CAS_TASK_NOT_FOUND", "CAS 任务不存在")
-        st = status_map[task_id]
-        if not _is_terminal_cas_status(st):
-            raise bad_request(
-                "DL302_CAS_TASK_NOT_TERMINAL",
-                f"CAS 任务当前状态为「{st}」，仅允许清理终态任务，请先取消",
-            )
-    target_ids = [tid for tid, st in status_map.items() if _is_terminal_cas_status(st)]
-    if not target_ids:
-        return 0, 0, [], status_map
-    id_placeholders = ", ".join(f":id_{i}" for i in range(len(target_ids)))
-    id_params = {f"id_{i}": tid for i, tid in enumerate(target_ids)}
-    res_items = db.execute(text(f"DELETE FROM dl302_cas_task_items WHERE task_id IN ({id_placeholders})"), id_params)
-    res_tasks = db.execute(text(f"DELETE FROM dl302_cas_tasks WHERE task_id IN ({id_placeholders})"), id_params)
-    db.commit()
-    return int(res_tasks.rowcount or 0), int(res_items.rowcount or 0), target_ids, status_map
-
-
-def _delete_tasks_in_sqlite(
-    *,
-    task_id: str | None = None,
-    drive_type: str | None = None,
-    account: str | None = None,
-    statuses: list[str] | None = None,
-) -> tuple[int, int, list[str], dict[str, str]]:
-    db_path = _resolve_dl302_sqlite_path()
-    if not db_path.exists():
-        if task_id is not None:
-            raise not_found("DL302_CAS_TASK_NOT_FOUND", "CAS 任务不存在")
-        return 0, 0, [], {}
-    try:
-        conn = sqlite3.connect(str(db_path), timeout=10.0)
-    except Exception as exc:
-        raise ApiError(
-            code="DL302_CAS_STORE_UNAVAILABLE",
-            message=f"无法打开 dl302 任务存储库：{exc}",
-            http_status=503,
-        ) from exc
-    try:
-        cur = conn.cursor()
-        tables = {
-            str(r[0])
-            for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if "dl302_cas_tasks" not in tables:
-            if task_id is not None:
-                raise not_found("DL302_CAS_TASK_NOT_FOUND", "CAS 任务不存在")
-            return 0, 0, [], {}
-
-        where: list[str] = []
-        args: list[object] = []
-        if task_id is not None:
-            where.append("task_id = ?")
-            args.append(task_id)
-        if drive_type:
-            where.append("drive_type = ?")
-            args.append(drive_type)
-        if account:
-            where.append("account = ?")
-            args.append(account)
-        if statuses:
-            placeholders = ", ".join("?" for _ in statuses)
-            where.append(f"LOWER(status) IN ({placeholders})")
-            args.extend(statuses)
-        clause = " AND ".join(where) if where else "1=1"
-        rows = cur.execute(f"SELECT task_id, status FROM dl302_cas_tasks WHERE {clause}", args).fetchall()
-        status_map = {str(r[0]): str(r[1] or "").strip().lower() for r in rows if r and r[0]}
-        if task_id is not None:
-            if not status_map:
-                raise not_found("DL302_CAS_TASK_NOT_FOUND", "CAS 任务不存在")
-            st = status_map[task_id]
-            if not _is_terminal_cas_status(st):
-                raise bad_request(
-                    "DL302_CAS_TASK_NOT_TERMINAL",
-                    f"CAS 任务当前状态为「{st}」，仅允许清理终态任务，请先取消",
-                )
-        target_ids = [tid for tid, st in status_map.items() if _is_terminal_cas_status(st)]
-        if not target_ids:
-            return 0, 0, [], status_map
-        placeholders = ", ".join("?" for _ in target_ids)
-        deleted_items = 0
-        if "dl302_cas_task_items" in tables:
-            cur.execute(f"DELETE FROM dl302_cas_task_items WHERE task_id IN ({placeholders})", target_ids)
-            deleted_items = max(0, int(cur.rowcount or 0))
-        cur.execute(f"DELETE FROM dl302_cas_tasks WHERE task_id IN ({placeholders})", target_ids)
-        deleted_tasks = max(0, int(cur.rowcount or 0))
-        conn.commit()
-        return deleted_tasks, deleted_items, target_ids, status_map
-    finally:
-        conn.close()
 
 
 def delete_dl302_cas_task(task_id: str, db=None) -> dict[str, object]:
-    """清理单条终态 CAS 任务及其明细（仅允许 success/failed/cancelled；running 需先 cancel）。"""
+    """清理单条终态 CAS 任务及其明细（仅允许 success/failed/cancelled；经 Core RPC 统一操作）。"""
+    _ = db
     clean_id = str(task_id or "").strip()
     if not clean_id:
         raise bad_request("DL302_CAS_INVALID_ARGUMENT", "task_id 不能为空")
 
-    live_status = _live_cas_task_status(clean_id)
-    if live_status is not None and not _is_terminal_cas_status(live_status):
-        raise bad_request(
-            "DL302_CAS_TASK_NOT_TERMINAL",
-            f"CAS 任务当前状态为「{live_status}」，仅允许清理终态任务，请先取消",
-        )
-
-    # P2-2 (M-23): native_cas 始终将任务明细持久化于 data/dl302.db（SQLite），即便主库为 MySQL 也必须清理 dl302.db
-    deleted_tasks, deleted_items, _ids, status_map = _delete_tasks_in_sqlite(task_id=clean_id)
-
-    return {
-        "ok": True,
-        "task_id": clean_id,
-        "status": status_map.get(clean_id, live_status or ""),
-        "deleted_tasks": deleted_tasks,
-        "deleted_items": deleted_items,
-    }
+    _ensure_cas_available_for_action("CAS 任务删除")
+    return core_client.delete_cas_task(clean_id)
 
 
 def purge_dl302_cas_tasks(
-    db,
+    db=None,
     *,
     account_id: int | None = None,
     statuses: list[str] | None = None,
 ) -> dict[str, object]:
-    """批量清理指定账号（或全部账号）的终态 CAS 任务（默认仅清理 failed）。"""
+    """批量清理指定账号（或全部账号）的终态 CAS 任务（默认仅清理终态，经 Core RPC 统一操作）。"""
+    _ensure_cas_available_for_action("CAS 任务批量清理")
     normalized_statuses = _normalize_purge_statuses(statuses)
+    if statuses is not None and not normalized_statuses:
+        return {
+            "ok": True,
+            "deleted_tasks": 0,
+            "deleted_items": 0,
+            "task_ids": [],
+            "statuses": [],
+        }
     drive_type: str | None = None
     account_name: str | None = None
     if account_id is not None:
-        account = _resolve_account(int(account_id), db)
+        if db is not None:
+            account = _resolve_account(int(account_id), db)
+        else:
+            from app.db.session import session_scope
+
+            with session_scope(auto_commit=False) as short_db:
+                account = _resolve_account(int(account_id), short_db)
         drive_type = str(getattr(account, "drive_type", "") or "").strip() or None
         account_name = str(getattr(account, "name", "") or "").strip() or None
 
-    # P2-2 (M-23): native_cas 始终落盘于 data/dl302.db，MySQL 主库下同样直接清理 dl302.db 避免查无此表报错
-    deleted_tasks, deleted_items, deleted_ids, _ = _delete_tasks_in_sqlite(
+    return core_client.purge_cas_tasks(
         drive_type=drive_type,
         account=account_name,
         statuses=normalized_statuses,
     )
-
-    return {
-        "ok": True,
-        "deleted_tasks": deleted_tasks,
-        "deleted_items": deleted_items,
-        "task_ids": deleted_ids,
-        "statuses": normalized_statuses,
-    }

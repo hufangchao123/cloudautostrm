@@ -52,8 +52,15 @@ class Emby:
             resp = requests.request(method, f"{base}{clean_sub}", timeout=timeout, **kwargs)
         return resp
 
+    def _auth_headers(self) -> dict[str, str]:
+        tok = str(getattr(self, "token", "") or "").strip()
+        return {
+            "X-Emby-Token": tok,
+            "Authorization": f'MediaBrowser Token="{tok}"',
+        }
+
     def get_info(self):
-        headers = {"X-Emby-Token": self.token}
+        headers = self._auth_headers()
         querystring = {}
         try:
             response = self._emby_request("GET", "/System/Info", headers=headers, params=querystring, timeout=15)
@@ -70,7 +77,7 @@ class Emby:
     def refresh(self, emby_id):
         if not emby_id:
             return False
-        headers = {"X-Emby-Token": self.token}
+        headers = self._auth_headers()
         querystring = {
             "Recursive": "true",
             "MetadataRefreshMode": "FullRefresh",
@@ -93,7 +100,7 @@ class Emby:
     def search(self, media_name):
         if not media_name:
             return ""
-        headers = {"X-Emby-Token": self.token}
+        headers = self._auth_headers()
         querystring = {
             "IncludeItemTypes": "Series",
             "StartIndex": 0,

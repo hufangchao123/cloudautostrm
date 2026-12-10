@@ -171,3 +171,14 @@ class StartupSequencer:
 
 
 startup_sequencer = StartupSequencer()
+
+
+def reconcile_zombie_cas_tasks_wave0() -> dict[str, Any]:
+    """Wave 0 启动自愈：清理 dl302.db 残留的 pending/running 僵尸 CAS 任务（external 不可达时静默跳过）。"""
+    from app.services import core_client
+
+    try:
+        return core_client.reconcile_zombie_cas_tasks_on_startup()
+    except Exception as exc:
+        logger.warning("Wave 0 CAS 僵尸任务自愈异常: %s", exc)
+        return {"ok": False, "error": str(exc)[:140]}

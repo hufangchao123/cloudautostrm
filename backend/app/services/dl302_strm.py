@@ -715,6 +715,41 @@ def _is_cas_file_playable_locally(full_path: str, relative_path: str, cas_root_d
     return False
 
 
+_ORIG_IS_CAS_FILE_PLAYABLE_LOCALLY = _is_cas_file_playable_locally
+
+
+def _are_cas_files_playable_locally_batch(
+    entries: Iterable[tuple[str, str]],
+    cas_root_dir: str,
+) -> dict[tuple[str, str], bool]:
+    """批量检查 .cas 文件列表在本地 cas_store 中是否已存在有效多源清单（每批 <=500 路径，消除 N+1 RPC）。"""
+    pairs = [(str(fp or ""), str(rp or "")) for fp, rp in entries]
+    if not pairs:
+        return {}
+    if _is_cas_file_playable_locally is not _ORIG_IS_CAS_FILE_PLAYABLE_LOCALLY:
+        return {pair: bool(_is_cas_file_playable_locally(pair[0], pair[1], cas_root_dir)) for pair in pairs}
+
+    from app.services import core_client
+
+    cand_paths: list[str] = []
+    seen_cands: set[str] = set()
+    for fp, rp in pairs:
+        for cand in (rp, fp):
+            c = cand.strip().lstrip("/")
+            if c and c not in seen_cands:
+                seen_cands.add(c)
+                cand_paths.append(c)
+    if not cand_paths:
+        return {pair: False for pair in pairs}
+    exists_map = core_client.has_playable_cas_manifests_batch(cand_paths, cas_root_dir=cas_root_dir)
+    out: dict[tuple[str, str], bool] = {}
+    for fp, rp in pairs:
+        c_rp = rp.strip().lstrip("/")
+        c_fp = fp.strip().lstrip("/")
+        out[(fp, rp)] = bool((c_rp and exists_map.get(c_rp)) or (c_fp and exists_map.get(c_fp)))
+    return out
+
+
 def build_auto_strm_tree(
     db: Session,
     accounts: list[DriveAccount],

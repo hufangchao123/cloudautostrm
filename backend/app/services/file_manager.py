@@ -1643,6 +1643,9 @@ def rename_in_storage(
             new_path=new_path,
             new_name=clean_name,
         )
+        from app.services import core_client
+
+        core_client.mark_media_replicas_orphaned(db, account_id=acc_id, rel_paths=[norm])
         pending_sync = {
             "storage_kind": "cloud",
             "account_id": acc_id,
@@ -1662,6 +1665,15 @@ def rename_in_storage(
         write_through_done=True,
         invalidate_adapter_cache=True,
         source="file_manager:rename",
+    )
+    core_client.run_after_commit(
+        db,
+        lambda aid=acc_id, old_p=norm, new_p=new_path: core_client.notify_cas_source_lifecycle_change(
+            event="rename",
+            account_id=aid,
+            rel_paths=[old_p],
+            new_rel_path=new_p,
+        ),
     )
     out: dict[str, Any] = {"ok": True, "path": new_path}
     if defer_media_sync:
@@ -1895,7 +1907,10 @@ def execute_storage_delete(
                     if str(it.get("path") or "").strip()
                 ]
                 if succeeded_paths:
+                    from app.services import core_client
+
                     cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=succeeded_paths)
+                    core_client.mark_media_replicas_orphaned(db, account_id=acc_id, rel_paths=succeeded_paths)
                 acc_row = db.get(DriveAccount, acc_id) if succeeded_paths else None
                 if succeeded_paths and acc_row is not None:
                     # v2.55.0: 全网盘站内删除 0 秒 O(1) 联动清理本地 .strm、伴随元数据、单版本空作品文件夹并局部刷新 Emby
@@ -1923,6 +1938,7 @@ def execute_storage_delete(
                     removed_dirs.extend(list(inc_res.get("removed_dirs") or []))
                     media_refresh_triggered = media_refresh_triggered or bool(inc_res.get("media_refresh_triggered"))
                 if succeeded_paths and acc_row is not None:
+                    from app.services import core_client
                     from app.services.cache_freshness_coordinator import notify_mutation
 
                     parent_dirs = [p.rsplit("/", 1)[0] or "/" for p in succeeded_paths]
@@ -1933,6 +1949,15 @@ def execute_storage_delete(
                             invalidate_adapter_cache=True,
                             source=f"file_manager:delete_{mode}",
                         )
+                    _cas_del_paths = list(succeeded_paths)
+                    core_client.run_after_commit(
+                        db,
+                        lambda aid=acc_id, paths_copy=_cas_del_paths: core_client.notify_cas_source_lifecycle_change(
+                            event="delete",
+                            account_id=aid,
+                            rel_paths=paths_copy,
+                        ),
+                    )
     elif src["storage_kind"] == "cloud" and src.get("account_id"):
         # record_only 在文件管理里等价于仅清过期缓存
         paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]

@@ -358,7 +358,7 @@ const cronExamples = [
       <div>
         <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖 3 分钟开播指南、纯 Python 自研 302/CAS/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手与排障速查（同步至 v2.57.0），点击标题旁 🔗 可复制直达链接
+          覆盖 3 分钟开播指南、纯 Python 自研 302/CAS 2.0/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手、全量备份恢复与排障速查（同步至 v2.62.0），点击标题旁 🔗 可复制直达链接
         </p>
       </div>
     </div>
@@ -978,9 +978,17 @@ const cronExamples = [
               </tbody>
             </table>
           </div>
-          <div class="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-            <strong class="text-emerald-700 dark:text-emerald-300">✨ 自研 Python CAS 秒传、只读试算与跨盘搬运：</strong>
-            内置纯 Python CAS 引擎支持 8 大源盘流式多哈希、7 盘零流量原生秒传（天翼 189 / 115 / 移动 139 / 123 / 夸克 / UC / 阿里云盘）、<strong>单文件只读秒传试算</strong>（不创建任何文件，严格区分真实命中 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_hit_drives</code> 与预检就绪 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_ready_drives</code>），以及跨账号严格 MD5 核验哈希复用。通过 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/cas/{path}</code> 播放 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车时自动按「真 302 优先 → 故障自动切换备源」调度；跨盘搬运（如天翼 ↔ 115、夸克 → 天翼）也会自动复用缓存优先秒传，并支持冲突跳过防重复副本与 <code class="rounded bg-[hsl(var(--muted))] px-1">switch_strm=false</code> 不扰动现有 STRM。
+          <div class="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2">
+            <div>
+              <strong class="text-emerald-700 dark:text-emerald-300">✨ CAS 2.0 纯 Python 原生秒传、各盘哈希矩阵与真实收益（v2.62.0）：</strong>
+              在环境变量配置 <code class="rounded bg-[hsl(var(--muted))] px-1">CAS_BACKEND=native</code> 即可启用纯 Python 原生 CAS 引擎，默认启用 <code class="rounded bg-[hsl(var(--muted))] px-1">fast_compute=true</code> 优先复用本地缓存与网盘自带哈希，支持 8 大源盘流式多哈希校验（HTTP 200 忽略 Range 自动熔断 + 字节截断校验防毒化）、7 盘原生秒传（天翼 189 / 115 / 移动 139 / 123 / 夸克 / UC / 阿里云盘）、<strong>单文件只读秒传试算</strong>（严格区分 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_hit_drives</code> 与 <code class="rounded bg-[hsl(var(--muted))] px-1">rapid_ready_drives</code>），以及按目标盘权威算法严格对齐的 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 去重（哈希或体积不匹配时严格拒绝穿透复用）。
+            </div>
+            <ul class="list-disc space-y-1 pl-5">
+              <li><strong class="text-[hsl(var(--foreground))]">各网盘原生哈希算法矩阵</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">123 / 189</code>＝MD5，<code class="rounded bg-[hsl(var(--muted))] px-1">quark / uc</code>＝MD5 + SHA1，<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>＝SHA1 + 前 128 KiB <code class="rounded bg-[hsl(var(--muted))] px-1">pre_sha1</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>＝SHA1 + 8B <code class="rounded bg-[hsl(var(--muted))] px-1">proof_code</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">139</code>＝SHA256（不同网盘秒传哈希体制不同，非同算法跨盘仍需单遍流式算哈希，不夸大跨异盘免算）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">实事求是 3 大真实收益</strong>：① 打通 <strong>123 ↔ 189 跨盘零流量 MD5 秒传</strong>；② 通过统一 <code class="rounded bg-[hsl(var(--muted))] px-1">media_replicas</code> 副本账本，为 <code class="rounded bg-[hsl(var(--muted))] px-1">v2.63.0</code> 同网盘多账号 0 流量秒传 JIT（如 <code class="rounded bg-[hsl(var(--muted))] px-1">123→123</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">139→139</code>）奠定底座；③ 为阿里云盘 / 139 / 189 解锁 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 权威去重与本地缓存命中免重算。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">生命周期联动与远端 <code class="rounded bg-[hsl(var(--muted))] px-1">/cas/</code> 孤儿清理</strong>：源视频删除、改名或追剧 4K 洗版替换旧文件时，自动把旧副本标为 <code class="rounded bg-[hsl(var(--muted))] px-1">orphaned</code> 并合并写 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车（不误删他号副本、不播回旧版），删号同步级联清理；在「CAS 多源灾备资产看板」清理孤儿时支持先 <code class="rounded bg-[hsl(var(--muted))] px-1">dry_run</code> 预览，并可按需勾选清理受管 <code class="rounded bg-[hsl(var(--muted))] px-1">cas_root_dir</code> 内的远端孤儿副本（自动阻断迅雷/光鸭物理强删）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">全量备份与恢复（<code class="rounded bg-[hsl(var(--muted))] px-1">dl302.db</code> + <code class="rounded bg-[hsl(var(--muted))] px-1">cas_store/*.cas</code>）</strong>：系统全量备份快照已自动一致性纳入 <code class="rounded bg-[hsl(var(--muted))] px-1">data/dl302.db</code>（CAS 任务与哈希缓存）与 <code class="rounded bg-[hsl(var(--muted))] px-1">data/cas_store/*.cas</code> 清单并校验 <code class="rounded bg-[hsl(var(--muted))] px-1">sha256</code>；在 <code class="rounded bg-[hsl(var(--muted))] px-1">full_database</code> 模式下恢复将原子还原上述数据并热刷新引擎缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">config_only</code> 模式保持不覆盖）。</li>
+            </ul>
           </div>
           <div class="mt-3 rounded-lg border border-sky-500/30 bg-sky-500/5 p-3.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-1.5">
             <div class="font-semibold text-sky-700 dark:text-sky-300">🤖 CAS 自动化增量任务（v2.45.0 · 默认关闭，按需开启）</div>
@@ -988,8 +996,8 @@ const cronExamples = [
             <ul class="list-disc space-y-1 pl-5">
               <li><strong class="text-[hsl(var(--foreground))]">模式 A · 入库事件防抖增量</strong>：追剧转存、监控整理或跨盘同步完成后，自动把新增视频路径投入 60 秒防抖队列合并去重，批量生成 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 备源；</li>
               <li><strong class="text-[hsl(var(--foreground))]">模式 B · 夜间低峰定时补漏</strong>：接入调度日历（默认每日 <code class="rounded bg-[hsl(var(--muted))] px-1">03:30</code>），自动巡检漏缺文件补齐秒传备源；</li>
-              <li><strong class="text-[hsl(var(--foreground))]">4 道防风控护栏</strong>：① <strong>仅零流量快算（默认开）</strong>：仅使用本地已缓存哈希，绝不发起大文件下载流；② <strong>单轮预算上限</strong>（默认 30 个文件 / 200 GB，超额顺延下一轮）；③ <strong>低峰时间窗</strong>（支持跨零点如 <code class="rounded bg-[hsl(var(--muted))] px-1">01:00–06:00</code>）；④ <strong>写入协调锁避让</strong>：正在整理/搬运的账号目录自动跳过不冲突；</li>
-              <li><strong class="text-[hsl(var(--foreground))]">外网 302 黄金搭配</strong>：把自动目标盘限定为 <strong>天翼 189 / 移动 139</strong>，夸克/UC 新剧入库后自动零流量秒传一份备源，外网播放通过 WebDAV 或 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> 反代即可自动升格真 302 直连，0 占家宽与 FRP 带宽。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">4 道防风控护栏</strong>：① <strong>仅零流量快算（默认开）</strong>：仅使用本地已缓存哈希或网盘同算法原生哈希，绝不发起大文件下载流；② <strong>单轮预算上限</strong>（默认 20 个文件 / 50 GB，超额顺延下一轮）；③ <strong>低峰时间窗</strong>（支持跨零点如 <code class="rounded bg-[hsl(var(--muted))] px-1">01:00–06:30</code>）；④ <strong>写入协调锁避让</strong>：正在整理/搬运的账号目录自动跳过不冲突；</li>
+              <li><strong class="text-[hsl(var(--foreground))]">外网 302 黄金搭配</strong>：把自动目标盘限定为 <strong>天翼 189 / 移动 139</strong>——123 ↔ 189 具备同算法 MD5 可直接零流量跨盘秒传；夸克 / UC / 115 等异算法源盘在命中本地哈希缓存或夜间低峰单遍流式算哈希后自动向 189 / 139 秒传备源，外网播放通过 WebDAV 或 <code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> 反代即可自动升格真 302 直连，0 占家宽与 FRP 带宽。</li>
             </ul>
           </div>
         </section>

@@ -34,6 +34,10 @@ export type DL302CASTaskItem = {
   /** dl302 casengine 的失败分类，用于展示友好的错误徽标（旧后端可能缺省） */
   error_class?: string
   rapid_drive_types: string
+  hashes?: Record<string, string> | null
+  rapid_hit_drives?: string[]
+  rapid_probed_drives?: string[]
+  rapid_results?: Record<string, unknown>[]
 }
 
 export type DL302SkippedAccount = {
@@ -60,6 +64,8 @@ export type DL302SupportedAccount = {
   credential_mode?: 'cookie' | 'tv_only' | 'missing' | string
   supports_302?: boolean
   supports_cas?: boolean
+  supports_cas_source?: boolean
+  supports_cas_target?: boolean
   dl2_weight?: number
   unsupported_reason?: string | null
   cas_task?: DL302CASTask | null

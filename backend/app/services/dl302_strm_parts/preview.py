@@ -1361,6 +1361,8 @@ def _resolve_single_planned_strm_url(
     layout = str(config.get("strm_layout") or "account")
     dl2_drives = fac._effective_dl2_strm_drives(config.get("dl2_strm_drives"))
 
+    matched_candidates: list[tuple[DriveAccount, Any, str, str, str | None, str | None, int, bool]] = []
+    cas_pairs_to_check: list[tuple[str, str]] = []
     for account in accounts:
         aid = int(account.id)
         cand_rows = rows_by_acc.get(aid)
@@ -1389,11 +1391,6 @@ def _resolve_single_planned_strm_url(
                 output_relative_path = fac._normalize_strm_output_relative_path(relative_path)
                 if not relative_path or not output_relative_path:
                     continue
-                is_cas = full_path.lower().endswith(".cas")
-                if is_cas and not fac._is_cas_file_playable_locally(
-                    full_path, relative_path, cas_root_dir
-                ):
-                    continue
                 strm_rel = fac._media_path_to_strm_relative_path(output_relative_path)
                 scoped_rel = fac._join_relative_output(output_subdir, strm_rel) if output_subdir else strm_rel
                 if effective_mode == "independent" and layout != "flat":
@@ -1402,33 +1399,48 @@ def _resolve_single_planned_strm_url(
                     output_key = scoped_rel
                 if output_key != clean_rel:
                     continue
-                url_path = full_path if source.use_full_path_for_url else relative_path
-                if effective_mode == "independent":
-                    planned = fac._append_dl2_url_token(
-                        fac.render_account_strm_url(
-                            effective_prefix,
-                            str(account.drive_type),
-                            str(account.name),
-                            url_path,
-                            dl2_drives=dl2_drives,
-                        ),
-                        url_token,
-                    )
-                    if embed_fid_anchor and not is_cas:
-                        planned = fac._append_strm_anchor_params(
-                            planned,
-                            drive_type=str(account.drive_type),
-                            fid=raw_fid,
-                            pick_code=raw_pc,
-                            account_id=aid,
-                            file_size=raw_size,
-                            url_token=url_token,
-                        )
-                    return planned
-                return fac._append_dl2_url_token(
-                    fac.render_auto_strm_url(effective_prefix, url_path),
-                    url_token,
+                is_cas = full_path.lower().endswith(".cas")
+                if is_cas:
+                    cas_pairs_to_check.append((full_path, relative_path))
+                matched_candidates.append(
+                    (account, source, full_path, relative_path, raw_fid, raw_pc, raw_size, is_cas)
                 )
+
+    playable_cas_map = (
+        fac._are_cas_files_playable_locally_batch(cas_pairs_to_check, cas_root_dir=cas_root_dir)
+        if cas_pairs_to_check
+        else {}
+    )
+    for account, source, full_path, relative_path, raw_fid, raw_pc, raw_size, is_cas in matched_candidates:
+        if is_cas and not playable_cas_map.get((full_path, relative_path), False):
+            continue
+        url_path = full_path if source.use_full_path_for_url else relative_path
+        if effective_mode == "independent":
+            planned = fac._append_dl2_url_token(
+                fac.render_account_strm_url(
+                    effective_prefix,
+                    str(account.drive_type),
+                    str(account.name),
+                    url_path,
+                    dl2_drives=dl2_drives,
+                ),
+                url_token,
+            )
+            if embed_fid_anchor and not is_cas:
+                planned = fac._append_strm_anchor_params(
+                    planned,
+                    drive_type=str(account.drive_type),
+                    fid=raw_fid,
+                    pick_code=raw_pc,
+                    account_id=int(account.id),
+                    file_size=raw_size,
+                    url_token=url_token,
+                )
+            return planned
+        return fac._append_dl2_url_token(
+            fac.render_auto_strm_url(effective_prefix, url_path),
+            url_token,
+        )
     return None
 
 

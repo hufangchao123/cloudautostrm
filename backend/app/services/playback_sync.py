@@ -164,6 +164,8 @@ def apply_local_playback_invalidation(
         from app.services import native_cas
 
         native_cas.clear_rematerialize_cooldown()
+        native_cas.invalidate_local_cas_file_count_cache()
+        native_cas.reset_dl302_db_init_cache_for_tests()
 
     def _evict_single_account(
         aid: int,

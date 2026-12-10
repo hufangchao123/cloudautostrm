@@ -3029,7 +3029,13 @@ class Cloud115Adapter(BaseCloudDriveAdapter):
         fid = str(target_item.get("fid") or "")
         pc = str(target_item.get("pickcode") or "")
         url = self.get_download_url_by_fid(fid, user_agent=user_agent, pickcode=pc)
-        return {"fid": fid, "url": url, "file_name": str(target_item.get("file_name") or ""), "pickcode": pc}
+        return {
+            "fid": fid,
+            "url": url,
+            "file_name": str(target_item.get("file_name") or ""),
+            "pickcode": pc,
+            "size": int(target_item.get("size") or 0),
+        }
 
     @staticmethod
     def _get_category(ico: str) -> str:

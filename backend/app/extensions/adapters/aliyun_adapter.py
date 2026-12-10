@@ -1109,7 +1109,14 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         """转换阿里云盘文件项为统一格式"""
         is_folder = item.get("type") == "folder"
         file_id = item.get("file_id", "")
-        
+        content_hash = ""
+        if not is_folder:
+            hash_name = str(item.get("content_hash_name") or "").strip().lower()
+            if not hash_name or hash_name == "sha1":
+                content_hash = str(item.get("content_hash") or item.get("sha1") or "").strip().lower()
+            elif item.get("sha1"):
+                content_hash = str(item.get("sha1") or "").strip().lower()
+
         return {
             "fid": file_id,
             "file_name": item.get("name", ""),
@@ -1117,6 +1124,7 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             "dir": is_folder,
             "size": item.get("size", 0),
             "updated_at": self._parse_time(item.get("updated_at", "")),
+            "content_hash": content_hash,
             "share_fid_token": file_id,
         }
 
@@ -1199,7 +1207,12 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             raise RuntimeError(f"路径不存在：{normalized}")
         fid = str(target_item.get("fid") or "")
         url = self.get_download_url_by_fid(fid, user_agent=user_agent)
-        return {"fid": fid, "url": url, "file_name": str(target_item.get("file_name") or "")}
+        return {
+            "fid": fid,
+            "url": url,
+            "file_name": str(target_item.get("file_name") or ""),
+            "size": int(target_item.get("size") or 0),
+        }
 
     def save_file(
         self,

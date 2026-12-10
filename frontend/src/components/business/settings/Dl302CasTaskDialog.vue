@@ -35,6 +35,23 @@ interface Props {
   accountName?: string
 }
 
+interface CasRapidResultEntry {
+  account_id?: number
+  drive_type?: string
+  confidence?: string
+  matched?: boolean
+  reused?: boolean
+  file_id?: string
+  remote_path?: string
+  reason?: string
+}
+
+type CasTaskItemWithRapid = DL302CASTaskItem & {
+  rapid_hit_drives?: string[]
+  rapid_probed_drives?: string[]
+  rapid_results?: CasRapidResultEntry[]
+}
+
 const props = withDefaults(defineProps<Props>(), { accountName: '' })
 const emit = defineEmits<{ close: [] }>()
 
@@ -43,7 +60,7 @@ const { confirm: confirmDialog } = useConfirmDialog()
 
 const tasks = ref<DL302CASTask[]>([])
 const selectedTaskId = ref('')
-const itemsMap = reactive<Record<string, DL302CASTaskItem[]>>({})
+const itemsMap = reactive<Record<string, CasTaskItemWithRapid[]>>({})
 const loadingTasks = ref(false)
 const loadingItems = ref(false)
 const cleaningTasks = ref(false)
@@ -118,6 +135,18 @@ let pollSession = 0
 
 const selectedTask = computed(() => tasks.value.find((t) => t.task_id === selectedTaskId.value) || null)
 
+function getRapidResults(item: CasTaskItemWithRapid): CasRapidResultEntry[] {
+  return Array.isArray(item.rapid_results) ? item.rapid_results : []
+}
+
+function getFailedRapidResults(item: CasTaskItemWithRapid): CasRapidResultEntry[] {
+  return getRapidResults(item).filter((r) => !r?.matched)
+}
+
+function getMatchedRapidResults(item: CasTaskItemWithRapid): CasRapidResultEntry[] {
+  return getRapidResults(item).filter((r) => Boolean(r?.matched))
+}
+
 const filteredItems = computed(() => {
   const taskId = selectedTask.value?.task_id || ''
   const keyword = search.value.trim().toLowerCase()
@@ -125,7 +154,8 @@ const filteredItems = computed(() => {
   return (itemsMap[taskId] || []).filter((item) => {
     if (st !== 'all' && item.status !== st) return false
     if (!keyword) return true
-    return [item.name, item.file_path, item.stage, item.last_error, errorClassLabel(item.error_class), item.rapid_drive_types]
+    const rapidTexts = getRapidResults(item).flatMap((r) => [r.drive_type, r.reason, r.remote_path])
+    return [item.name, item.file_path, item.stage, item.last_error, errorClassLabel(item.error_class), item.rapid_drive_types, ...rapidTexts]
       .map((v) => String(v || '').toLowerCase())
       .some((v) => v.includes(keyword))
   })
@@ -407,8 +437,32 @@ onBeforeUnmount(stopPoll)
                     <span>阶段：{{ item.stage || '-' }}</span>
                     <span>大小：{{ formatBytes(item.size) }}</span>
                     <span>进度：{{ formatStageProgress(item) }}</span>
-                    <span v-if="item.rapid_drive_types">预热驱动：{{ item.rapid_drive_types }}</span>
+                    <span v-if="item.rapid_drive_types">秒传目标驱动：{{ item.rapid_drive_types }}</span>
                     <span v-if="item.retry_count">重试：{{ item.retry_count }}</span>
+                  </div>
+                  <div v-if="getRapidResults(item).length" class="mt-2 space-y-1">
+                    <div v-if="getMatchedRapidResults(item).length" class="flex flex-wrap gap-1.5">
+                      <span
+                        v-for="(res, idx) in getMatchedRapidResults(item)"
+                        :key="`ok-${item.id}-${res.account_id ?? idx}-${res.drive_type ?? ''}`"
+                        class="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300"
+                        :title="res.remote_path || res.reason || '秒传命中'"
+                      >
+                        ✓ {{ res.drive_type || '未知盘' }}<template v-if="res.account_id"> (#{{ res.account_id }})</template> · {{ res.reused ? '严格复用' : '秒传命中' }}
+                      </span>
+                    </div>
+                    <div v-if="getFailedRapidResults(item).length" class="space-y-1">
+                      <div
+                        v-for="(res, idx) in getFailedRapidResults(item)"
+                        :key="`fail-${item.id}-${res.account_id ?? idx}-${res.drive_type ?? ''}`"
+                        class="flex flex-wrap items-start gap-1.5 rounded-md border border-rose-500/25 bg-rose-500/8 px-2 py-1 text-[11px] text-rose-700 dark:text-rose-300"
+                      >
+                        <span class="shrink-0 font-semibold">
+                          ✕ {{ res.drive_type || '未知盘' }}<template v-if="res.account_id"> (#{{ res.account_id }})</template>
+                        </span>
+                        <span class="break-all">{{ res.reason || '秒传未命中或跳过' }}</span>
+                      </div>
+                    </div>
                   </div>
                   <div v-if="item.status === 'running' || item.stage_total > 0" class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
                     <div class="h-full rounded-full bg-[hsl(var(--primary))] transition-all" :style="{ width: `${itemPercent(item)}%` }" />

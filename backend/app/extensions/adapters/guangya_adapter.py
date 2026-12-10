@@ -299,7 +299,7 @@ class GuangyaClientLite:
         **kwargs,
     ) -> requests.Response:
         if self.refresh_token_value and self.token_expires_at and time.time() >= self.token_expires_at:
-            self.refresh_token()
+            self.refresh_token(failed_access_token=self.token or None, proactive=True)
         merged_headers = {"traceparent": generate_traceparent()}
         if headers:
             merged_headers.update(headers)
@@ -341,9 +341,11 @@ class GuangyaClientLite:
         }
         if captcha_token:
             body["captcha_token"] = captcha_token
-        response = requests.post(
+        headers = self._account_headers()
+        headers["authorization"] = None
+        response = self._session.post(
             f"{self.API_ACCOUNT}/shield/captcha/init",
-            headers=self._account_headers(),
+            headers=headers,
             json=body,
             timeout=20,
         )
@@ -353,7 +355,8 @@ class GuangyaClientLite:
     def login_sms_send(self, phone_number: str, captcha_token: str, target: str = "ANY") -> dict[str, Any]:
         headers = self._account_headers()
         headers["x-captcha-token"] = captcha_token
-        response = requests.post(
+        headers["authorization"] = None
+        response = self._session.post(
             f"{self.API_ACCOUNT}/auth/verification",
             headers=headers,
             json={"phone_number": phone_number, "target": target, "client_id": self.CLIENT_ID},
@@ -363,9 +366,11 @@ class GuangyaClientLite:
         return response.json()
 
     def login_sms_verify(self, verification_id: str, verification_code: str) -> dict[str, Any]:
-        response = requests.post(
+        headers = self._account_headers()
+        headers["authorization"] = None
+        response = self._session.post(
             f"{self.API_ACCOUNT}/auth/verification/verify",
-            headers=self._account_headers(),
+            headers=headers,
             json={
                 "verification_id": verification_id,
                 "verification_code": verification_code,
@@ -385,7 +390,8 @@ class GuangyaClientLite:
     ) -> dict[str, Any]:
         headers = self._account_headers()
         headers["x-captcha-token"] = captcha_token
-        response = requests.post(
+        headers["authorization"] = None
+        response = self._session.post(
             f"{self.API_ACCOUNT}/auth/signin",
             headers=headers,
             json={
@@ -407,10 +413,18 @@ class GuangyaClientLite:
             self.refresh_token_value = _clean_text(payload.get("refresh_token") or self.refresh_token_value)
         return payload
 
-    def refresh_token(self, refresh_token: str | None = None, *, failed_access_token: str | None = None) -> dict[str, Any]:
+    def refresh_token(
+        self,
+        refresh_token: str | None = None,
+        *,
+        failed_access_token: str | None = None,
+        proactive: bool = False,
+    ) -> dict[str, Any]:
         with self._refresh_lock:
-            # v2.38.2 P3-3: 并发 401 双检锁——若前序线程已刷新出新 token 则直接复用，避免重复刷新
+            # v2.38.2 P3-3 / v2.62.0 PB-16: 并发 401 与主动过期双检锁——前序线程已刷新出新 token 或延长有效期则直接复用
             if failed_access_token and self.token and self.token != failed_access_token:
+                return {"access_token": self.token, "reused": True}
+            if proactive and self.token and (not self.token_expires_at or time.time() < self.token_expires_at):
                 return {"access_token": self.token, "reused": True}
 
             def _do_refresh(latest_cfg: dict[str, Any] | None) -> dict[str, Any]:
@@ -485,9 +499,12 @@ class GuangyaClientLite:
             return _do_refresh(None)
 
     def user_info(self) -> dict[str, Any]:
-        response = requests.post(
+        headers = self._account_headers(with_auth=True)
+        if not self.token:
+            headers["authorization"] = None
+        response = self._session.post(
             f"{self.API_ACCOUNT}/user/me",
-            headers=self._account_headers(with_auth=True),
+            headers=headers,
             timeout=20,
         )
         response.raise_for_status()
@@ -557,26 +574,24 @@ class GuangyaClientLite:
             "user-agent": GuangyaClientLite.USER_AGENT,
         }
 
-    @staticmethod
-    def _public_post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-        response = requests.post(url, headers=GuangyaClientLite._public_headers(), json=payload, timeout=20)
+    def _public_post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        headers = self._public_headers()
+        headers["authorization"] = None
+        response = self._session.post(url, headers=headers, json=payload, timeout=20)
         response.raise_for_status()
         body = response.json()
         if not isinstance(body, dict):
             raise RuntimeError("响应格式异常")
         return body
 
-    @classmethod
-    def share_summary(cls, share_id: str) -> dict[str, Any]:
-        return cls._public_post(f"{cls.API_USERRES}/get_share_summary", {"shareId": share_id})
+    def share_summary(self, share_id: str) -> dict[str, Any]:
+        return self._public_post(f"{self.API_USERRES}/get_share_summary", {"shareId": share_id})
 
-    @classmethod
-    def share_access_token(cls, share_id: str, code: str) -> dict[str, Any]:
-        return cls._public_post(f"{cls.API_USERRES}/get_share_access_token", {"shareId": share_id, "code": code})
+    def share_access_token(self, share_id: str, code: str) -> dict[str, Any]:
+        return self._public_post(f"{self.API_USERRES}/get_share_access_token", {"shareId": share_id, "code": code})
 
-    @classmethod
     def share_files_list(
-        cls,
+        self,
         access_token: str,
         *,
         parent_id: str = "",
@@ -596,13 +611,25 @@ class GuangyaClientLite:
         }
         if cursor not in (None, "", "0"):
             payload["cursor"] = cursor
-        return cls._public_post(f"{cls.API_USERRES}/get_share_page_files_list", payload)
+        return self._public_post(f"{self.API_USERRES}/get_share_page_files_list", payload)
+
+
+def _detect_guangya_throttle_tier(dl_url: str) -> str:
+    try:
+        qs = parse_qs(urlparse(str(dl_url or "")).query, keep_blank_values=False)
+        ms_vals = qs.get("ms") or []
+        if ms_vals and str(ms_vals[0]).strip() == "1024":
+            return "ms=1024"
+    except Exception as exc:
+        logger.debug("[guangya] parse ms query failed: %s", exc)
+    return ""
 
 
 class GuangyaAdapter(BaseCloudDriveAdapter):
     DRIVE_TYPE = "guangya"
     DRIVE_NAME = "光鸭云盘"
     CONFIG_FORMAT = "kv"
+    supports_direct_link: bool = False
     default_config = {
         "phone_number": "",
         "access_token": "",
@@ -711,6 +738,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             drive_type=self.DRIVE_TYPE,
             account_name_getter=lambda: _clean_text(getattr(self, "account_name", "")) or self._explicit_account_name or None,
         )
+        self._apply_proxy_to_session(self._client._session)
         self.config["device_id"] = self._client.device_id
 
     def _persist_rotated_tokens(self, access_token: str, refresh_token: str, device_id: str) -> None:
@@ -726,6 +754,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
     def _sync_runtime_config(self) -> None:
         self.config["access_token"] = self._client.token
         self.config["refresh_token"] = self._client.refresh_token_value
+        self._apply_proxy_to_session(self._client._session)
         self.config["device_id"] = self._client.device_id
         self.cookie = self.serialize_config(self.config)
 
@@ -773,9 +802,35 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         return _to_int(value, 0)
 
     def _pick_updated_at(self, item: dict[str, Any]) -> int:
-        value = _deep_get(item, "updated_at", "updateTime", "updatedAt", "lastOpTime", "utime", "mtime", "createTime", "createdAt", "ctime")
+        value = _deep_get(
+            item,
+            "updated_at",
+            "updateTime",
+            "updatedAt",
+            "lastOpTime",
+            "uTime",
+            "u_time",
+            "utime",
+            "mtime",
+            "createTime",
+            "createdAt",
+            "ctime",
+        )
         if value is None:
-            value = _deep_get(_extract_data(item), "updated_at", "updateTime", "updatedAt", "lastOpTime", "utime", "mtime", "createTime", "createdAt", "ctime")
+            value = _deep_get(
+                _extract_data(item),
+                "updated_at",
+                "updateTime",
+                "updatedAt",
+                "lastOpTime",
+                "uTime",
+                "u_time",
+                "utime",
+                "mtime",
+                "createTime",
+                "createdAt",
+                "ctime",
+            )
         if value is None:
             return 0
         if isinstance(value, (int, float)):
@@ -784,6 +839,38 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         if text.isdigit():
             return int(text)
         return 0
+
+    def _pick_content_hash(self, item: dict[str, Any]) -> str:
+        if self._pick_is_dir(item):
+            return ""
+        val = _deep_get(
+            item,
+            "content_hash",
+            "contentHash",
+            "md5",
+            "fileMd5",
+            "sha1",
+            "fileSha1",
+            "sha256",
+            "hash",
+            "etag",
+        )
+        if val is None:
+            val = _deep_get(
+                _extract_data(item),
+                "content_hash",
+                "contentHash",
+                "md5",
+                "fileMd5",
+                "sha1",
+                "fileSha1",
+                "sha256",
+                "hash",
+                "etag",
+            )
+        if isinstance(val, (dict, list)):
+            return ""
+        return _clean_text(val).lower()
 
     def _pick_is_dir(self, item: dict[str, Any]) -> bool:
         candidates = [
@@ -1094,13 +1181,17 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             "User-Agent": str(user_agent or self._client.USER_AGENT),
             "Referer": f"{self._client.WEB_ORIGIN}/",
         }
-        access_token = _clean_text(self._client.token or self.config.get("access_token"))
-        if access_token:
-            headers["Authorization"] = f"Bearer {access_token}" if not access_token.lower().startswith("bearer ") else access_token
         resolved_size = int(file_size or 0)
         if resolved_size <= 0 and isinstance(data, dict):
             resolved_size = _to_int(_deep_get(data, "fileSize", "size"), 0)
-        return {"fid": fid, "url": dl_url, "size": resolved_size, "headers": headers}
+        return {
+            "fid": fid,
+            "url": dl_url,
+            "size": resolved_size,
+            "headers": headers,
+            "throttle_tier": _detect_guangya_throttle_tier(dl_url),
+            "direct_link": False,
+        }
 
     def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
         """v2.31.0: 按路径定位光鸭文件并返回下载直链与会话头。"""
@@ -1374,6 +1465,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
                     "dir": self._pick_is_dir(item),
                     "size": self._pick_size(item),
                     "updated_at": self._pick_updated_at(item),
+                    "content_hash": self._pick_content_hash(item),
                     "share_fid_token": "",
                 }
                 for item in raw_items

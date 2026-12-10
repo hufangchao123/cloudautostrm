@@ -628,6 +628,10 @@ def delete_work(
         if account_id
         else {"cache_rows": 0, "record_rows": 0}
     )
+    if account_id:
+        from app.services import core_client
+
+        core_client.mark_media_replicas_orphaned(db, account_id=account_id, rel_paths=[path])
     emby_results = _refresh_emby(db, path) if refresh_emby else []
 
     summary = (
@@ -659,6 +663,14 @@ def delete_work(
         },
     )
     db.commit()
+    if account_id:
+        from app.services import core_client
+
+        core_client.notify_cas_source_lifecycle_change(
+            event="delete",
+            account_id=account_id,
+            rel_paths=[path],
+        )
 
     return {
         "ok": True,

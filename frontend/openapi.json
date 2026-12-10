@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.61.3"
+    "version": "v2.62.0"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -2567,7 +2567,7 @@
           "dl302"
         ],
         "summary": "Post Dl302 Cas Assets Cleanup",
-        "description": "预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单。",
+        "description": "预览或一键清理无启用源账号/损坏的孤儿 `.cas` 清单（可选同步回收远端孤儿副本）。",
         "operationId": "post_dl302_cas_assets_cleanup_api_dl302_cas_assets_cleanup_post",
         "requestBody": {
           "content": {
@@ -31306,6 +31306,11 @@
             "type": "boolean",
             "title": "Dry Run",
             "default": true
+          },
+          "include_remote_replicas": {
+            "type": "boolean",
+            "title": "Include Remote Replicas",
+            "default": false
           }
         },
         "type": "object",
@@ -33149,6 +33154,16 @@
             "type": "boolean",
             "title": "Supports Cas",
             "default": true
+          },
+          "supports_cas_source": {
+            "type": "boolean",
+            "title": "Supports Cas Source",
+            "default": false
+          },
+          "supports_cas_target": {
+            "type": "boolean",
+            "title": "Supports Cas Target",
+            "default": false
           },
           "unsupported_reason": {
             "anyOf": [
