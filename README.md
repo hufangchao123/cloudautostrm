@@ -131,15 +131,8 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      TZ: Asia/Shanghai                                     # 容器时区（影响追剧定时与日志时间）
-      # --- 以下均为官方镜像内置默认值，通常无需填写，按需取消注释微调 ---
-      # RUN_MIGRATIONS: "1"                                 # 开机自动升级数据库表结构（推荐保持开启）
-      # SCHEDULER_ENABLED: "true"                           # 后台定时任务总开关（追剧/签到/定时整理/备份）
-      # DB_DRIVER: sqlite                                   # 数据库驱动：sqlite 单文件库 / mysql
-      # DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"                  # 全部 10 大网盘凭据 Fernet 加密存库
-      # DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "2"       # 同时扫盘的最大账号数（SQLite 上限 2，MySQL 上限 4）
-      # DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "1.0" # 扫盘全局限速（次/秒），调低可防网盘风控
-      # PUID: "1000"                                        # 可选：以非 root 用户运行（仅调整容器目录与 ./data，绝不递归改写 /strm）
+      TZ: Asia/Shanghai
+      # PUID: "1000"  # 可选：以非 root 用户运行（仅调整容器目录与 ./data，绝不递归改写 /strm）
       # PGID: "1000"
     volumes:
       - ./data:/app/backend/data     # 必须持久化：数据库与加密主密钥 secrets.json 均在此目录
@@ -222,11 +215,7 @@ services:
       TZ: Asia/Shanghai
       DB_DRIVER: mysql
       DATABASE_URL: mysql+pymysql://cloudautostrm:请替换为强密码_APP@mysql:3306/cloudautostrm?charset=utf8mb4
-      # RUN_MIGRATIONS: "1"                               # 开机自动建表与升级结构（默认已开启）
-      # SCHEDULER_ENABLED: "true"                         # 后台定时任务总开关（默认已开启）
-      # DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"                # 全部 10 盘凭据加密落库（默认已开启）
-      # DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "4"     # MySQL 模式并发扫盘最高可调至 4
-      # PUID: "1000"                                      # 可选：按需设为非 root 用户 UID/GID
+      # PUID: "1000"  # 可选：按需设为非 root 用户 UID/GID
       # PGID: "1000"
     volumes:
       - ./data:/app/backend/data
