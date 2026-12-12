@@ -19,15 +19,20 @@
 
 ---
 
-> [!IMPORTANT]
-> ## Open-Core 架构与镜像说明（新用户必读）
->
-> **cloudautostrm** 自 **v3.0.0** 起采用 **「Go 单二进制原生数据面 + AGPL-3.0 开源控制面（双向 UDS）」** 现代 Open-Core 架构：
-> - **✅ 普通用户部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置 Go 原生数据面（`:5115` 入口网关、`/dl2/` 302 & 8 MiB 流代、`:8097` Emby/Jellyfin 透明反代、只读 `/dav/` WebDAV）与纯服务编译核心引擎，**全功能开箱即用、零联网本地运行**。
-> - **🧩 本公开仓库定位**：完整开源外层控制面（`backend/`）、Web 控制台（`frontend/`）与编排脚本（遵循 **AGPL-3.0**）。仓库内 `Dockerfile` 用于构建**纯开源控制面外壳**（不内置播放核心，无核心时 `/dl2/*` 与 `/dav/*` 安全返回 `503 CORE_ENGINE_UNAVAILABLE`，可通过 [docs/CORE_PROTOCOL.md](docs/CORE_PROTOCOL.md) 对接外部核心边车）；**直接用本仓库源码 `docker build` 不带播放核心，日常部署请直接拉取上方官方镜像**。
+## ✨ 项目简介
 
-> [!CAUTION]
-> 请合理设置定时任务与网盘扫描频率，避免高频请求触发网盘官方风控；所有网盘凭据均在本地容器内采用 Fernet 加密存储，切勿在公开网络裸露未鉴权端口；升级容器前务必保留 `./data`（含 `app.db` 与加密主密钥 `secrets.json`）。
+**cloudautostrm** 是一款面向个人与家庭影音库的**多网盘影视自动化管理中心**。
+
+它可将 **115、天翼、夸克、UC、移动、123、阿里、百度、光鸭、迅雷** 等 10 大网盘接入 **Emby / Jellyfin / Plex / Infuse / VidHub / 飞牛影视**：原片保留在网盘，本地仅生成几十字节的 `.strm` 索引，实现 **几乎零硬盘占用、真 302 直连秒播、全自动追更洗版、智能刮削整理与多盘灾备**：
+
+- **🌐 10 大网盘统一接入**：支持扫码 / 短信 / Cookie / 开放平台一键登录与每日自动签到，云盘目录与宿主机本地媒体目录统一托管。
+- **⚡ 真 302 秒播 & 8M 满速代理**：天翼 / 115 / 阿里 / 123 / 移动及夸克·UC TV 走真 302 直链不占本地带宽；夸克 / UC / 光鸭支持 8 MiB 窗口流式代理绕开限速；内置片头缓存、只读 `/dav/` WebDAV 与可选 `:8097` 透明反代。
+- **🔄 自动追剧、等 4K 与智能洗版**：聚合多源搜片、豆瓣 / TMDB 榜单与七日追剧周历；支持「黄金观影时间前先等 4K、超时自动兜底」及「后续出真 4K 自动洗版升级」。
+- **🗂️ 智能整理 & 乱库一键重整**：无状态解析引擎 + TMDB 匹配 + AI 兜底三阶识别；强制先 `dry_run` 预览再执行，支持同作品自动归并与整批一键回滚。
+- **🛡️ CAS 多盘秒传灾备 & 防误删**：支持同盘主/子号播放分流、同哈希算法跨盘零流量秒传备份、主盘故障透明切源、10 盘防误删保护与三端回收站联动。
+- **🤖 离线下载 & 多端运维助手**：支持 115 磁力 / RSS 自动离线并清洗广告文件，联动 Telegram Bot / 个人号抓链、企业微信与内置 AI 运维助手（高危删除需 Web 审批）。
+
+> 💡 **快速部署提示**：日常使用请直接拉取官方多架构镜像 `ghcr.io/hufangchao123/cloudautostrm:latest`（开箱即用、零联网本地运行）；Open-Core 架构分工、开源壳自构建说明与使用注意事项请见[第三节快速启动](#三3-分钟快速启动推荐直接拉取官方镜像)。
 
 ---
 
@@ -60,13 +65,12 @@
 
 ```mermaid
 flowchart LR
-    Client["Emby / Jellyfin / Infuse / 浏览器"] --> Nginx["Nginx 入口 :5115"]
-    Nginx -- "/api/* & WebUI" --> Control["Control 进程 :8000<br/>调度 / 扫盘 / 整理 / STRM / CAS / AI"]
-    Nginx -- "/dl2/* · /dl/* · /dav/* · /api/dl2/*" --> Playback["Playback 进程 :8001<br/>真 302 / 窗口流式反代 / 负缓存 / CAS 切源"]
-    Client -. "可选 :8097 透明反代 (默认 auto)" .-> RevProxy["Reverse Proxy :8097<br/>PlaybackInfo 0-RTT + 302 劫持 + WS"]
-    Edge["可选外部边缘网关 (Edge v1.1)"] -. "HMAC-SHA256 /api/dl2/edge/*" .-> Playback
+    Client["Emby / Jellyfin / Infuse / 浏览器"] --> Dataplane["Go 原生数据面 :5115<br/>入口网关 · /dl2/ 真 302 & 8M 流代 · /dav/"]
+    Dataplane <-- "双向 UDS (/run/cloudautostrm)" --> Control["Python 控制面 (FastAPI + 编译核心)<br/>调度 / 扫盘 / 整理 / STRM / CAS / AI"]
+    Client -. "可选 :8097 透明反代 (默认 auto)" .-> RevProxy["Go 透明反代 :8097<br/>PlaybackInfo 0-RTT + 302 劫持 + WS"]
+    RevProxy <-- "UDS" --> Control
+    Edge["可选外部边缘网关 (Edge v1.1)"] -. "HMAC-SHA256 /api/dl2/edge/*" .-> Dataplane
     Control --> DB[("SQLite / MySQL 8.0")]
-    Playback --> DB
     Control --> STRM[("/strm 本地 STRM + NFO/字幕")]
 ```
 
@@ -81,7 +85,7 @@ flowchart LR
 | **115 网盘** | ❌ | 扫码 / Cookie / 开放平台 | ✅ **真 302**（按客户端分流） | 扁平极速建库 + 生活事件增量 | **双向秒传**（可作源盘备份，也可接收秒传） | 离线目录默认走轻量轮询（115 离线不触发生活事件） |
 | **天翼云盘** | ✅ | 扫码 / 短信 / 账密 | ✅ **真 302**（>1GB 回退） | 目录时间戳剪枝 + 软回收站 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持大文件分片流式直传与 30 天安全回收站 |
 | **夸克网盘** | ✅ | **网页扫码拿 Cookie** / TV | ✅ **8 MiB 代理** / TV 302 | 标准目录缓存 + 云解压（SVIP） | **双向秒传**（可作源盘备份，也可接收秒传） | 支持内外网分码率；网页扫码自动取全量 Cookie |
-| **UC 网盘** | ❌ | **网页扫码自动拿 Cookie** | ✅ **8 MiB 窗口流式代理** | 标准目录缓存 + 云解压（SVIP） | **双向秒传**（可作源盘备份，也可接收秒传） | 绕过无终点限速，支持播放中途自动续链 |
+| **UC 网盘** | ❌ | **网页扫码自动拿 Cookie** / TV | ✅ **8 MiB 代理** / TV 302 | 标准目录缓存 + 云解压（SVIP） | **双向秒传**（可作源盘备份，也可接收秒传） | 绕过无终点限速，支持播放中途自动续链与 TV 真 302 |
 | **移动云盘** | ✅ | **网页短信自动换令牌** | ✅ **真 302** | 目录时间戳剪枝 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持免挂载原生直传与旧版灾备小文件迁移 |
 | **123 云盘** | ❌ | 短信 / 账密 / 开放平台 V2 | ✅ **真 302** | 开放平台 V2 游标直列 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持开放平台密钥按文件 ID 直取直链 |
 | **阿里云盘** | ❌ | App 扫码 / 开放平台 | ✅ **真 302** | 目录时间戳 + 官方文件检索 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持跨进程令牌刷新锁，防止多任务互踢掉线 |
@@ -96,13 +100,16 @@ flowchart LR
 - **🗂️ 云盘 & 本地监控整理 + 统一无状态解析引擎**：同时托管网盘目录与宿主机 `/media:ro`，由全站唯一无状态 `media_parser/` 引擎（常规影视单遍 Token 状态机 + 动漫/国漫双通道 + 三层路径透明穿透 + 5 级确定性定季 + MPv2 内嵌标签与 `<> >>` 偏移词）驱动「规则解析 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别；强制先 `dry_run` 预演再 `apply`，支持按云盘账号自定义冗余区目录并四方联动防误伤；自带「库内重整」一键梳理历史乱库并支持历史整批回滚。
 - **⚡ CAS 2.0 多盘灾备 & 跨盘搬运**：纯 Python 原生 CAS 引擎统一 `media_replicas` 副本账本与 `.cas` 合并写；各盘按原生算法（`123/189`=MD5、`quark/uc`=MD5+SHA1、`115`=SHA1+128KiB `pre_sha1`、`aliyun`=SHA1+8B `proof_code`、`139`=SHA256）优先复用 `content_hash` 实现同算法零流量秒传（如 `123 ↔ 189` MD5 跨盘零流量秒传与免重算严格去重），支持删片/4K 洗版自动孤儿回收、整库备份纳管与主盘 `403/429/5xx` 全链路透明容灾切源；支持夸克 → 天翼 / 115 / 139 原生流式跨盘同步搬家。
 - **🧲 115 磁力离线 + Telegram / 企业微信 / AI 助手**：支持 Torznab（Prowlarr/Jackett）与 RSS 自动离线并清洗广告视频（绝不误删字幕/NFO）；支持 TG Bot、MTProto 个人号实时抓链、企业微信双向收发以及内置 **AI 智能体（32 项业务工具，删除操作仅限 Web 审批）** 与可视化工作流编排。
-- **🛡️ 全方位安全加固与双库运维**：双进程控制面（`:8000`）与播放面（`:8001`）物理隔离、全 10 盘凭据 Fernet 加密、全 10 盘跨进程 Token 刷新零竞态、三波次错峰开机编排防锁库、11 项系统探针自检、一键导出脱敏诊断包与 SQLite → MySQL 8.0 无损迁移。
+- **🛡️ 全方位安全加固与双库运维**：Go 原生数据面与 Python 控制面双向 UDS 隔离、全 10 盘凭据 Fernet 加密、全 10 盘跨进程 Token 刷新零竞态、三波次错峰开机编排防锁库、可选非 `root` `PUID/PGID` 降权、11 项系统探针自检、一键导出脱敏诊断包与 SQLite → MySQL 8.0 无损迁移。
 
 ---
 
 ## 三、3 分钟快速启动（推荐直接拉取官方镜像）
 
-> ⚠️ 前提：已安装 Docker 与 Docker Compose（支持 `linux/amd64` 与 `linux/arm64`）。**无需自行编译，直接拉取 `ghcr.io/hufangchao123/cloudautostrm:latest` 即享完整核心引擎。**
+> [!NOTE]
+> **镜像定位与安全提醒**
+> - **官方完整镜像**：日常部署请直接拉取 `ghcr.io/hufangchao123/cloudautostrm:latest`（`linux/amd64` / `linux/arm64`，国内支持南大 / DaoCloud 加速源），内置 Go 原生数据面与编译核心引擎，开箱即用、零联网本地运行；本公开仓包含 AGPL-3.0 开源控制面（`backend/`）、Web 控制台（`frontend/`）与编排脚本，**直接用本仓库 `Dockerfile` 构建不含播放核心**（`/dl2/*` 与 `/dav/*` 返回 `503 CORE_ENGINE_UNAVAILABLE`，可按 [docs/CORE_PROTOCOL.md](docs/CORE_PROTOCOL.md) 对接外部核心边车）。
+> - **运维与安全建议**：请合理设置扫盘与定时任务频率防网盘风控；网盘凭据均在本地采用 Fernet 加密存储，切勿向公网裸露未鉴权端口；升级容器前务必保留 `./data`（含 `app.db` 与密钥文件 `secrets.json`）。
 
 ### 方式 1：Docker Compose（推荐 · 直接复制 `docker-compose.yml` 启动）
 
@@ -130,10 +137,11 @@ services:
       SCHEDULER_ENABLED: "true"
       DB_DRIVER: sqlite
       DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"
-      # DUAL_PROCESS_PLAYBACK: "0"  # 默认已开启双进程隔离（控制面 + 播放面分离，看片不卡后台）；内存 <=512MB 可取消注释设为 "0" 退回单进程
       REVERSE_PROXY_302_ENABLED: auto
       DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "2"
       DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "1.0"
+      # PUID: "1000"  # 可选：需非 root 属主运行时取消注释（仅调整容器目录与 ./data，绝不递归改写 /strm）
+      # PGID: "1000"
     volumes:
       - ./data:/app/backend/data     # 必须持久化：数据库与加密主密钥 secrets.json 均在此目录
       - ./strm:/strm                 # .strm 与 NFO/海报输出目录（需同步挂载给 Emby/Jellyfin）
@@ -169,7 +177,6 @@ docker run -d \
   -e TZ=Asia/Shanghai \
   -e RUN_MIGRATIONS=1 \
   -e DRIVE_CREDENTIALS_ENCRYPT_ALL=1 \
-  -e DUAL_PROCESS_PLAYBACK=1 \
   -e REVERSE_PROXY_302_ENABLED=auto \
   -v ~/cloudautostrm/data:/app/backend/data \
   -v ~/cloudautostrm/strm:/strm \
@@ -221,8 +228,9 @@ services:
       DATABASE_URL: mysql+pymysql://cloudautostrm:请替换为强密码_APP@mysql:3306/cloudautostrm?charset=utf8mb4
       RUN_MIGRATIONS: "1"
       DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"
-      # DUAL_PROCESS_PLAYBACK: "0"  # 默认已开启双进程隔离（控制面 + 播放面分离，看片不卡后台）；内存 <=512MB 可取消注释设为 "0" 退回单进程
       REVERSE_PROXY_302_ENABLED: auto
+      # PUID: "1000"  # 可选：按需设为非 root 用户 UID/GID
+      # PGID: "1000"
     volumes:
       - ./data:/app/backend/data
       - ./strm:/strm
@@ -239,7 +247,7 @@ services:
 | `ALLOW_OPEN_SETUP` | `0` | 设为 `1` 允许免口令初始化（仅限纯受信任内网） |
 | `CREDENTIAL_ENCRYPTION_KEY` | 自动生成落盘 | Fernet 凭据加密主密钥；留空时自动生成并保存在 `./data/secrets.json` |
 | `DRIVE_CREDENTIALS_ENCRYPT_ALL` | `1` | 全部 10 大网盘凭据加密落库 |
-| `DUAL_PROCESS_PLAYBACK` | `1` | `1` 启用 `:8000` 控制面 + `:8001` 播放面双进程隔离；低内存机器设 `0` 退回单进程 |
+| `PUID` / `PGID` | `0` / `0` | 可选非 `root` 运行 UID/GID（仅调整运行目录与 `./data`，不递归 `/strm`） |
 | `REVERSE_PROXY_302_ENABLED` | `auto` | `auto` 配有效 Emby/Jellyfin 目标即自动热启 `:8097` 透明 302 反代（零目标零开销）；设 `0` 强制关闭 |
 | `DB_DRIVER` / `DATABASE_URL` | `sqlite` | 数据库驱动（`sqlite` / `mysql`），`DATABASE_URL` 优先级最高 |
 | `DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY` | `2` | 后台并发目录扫描上限（SQLite 建议 `<=2`，MySQL 建议 `<=4`） |
@@ -291,8 +299,8 @@ docker build -t cloudautostrm-oss:latest .
    - 115 直链强绑定 User-Agent，用「一键 302 播放链路探针」核对客户端 UA；115 离线下载不产生生活事件，离线目录保持默认「轻量轮询（`recent_poll`）」。
 4. **本地自己 `docker build` 启动后播不了片、提示 `503 CORE_ENGINE_UNAVAILABLE`？**
    - 公开仓源码不含核心播放引擎（`Dockerfile` 仅构建开源控制面壳），请直接运行 `docker pull ghcr.io/hufangchao123/cloudautostrm:latest` 使用官方完整镜像。
-5. **NAS 内存较小（如 512MB~1GB）如何降低占用？**
-   - 在 `.env` 中设置 `DUAL_PROCESS_PLAYBACK=0` 与 `DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY=1`，可节省一套常驻 Python 播放进程内存。
+5. **NAS 内存较小（如 512MB~1GB）如何控制资源占用？**
+   - `v3.0.0` 起官方镜像已改由低内存 Go 单二进制原生数据面 + 单 Python 控制面运行；建议将 `.env` 中的 `DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY` 设为 `1`，并保持单路串行刮削。
 
 ---
 
@@ -310,7 +318,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、架构说明、10 盘矩阵与快速上手
 ├── ORIGIN.md                 # 早期历史起点与开源归属说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.64.0 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v3.0.0 全版本详细变更日志
 ├── Dockerfile                # 纯开源控制面构建文件（官方完整镜像由 CI 发布至 GHCR）
 ├── backend/                  # FastAPI 控制面后端源码、Alembic 迁移、门禁脚本与 pytest
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码
