@@ -131,16 +131,15 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      TZ: Asia/Shanghai
-      LOG_LEVEL: INFO
-      RUN_MIGRATIONS: "1"
-      SCHEDULER_ENABLED: "true"
-      DB_DRIVER: sqlite
-      DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"
-      REVERSE_PROXY_302_ENABLED: auto
-      DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "2"
-      DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "1.0"
-      # PUID: "1000"  # 可选：需非 root 属主运行时取消注释（仅调整容器目录与 ./data，绝不递归改写 /strm）
+      TZ: Asia/Shanghai                                     # 容器时区（影响追剧定时与日志时间）
+      # --- 以下均为官方镜像内置默认值，通常无需填写，按需取消注释微调 ---
+      # RUN_MIGRATIONS: "1"                                 # 开机自动升级数据库表结构（推荐保持开启）
+      # SCHEDULER_ENABLED: "true"                           # 后台定时任务总开关（追剧/签到/定时整理/备份）
+      # DB_DRIVER: sqlite                                   # 数据库驱动：sqlite 单文件库 / mysql
+      # DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"                  # 全部 10 大网盘凭据 Fernet 加密存库
+      # DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "2"       # 同时扫盘的最大账号数（SQLite 上限 2，MySQL 上限 4）
+      # DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND: "1.0" # 扫盘全局限速（次/秒），调低可防网盘风控
+      # PUID: "1000"                                        # 可选：以非 root 用户运行（仅调整容器目录与 ./data，绝不递归改写 /strm）
       # PGID: "1000"
     volumes:
       - ./data:/app/backend/data     # 必须持久化：数据库与加密主密钥 secrets.json 均在此目录
@@ -175,9 +174,6 @@ docker run -d \
   --restart unless-stopped \
   -p 5115:5115 \
   -e TZ=Asia/Shanghai \
-  -e RUN_MIGRATIONS=1 \
-  -e DRIVE_CREDENTIALS_ENCRYPT_ALL=1 \
-  -e REVERSE_PROXY_302_ENABLED=auto \
   -v ~/cloudautostrm/data:/app/backend/data \
   -v ~/cloudautostrm/strm:/strm \
   ghcr.io/hufangchao123/cloudautostrm:latest
@@ -226,10 +222,11 @@ services:
       TZ: Asia/Shanghai
       DB_DRIVER: mysql
       DATABASE_URL: mysql+pymysql://cloudautostrm:请替换为强密码_APP@mysql:3306/cloudautostrm?charset=utf8mb4
-      RUN_MIGRATIONS: "1"
-      DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"
-      REVERSE_PROXY_302_ENABLED: auto
-      # PUID: "1000"  # 可选：按需设为非 root 用户 UID/GID
+      # RUN_MIGRATIONS: "1"                               # 开机自动建表与升级结构（默认已开启）
+      # SCHEDULER_ENABLED: "true"                         # 后台定时任务总开关（默认已开启）
+      # DRIVE_CREDENTIALS_ENCRYPT_ALL: "1"                # 全部 10 盘凭据加密落库（默认已开启）
+      # DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY: "4"     # MySQL 模式并发扫盘最高可调至 4
+      # PUID: "1000"                                      # 可选：按需设为非 root 用户 UID/GID
       # PGID: "1000"
     volumes:
       - ./data:/app/backend/data
@@ -246,12 +243,13 @@ services:
 | `SETUP_TOKEN` | 自动随机生成 | 首次初始化管理员口令，打印在首启容器日志中 |
 | `ALLOW_OPEN_SETUP` | `0` | 设为 `1` 允许免口令初始化（仅限纯受信任内网） |
 | `CREDENTIAL_ENCRYPTION_KEY` | 自动生成落盘 | Fernet 凭据加密主密钥；留空时自动生成并保存在 `./data/secrets.json` |
-| `DRIVE_CREDENTIALS_ENCRYPT_ALL` | `1` | 全部 10 大网盘凭据加密落库 |
+| `RUN_MIGRATIONS` | `1` | 开机自动执行数据库结构升级（`alembic upgrade head`），推荐保持开启 |
+| `SCHEDULER_ENABLED` | `true` | 后台定时任务总开关（追剧、自动签到、定时整理、每日备份等） |
+| `DRIVE_CREDENTIALS_ENCRYPT_ALL` | `1` | 全部 10 大网盘凭据经 Fernet 加密落库（读时兼容历史明文） |
 | `PUID` / `PGID` | `0` / `0` | 可选非 `root` 运行 UID/GID（仅调整运行目录与 `./data`，不递归 `/strm`） |
-| `REVERSE_PROXY_302_ENABLED` | `auto` | `auto` 配有效 Emby/Jellyfin 目标即自动热启 `:8097` 透明 302 反代（零目标零开销）；设 `0` 强制关闭 |
 | `DB_DRIVER` / `DATABASE_URL` | `sqlite` | 数据库驱动（`sqlite` / `mysql`），`DATABASE_URL` 优先级最高 |
-| `DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY` | `2` | 后台并发目录扫描上限（SQLite 建议 `<=2`，MySQL 建议 `<=4`） |
-| `DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND` | `1.0` | 网盘目录扫描全局限速（请求/秒） |
+| `DRIVE_ACCOUNT_LSDIR_SCAN_MAX_CONCURRENCY` | `2` | 后台并发目录扫描上限（SQLite 默认/上限 `2`，MySQL 最高 `4`） |
+| `DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND` | `1.0` | 网盘目录扫描全局限速（请求/秒），调低可防网盘风控 |
 | `APP_TELEGRAM_GROUP_URL` | `https://t.me/cloudautostrm` | Web 界面与 TG 机器人展示的交流群链接（设为 `none` 可隐藏） |
 | `LOG_LEVEL` | `INFO` | 日志级别（可在「运维与日志 → 探针与诊断」一键临时开启 DEBUG 并导出脱敏诊断包） |
 
