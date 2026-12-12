@@ -41,10 +41,7 @@ from app.services.notifications.sender import send_runtime
 
 logger = logging.getLogger(__name__)
 
-_VIDEO_EXTS = {
-    ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
-    ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v",
-}
+from app.services.media_parser.types import VIDEO_EXTS as _VIDEO_EXTS
 _SUBTITLE_EXTS = {".srt", ".ass", ".ssa"}
 _POSTER_EXACT_NAMES = {"poster.jpg", "folder.jpg", "fanart.jpg"}
 

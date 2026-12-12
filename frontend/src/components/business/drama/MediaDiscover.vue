@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Search, Plus, Pencil, Film, Loader2, Star, Check, SlidersHorizontal, RotateCcw, Cloud, ExternalLink, X, EyeOff } from 'lucide-vue-next'
@@ -8,6 +9,7 @@ import { Badge } from '@/components/ui/badge'
 import { useMediaDiscoverQuery, useDoubanListQuery, useTmdbDiscoverQuery, useTmdbSearchQuery } from '@/hooks/queries/media'
 import { fetchLibraryStatusIndex, type LibraryStatusEntry } from '@/api/organizeHub'
 import { fetchTaskSuggestions } from '@/api/resourceSearch'
+import { fetchResourceSearchHealth } from '@/api/opsCenter'
 import { useToast } from '@/composables/useToast'
 import { resolveDoubanDramaPreset } from '@/utils/dramaTmdbMatcher'
 import { detectDriveTypeByUrl, getDriveTypeLabel } from '@/utils/driveType'
@@ -440,6 +442,7 @@ const detailItem = ref<DetailPreviewItem | null>(null)
 const cloudSearching = ref(false)
 const cloudResults = ref<TaskSuggestionItem[]>([])
 const cloudSearchDone = ref(false)
+const cloudNoSourceAvailable = ref(false)
 
 function openDetailFromDouban(item: DoubanListItem) {
   const mt = String(item.tmdb?.media_type || currentCategory.value?.media_type || 'tv').toLowerCase() === 'movie' ? 'movie' : 'tv'
@@ -457,6 +460,7 @@ function openDetailFromDouban(item: DoubanListItem) {
   }
   cloudResults.value = []
   cloudSearchDone.value = false
+  cloudNoSourceAvailable.value = false
 }
 
 function openDetailFromTmdb(item: TMDBBrief) {
@@ -475,15 +479,28 @@ function openDetailFromTmdb(item: TMDBBrief) {
   }
   cloudResults.value = []
   cloudSearchDone.value = false
+  cloudNoSourceAvailable.value = false
+}
+
+function openSearchSourceSettingsFromDetail() {
+  detailItem.value = null
+  void router.push('/settings?section=engines&sub=search')
 }
 
 async function searchCloudResourcesForDetail() {
   if (!detailItem.value || cloudSearching.value) return
   cloudSearching.value = true
   cloudSearchDone.value = false
+  cloudNoSourceAvailable.value = false
   try {
     const res = await fetchTaskSuggestions(detailItem.value.title, 20)
     cloudResults.value = (res.data || []).filter((it) => Boolean(it.shareurl))
+    if (cloudResults.value.length === 0) {
+      const health = await fetchResourceSearchHealth(false).catch(() => null)
+      if (health && Number(health.healthy_count ?? 0) === 0) {
+        cloudNoSourceAvailable.value = true
+      }
+    }
   } catch (e: any) {
     toast.error(e?.response?.data?.message || e?.message || '搜索云盘资源失败')
     cloudResults.value = []
@@ -1008,13 +1025,15 @@ function tmdbTracked(item: TMDBBrief): boolean {
     </div>
 
     <!-- v2.39.13: Overseerr / MP v2 风格「影视详情 + 弹窗内直搜云盘资源一键追剧」 -->
-    <Teleport to="body">
-      <div
-        v-if="detailItem"
-        class="fixed inset-0 z-[85] flex items-end justify-center bg-black/45 p-2 backdrop-blur-[4px] sm:items-center sm:p-5"
-        @click.self="detailItem = null"
-      >
-        <div class="modal-surface relative max-h-[88dvh] w-full max-w-2xl overflow-y-auto rounded-[24px] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(detailItem)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-[85]"
+      content-class="overflow-y-auto"
+      @close="detailItem = null"
+    >
+      <template v-if="detailItem">
           <!-- 头部虚化背景 + 详情 -->
           <div class="relative overflow-hidden border-b border-[hsl(var(--border))] p-5">
             <img
@@ -1096,8 +1115,25 @@ function tmdbTracked(item: TMDBBrief): boolean {
               <Loader2 class="h-4 w-4 animate-spin text-[hsl(var(--primary))]" />
               正在搜索夸克 / 115 / 天翼等网盘分享资源...
             </div>
-            <div v-else-if="cloudSearchDone && cloudResults.length === 0" class="rounded-xl border border-dashed border-[hsl(var(--border))] py-6 text-center text-[hsl(var(--muted-foreground))]">
-              暂未搜到可用云盘分享链接，可直接点击上方「直接建追剧任务」开启零链接自动搜源。
+            <div v-else-if="cloudSearchDone && cloudResults.length === 0" class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-[hsl(var(--border))] px-4 py-6 text-center text-[hsl(var(--muted-foreground))]">
+              <template v-if="cloudNoSourceAvailable">
+                <p class="text-amber-700 dark:text-amber-300">
+                  当前尚未启用任何可用搜索源，请先前往配置 PanSou / CloudSaver / TG 频道 / HDHive。
+                </p>
+                <Button size="sm" variant="outline" @click="openSearchSourceSettingsFromDetail">
+                  去配置搜索源 →
+                </Button>
+              </template>
+              <template v-else>
+                <p>暂未搜到可用云盘分享链接，可直接点击上方「直接建追剧任务」开启零链接自动搜源。</p>
+                <button
+                  type="button"
+                  class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="openSearchSourceSettingsFromDetail"
+                >
+                  管理资源搜索源 →
+                </button>
+              </template>
             </div>
             <div v-else-if="cloudResults.length > 0" class="space-y-2">
               <div class="flex items-center justify-between text-[11px] text-[hsl(var(--muted-foreground))]">
@@ -1143,8 +1179,7 @@ function tmdbTracked(item: TMDBBrief): boolean {
               点击上方「搜云盘资源」即可在当前弹窗内直接搜出网盘分享链接并一键建追剧任务。
             </div>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </template>
+    </BaseModal>
   </div>
 </template>

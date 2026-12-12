@@ -197,17 +197,12 @@ class TaskSchedulerManager:
                 misfire_grace_time=3600,
                 jitter=90,
             )
-            # v2.15.2 / F-072: 每周一 08:07（避开整点 :00）只读扫描媒体库健康并推送周报
-            self.scheduler.add_job(
-                run_library_health_weekly,
-                trigger=CronTrigger(day_of_week="mon", hour="8", minute="7", timezone="Asia/Shanghai"),
-                id="library_health_weekly",
-                replace_existing=True,
-                max_instances=1,
-                coalesce=True,
-                misfire_grace_time=600,
-                jitter=25,
-            )
+            # v3.3.2: 默认静音媒体库健康周报（移交插件化）；仅 ENABLE_LIBRARY_HEALTH_PLUGIN=1 时注册
+            if str(os.getenv("ENABLE_LIBRARY_HEALTH_PLUGIN") or "0").strip() == "1":
+                self.scheduler.add_job(
+                    run_library_health_weekly, trigger=CronTrigger(day_of_week="mon", hour="8", minute="7", timezone="Asia/Shanghai"),
+                    id="library_health_weekly", replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=600, jitter=25,
+                )
             # v2.15.4 / F-071 / T6: 每 5 分钟错峰（4-59/5）检查静默聚合窗口
             self.scheduler.add_job(
                 run_flush_quiet_notifications,
@@ -602,6 +597,16 @@ def run_drama_tasks() -> None:
         _run_drama_tasks_body()
 
 
+def _should_handoff_scheduled_drama_notify(task: Any, execution: Any, q_wait_cnt: int) -> bool:
+    if str(getattr(execution, "status", "") or "").lower() != "success" or q_wait_cnt > 0:
+        return False
+    from app.services.ingest_ownership import resolve_ingest_ownership
+
+    with SessionLocal() as odb:
+        own = resolve_ingest_ownership(odb, account_name=getattr(task, "account_name", None), savepath=getattr(task, "savepath", None))
+    return bool(own.handoff_notify)
+
+
 def _run_drama_tasks_body() -> None:
     task_ids: list[int] = []
     task_payloads: list[dict[str, Any]] = []
@@ -649,41 +654,31 @@ def _run_drama_tasks_body() -> None:
                     task = db.get(Task, int(task_id))
                 if task is None:
                     break
-                execution = TaskExecutor(db=None).run_task(
-                    task,
-                    account_manager=account_manager,
-                    init_account_for_task=False,
-                    defer_plugins=False,
-                    allow_drama_plugins=True,
-                    keep_runtime_tree=True,
-                    audit_source=audit.SOURCE_SCHEDULER,
+                from app.extensions.runtime.drama_orchestrator import DramaRunOrchestrator
+                execution = DramaRunOrchestrator.run_task_unified(
+                    None, task, entrypoint="scheduled_run", account_manager=account_manager,
+                    init_account_for_task=False, defer_plugins=False, allow_drama_plugins=True,
+                    keep_runtime_tree=True, repair_banned_after=False, audit_source=audit.SOURCE_SCHEDULER,
                 )
                 try:
-                    auto_update_lines = _extract_execution_log_section_lines(
-                        str(getattr(execution, "run_log", "") or ""),
-                        "自动换链",
-                    )
+                    auto_update_lines = _extract_execution_log_section_lines(str(getattr(execution, "run_log", "") or ""), "自动换链")
                     if auto_update_lines:
-                        logger.info(
-                            "追剧任务调度阶段: 自动换链 task_id=%s task_uid=%s",
-                            int(getattr(task, "id", 0) or 0),
-                            str(getattr(task, "task_uid", "") or "").strip(),
-                        )
+                        logger.info("追剧任务调度阶段: 自动换链 task_id=%s task_uid=%s", int(getattr(task, "id", 0) or 0), str(getattr(task, "task_uid", "") or "").strip())
                         for line in auto_update_lines:
-                            if not str(line or "").strip():
-                                continue
-                            logger.info("追剧自动换链: %s", line)
+                            if str(line or "").strip():
+                                logger.info("追剧自动换链: %s", line)
                 except Exception as auto_exc:
                     logger.debug("追剧自动换链日志输出忽略: %s", auto_exc)
                 should_notify = False
                 try:
                     section, should_notify = build_task_section(task, execution)
+                    q_wait_cnt = int(getattr(execution, "_quality_waiting_count", 0) or 0)
+                    if should_notify and _should_handoff_scheduled_drama_notify(task, execution, q_wait_cnt):
+                        should_notify = False
                     if should_notify and section:
                         sections.append(section)
-                    if int(getattr(execution, "_quality_waiting_count", 0) or 0) > 0:
-                        wtid = int(getattr(task, "id", 0) or 0)
-                        if wtid > 0:
-                            waiting_quality_tasks.append((wtid, str(getattr(task, "taskname", "") or f"任务#{wtid}")))
+                    if q_wait_cnt > 0 and int(getattr(task, "id", 0) or 0) > 0:
+                        waiting_quality_tasks.append((int(task.id), str(getattr(task, "taskname", "") or f"任务#{task.id}")))
                 except Exception as sec_exc:
                     logger.debug("构建追剧通知分段略过: %s", sec_exc)
                 try:
@@ -987,6 +982,8 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
                         send_runtime_async(
                             DRAMA_NOTIFY_TITLE,
                             notify_content,
+                            event_key="drive_account_error",
+                            ctx={"account": str(getattr(probed, "name", "") or ""), "status": str(new_status or ""), "reason": notify_content},
                             job_name=f"账号探测告警:{account_id}",
                         )
                     probed_status = str(new_status or "").strip() or None
@@ -1028,6 +1025,8 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
                                 send_runtime_async(
                                     DRAMA_NOTIFY_TITLE,
                                     "\n".join(lines),
+                                    event_key="drive_account_error",
+                                    ctx={"account": str(getattr(account, "name", "") or ""), "status": "inactive", "reason": str(exc)},
                                     job_name=f"账号探测失败:{account_id}",
                                 )
                 except Exception:
@@ -1080,10 +1079,16 @@ def _run_drive_account_probe_body(hb_probe: Any = None) -> None:
 
 def run_playback_log_ingest() -> None:
     """每分钟增量采集 302/nginx 访问日志写入 playback_records。"""
+    from app.services.playback_collector import (
+        ingest_playback_log_file,
+        reset_ingest_stat_cache_for_tests,
+        should_skip_playback_log_ingest,
+    )
+
+    if should_skip_playback_log_ingest():
+        return
     with SessionLocal() as db:
         try:
-            from app.services.playback_collector import ingest_playback_log_file
-
             res = ingest_playback_log_file(db)
             if int(res.get("ingested") or 0) > 0:
                 db.commit()
@@ -1092,6 +1097,7 @@ def run_playback_log_ingest() -> None:
                 db.rollback()
         except Exception as exc:
             db.rollback()
+            reset_ingest_stat_cache_for_tests()
             logger.debug("302 播放日志增量采集跳过: %s", exc)
 
 
@@ -1276,6 +1282,10 @@ def run_daily_backup() -> None:
 
 def run_offline_download_poll() -> None:
     """v2.9.0 / F-067: 定时轮询 115 等磁力离线下载进度，完成自动唤醒对应离线监控整理。"""
+    from app.services.offline_downloads import has_pending_offline_hint, poll_offline_tasks
+
+    if has_pending_offline_hint() is False:
+        return
     if _skip_if_scheduler_paused("磁力离线下载进度轮询"):
         return
     from app.services import task_heartbeat
@@ -1292,8 +1302,6 @@ def run_offline_download_poll() -> None:
     ):
         with SessionLocal() as db:
             try:
-                from app.services.offline_downloads import poll_offline_tasks
-
                 res = poll_offline_tasks(db, trigger="scheduler")
                 if int(res.get("checked") or 0) > 0:
                     logger.info(
@@ -1308,7 +1316,9 @@ def run_offline_download_poll() -> None:
 
 
 def run_library_health_weekly() -> None:
-    """v2.15.2 / F-072: 每周一 08:07 执行只读媒体库健康五类扫描并发送周报通知。"""
+    """v2.15.2 / F-072: 每周一 08:07 执行只读媒体库健康五类扫描并发送周报通知（v3.3.2 需 ENABLE_LIBRARY_HEALTH_PLUGIN=1 开启）。"""
+    if str(os.getenv("ENABLE_LIBRARY_HEALTH_PLUGIN") or "0").strip() != "1":
+        return
     if _skip_if_scheduler_paused("媒体库健康周报扫描"):
         return
     from app.services import task_heartbeat
@@ -1344,10 +1354,12 @@ def run_library_health_weekly() -> None:
 
 def run_flush_quiet_notifications() -> None:
     """v2.15.4 / F-071: 静默聚合窗口结束后合并推送暂存通知。"""
+    from app.services.notifications.sender import flush_pending_notifications, has_quiet_pending_notifications
+
+    if not has_quiet_pending_notifications():
+        return
     with SessionLocal() as db:
         try:
-            from app.services.notifications.sender import flush_pending_notifications
-
             flushed = flush_pending_notifications(db)
             if flushed > 0:
                 db.commit()
@@ -1362,9 +1374,9 @@ def run_flush_quiet_notifications() -> None:
 def run_edge_nodes_health_check() -> None:
     """v2.52.0 / edge-v1.1: 巡检边缘网关节点心跳，超时 180s 触发异步去重离线告警。"""
     try:
-        from app.services.edge_gateway import check_edge_nodes_offline_alerts
+        from app.services import core_client
 
-        res = check_edge_nodes_offline_alerts()
+        res = core_client.check_edge_nodes_offline_alerts_safe()
         if int(res.get("checked_alerted") or 0) > 0:
             logger.info("边缘网关离线巡检触发告警 count=%s", res["checked_alerted"])
     except Exception as exc:

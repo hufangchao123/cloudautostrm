@@ -5,7 +5,7 @@ import logging
 import uuid
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.core.errors import bad_request, conflict, not_found
 from app.extensions.runtime.adapter_registry import AdapterRegistry
@@ -90,6 +90,7 @@ def list_tasks_recent_executions(
     page_size: int | None = None,
     q: str | None = None,
     enabled: bool | None = None,
+    include_run_log: bool = False,
 ) -> list[Task]:
     stmt = select(Task)
     if q and str(q).strip():
@@ -132,15 +133,14 @@ def list_tasks_recent_executions(
 
     exec_map: dict[int, list[TaskExecution]] = {tid: [] for tid in task_ids}
     if recent_ids:
-        executions = (
-            db.execute(
-                select(TaskExecution)
-                .where(TaskExecution.id.in_(recent_ids))
-                .order_by(TaskExecution.task_id.asc(), TaskExecution.started_at.desc())
-            )
-            .scalars()
-            .all()
+        exec_stmt = (
+            select(TaskExecution)
+            .where(TaskExecution.id.in_(recent_ids))
+            .order_by(TaskExecution.task_id.asc(), TaskExecution.started_at.desc())
         )
+        if not include_run_log:
+            exec_stmt = exec_stmt.options(defer(TaskExecution.run_log))
+        executions = db.execute(exec_stmt).scalars().all()
         for ex in executions:
             tid = int(getattr(ex, "task_id", 0) or 0)
             if tid in exec_map:
@@ -409,11 +409,14 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
         try:
             from sqlalchemy import delete as sa_delete
             from app.models.task_savepath_snapshot import TaskSavepathSnapshot
+            from app.services.drama_progress_index import delete_task_episode_progress
 
             if getattr(task, "task_uid", None):
                 db.execute(sa_delete(TaskSavepathSnapshot).where(TaskSavepathSnapshot.task_uid == str(task.task_uid)))
+            if int(getattr(task, "id", 0) or 0) > 0:
+                delete_task_episode_progress(db, task_id=int(task.id))
         except Exception as exc:
-            logger.debug("savepath 变更清理 TaskSavepathSnapshot 失败 task_id=%s err=%s", task.id, exc)
+            logger.debug("savepath 变更清理 TaskSavepathSnapshot/ProgressIndex 失败 task_id=%s err=%s", task.id, exc)
     shareurl_manually_changed = False
     if "shareurl" in payload:
         new_shareurl = str(getattr(task, "shareurl", "") or "").strip()
@@ -437,9 +440,17 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
         if not shareurls:
             is_drama = str(getattr(task, "task_type", "") or "") == "drama"
             cur_extra = json.loads(task.extra_json) if getattr(task, "extra_json", None) else {}
-            auto_enabled = bool((cur_extra.get("auto_search") or {}).get("enabled")) if isinstance(cur_extra, dict) else False
+            auto_enabled = (
+                bool((cur_extra.get("auto_search") or {}).get("enabled"))
+                or bool(cur_extra.get("dynamic_search_each_run"))
+            ) if isinstance(cur_extra, dict) else False
             if not (is_drama and auto_enabled):
                 raise bad_request("TASK_SHAREURLS_EMPTY", "分享链接列表不能为空")
+            task.shareurl = ""
+            task.shareurl_list_json = "[]"
+            task.shareurl_ban = None
+            task.startfid = None
+            db.flush()
         else:
             if str(getattr(task, "task_type", "") or "") != "drama" and len(shareurls) > 1:
                 raise bad_request("TASK_SHAREURLS_NOT_ALLOWED", "仅追剧任务支持多个分享链接")
@@ -453,7 +464,10 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
             set_share_links_from_urls(db, task, [active] + kept)
 
     if "task_type" in payload and str(getattr(task, "task_type", "") or "") != "drama":
+        from app.services.drama_progress_index import delete_task_episode_progress
+
         db.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.task_uid == str(task.task_uid)).delete(synchronize_session=False)
+        delete_task_episode_progress(db, task_id=int(task.id))
         if _normalize_uids(sync_task_uids):
             raise bad_request("TASK_SYNC_LINK_NOT_ALLOWED", "仅追剧任务可关联同步任务")
 
@@ -464,6 +478,13 @@ def update_task(db: Session, task_id: int, **payload) -> Task:
         else:
             _replace_sync_links_for_drama(db, task_uid=str(task.task_uid), sync_task_uids=sync_task_uids)
     db.flush()
+    if str(getattr(task, "task_type", "") or "") == "offline" or str(payload.get("task_type") or "") == "offline":
+        try:
+            from app.services import offline_downloads
+
+            offline_downloads.mark_pending_offline_tasks_dirty()
+        except Exception as exc:
+            logger.debug("update_task mark_pending_offline_tasks_dirty skipped err=%s", exc)
     return task
 
 
@@ -480,7 +501,10 @@ def delete_task(db: Session, task_id: int) -> None:
 
     task = get_task(db, task_id)
     tid = int(task.id)
+    from app.services.drama_progress_index import delete_task_episode_progress
+
     db.query(SyncTaskDramaLink).filter(SyncTaskDramaLink.task_uid == str(task.task_uid)).delete(synchronize_session=False)
+    delete_task_episode_progress(db, task_id=tid)
     # v2.42.0: 清除外部求片/豆瓣/MoviePilot 订阅表中的悬空 linked_task_id
     db.execute(sa_update(SubreqRequest).where(SubreqRequest.linked_task_id == tid).values(linked_task_id=None))
     db.execute(sa_update(DoubanSubscriptionItem).where(DoubanSubscriptionItem.linked_task_id == tid).values(linked_task_id=None))

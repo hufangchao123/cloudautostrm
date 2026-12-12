@@ -1,3 +1,5 @@
+"""v2.65.0: 追剧重命名与集号提取门面（彻底拔除 4 处盲猜最新季，全量委托无状态 media_parser 5 级定季）。"""
+
 from __future__ import annotations
 
 from datetime import date as _date
@@ -5,9 +7,18 @@ import json
 import logging
 import os
 import re
-from functools import lru_cache
-from typing import Any
+from typing import Any, Sequence
 
+from app.services.media_parser import (
+    DirEpisodeSummary,
+    VIDEO_EXTS_WITH_CAS,
+    parse_media_path,
+    resolve_season_single,
+)
+from app.services.media_parser.normalizers import parse_cn_number
+from app.services.monitor_organize.episode_seq import (
+    SHARED_VARIETY_VERSION_TAGS as _SHARED_VARIETY_VERSION_TAGS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -16,50 +27,61 @@ _RE_SPECIAL = re.compile(r"[\|\%\$]+")
 _RE_INVALID_FS = re.compile(r'[\\/:*?"<>|]+')
 _RE_SPACES = re.compile(r"\s+")
 _RE_EPISODE_VERSION_MARKER = r"(?:\(\s*v\d+\s*\)|v\d+)"
+_RE_EXPLICIT_SE = re.compile(r"(?<![A-Za-z0-9])S\d{1,2}E\d{1,4}(?![A-Za-z0-9])", re.I)
 
-# v2.38.3: 中文季/集/期/日期与综艺多版本信号提取（在剥离中文前执行，专治综艺/中文集号刮削）
-_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-_RE_CN_SEASON = re.compile(r"第\s*([一二三四五六七八九十百零〇\d]{1,4})\s*季")
-_RE_CN_EPISODE = re.compile(r"第\s*([一二三四五六七八九十百零〇\d]{1,4})\s*[集话話]")
-_RE_VARIETY_PERIOD_MMDD = re.compile(r"(?<!\d)(?:第\s*)?(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\s*期(?!\d)")
-_RE_CN_PERIOD = re.compile(r"第\s*([一二三四五六七八九十百零〇\d]{1,8})\s*期")
-_RE_FULL_DATE_SEP = re.compile(r"(?<!\d)((?:19|20)\d{2})[-._/年](\d{1,2})[-._/月](\d{1,2})日?(?!\d)")
-_RE_FULL_DATE_COMPACT = re.compile(r"(?<!\d)((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
-_RE_SHORT_DATE_CN = re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})日")
-_RE_SHORT_DATE_PREFIX = re.compile(r"^\s*(0?[1-9]|1[0-2])[.-](0?[1-9]|[12]\d|3[01])(?:\b|[\s._\-（(\u4e00-\u9fff])")
-_RE_VARIETY_PART = re.compile(
-    r"(?:[\(（\[【]\s*([上中下])\s*[\)）\]】]|(?:期|集|\d{4,8})[\s._\-]*([上中下])(?![\u4e00-\u9fff]*海)|([上中下])\s*[集期篇])"
-)
-from app.services.monitor_organize.episode_seq import (
-    SHARED_VARIETY_VERSION_TAGS as _SHARED_VARIETY_VERSION_TAGS,
-)
 _VARIETY_SPECIAL_TAGS = ("先导片", "超前企划", "超前营业", "先导", "番外篇", "番外", "特别篇", "特辑")
 _VARIETY_VERSION_TAGS = tuple(t for t in _SHARED_VARIETY_VERSION_TAGS if t not in _VARIETY_SPECIAL_TAGS)
 _VARIETY_PROMO_JUNK = ("预告", "花絮", "彩蛋", "幕后", "片花", "抢先看", "精彩看点")
 
+_TRACE = os.getenv("DEBUG", "0").strip().lower() in {"1", "true", "yes", "y", "on"}
 
-def _cn_num_to_int(raw: str | None) -> int | None:
-    s = str(raw or "").strip()
+
+def _max_episode_number() -> int:
+    raw = str(os.getenv("XXM_GUESSIT_MAX_EPISODE") or "").strip()
+    if not raw:
+        return 9999
+    try:
+        n = int(raw)
+    except ValueError as exc:
+        logger.debug("invalid XXM_GUESSIT_MAX_EPISODE=%r: %s", raw, exc)
+        return 9999
+    return 9999 if n < 1 else min(999999, n)
+
+
+_MAX_EPISODE_NUMBER = _max_episode_number()
+_VIDEO_EXTS = VIDEO_EXTS_WITH_CAS | frozenset({".zip"})
+
+
+class _SafeDict(dict):
+    def __missing__(self, key: object) -> str:
+        return ""
+
+
+def _trace(tag: str | None, message: str) -> None:
+    if not _TRACE:
+        return
+    prefix = f"[guessit_fallback][{tag}]" if tag else "[guessit_fallback]"
+    logger.debug("%s %s", prefix, message)
+
+
+def sanitize_for_guessit(name: str) -> str:
+    s = str(name or "")
+    s = _RE_CJK.sub(" ", s)
+    s = _RE_SPECIAL.sub(" ", s)
+    s = _RE_INVALID_FS.sub(" ", s)
+    return _RE_SPACES.sub(" ", s).strip()
+
+
+def _clean_title(title: str) -> str:
+    s = _RE_INVALID_FS.sub(" ", str(title or ""))
+    return _RE_SPACES.sub(" ", s).strip().strip(".")
+
+
+def _dot_title(title: str) -> str:
+    s = _clean_title(title)
     if not s:
-        return None
-    if s.isdigit():
-        val = int(s)
-        return val if val > 0 else None
-    total = 0
-    current = 0
-    for ch in s:
-        if ch in _CN_DIGITS:
-            current = _CN_DIGITS[ch]
-        elif ch == "十":
-            total += (current if current > 0 else 1) * 10
-            current = 0
-        elif ch == "百":
-            total += (current if current > 0 else 1) * 100
-            current = 0
-        else:
-            return None
-    total += current
-    return total if total > 0 else None
+        return ""
+    return re.sub(r"\.+", ".", s.replace(" ", ".")).strip(".")
 
 
 def _safe_make_date(year: int, month: int, day: int) -> _date | None:
@@ -73,7 +95,7 @@ def _safe_make_date(year: int, month: int, day: int) -> _date | None:
 
 
 def parse_variety_signals(base: str) -> dict[str, Any]:
-    """在剥离中文前提取综艺/中文剧集结构化信号（播出日期、期数、中文季集、上中下、版本词、先导/预告）。"""
+    """向后兼容综艺/中文剧集结构化信号提取（底层委托 media_parser）。"""
     text = str(base or "").strip()
     out: dict[str, Any] = {
         "air_date": None,
@@ -84,77 +106,54 @@ def parse_variety_signals(base: str) -> dict[str, Any]:
         "part": "",
         "version_tag": "",
         "special_tag": "",
+        "content_variant": "",
         "is_promo_junk": False,
         "variety_suffix": "",
     }
     if not text:
         return out
 
-    m_s = _RE_CN_SEASON.search(text)
-    if m_s:
-        out["cn_season"] = _cn_num_to_int(m_s.group(1))
+    ir = parse_media_path(text)
+    if ir.has_explicit_season and ir.season is not None and ir.season > 0:
+        out["cn_season"] = ir.season
+    if ir.ep_start is not None and not ir.is_variety and ir.ep_start <= _MAX_EPISODE_NUMBER:
+        if re.search(r"第\s*[0-9一二两三四五六七八九十百千零〇]{1,7}\s*[集话話]", text):
+            out["cn_episode"] = ir.ep_start
 
-    m_e = _RE_CN_EPISODE.search(text)
-    if m_e:
-        ep_v = _cn_num_to_int(m_e.group(1))
-        if ep_v and ep_v <= _MAX_EPISODE_NUMBER:
-            out["cn_episode"] = ep_v
+    if ir.period_no is not None:
+        if ir.period_no >= 10000000:
+            out["air_date"] = _safe_make_date(ir.period_no // 10000, (ir.period_no // 100) % 100, ir.period_no % 100)
+        elif 0 < ir.period_no <= _MAX_EPISODE_NUMBER:
+            out["period_no"] = ir.period_no
 
-    m_mmdd_p = _RE_VARIETY_PERIOD_MMDD.search(text)
-    mmdd_period_matched = False
-    if m_mmdd_p:
-        mm_v, dd_v = int(m_mmdd_p.group(1)), int(m_mmdd_p.group(2))
-        if _safe_make_date(2024, mm_v, dd_v) is not None:
-            out["short_mmdd"] = (mm_v, dd_v)
-            mmdd_period_matched = True
+    if ir.variety_date is not None:
+        if ir.variety_date >= 10000000 and out["air_date"] is None:
+            out["air_date"] = _safe_make_date(
+                ir.variety_date // 10000, (ir.variety_date // 100) % 100, ir.variety_date % 100
+            )
+        elif 101 <= ir.variety_date <= 1231 and out["short_mmdd"] is None:
+            out["short_mmdd"] = (ir.variety_date // 100, ir.variety_date % 100)
 
-    if not mmdd_period_matched:
-        m_p = _RE_CN_PERIOD.search(text)
-        if m_p:
-            raw_p = m_p.group(1)
-            if raw_p.isdigit() and len(raw_p) == 8:
-                dt = _safe_make_date(int(raw_p[:4]), int(raw_p[4:6]), int(raw_p[6:8]))
-                if dt is not None:
-                    out["air_date"] = dt
-            else:
-                p_v = _cn_num_to_int(raw_p)
-                if p_v and p_v <= _MAX_EPISODE_NUMBER:
-                    out["period_no"] = p_v
-
-    if out["air_date"] is None:
-        m_d = _RE_FULL_DATE_SEP.search(text)
-        if m_d:
-            out["air_date"] = _safe_make_date(int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3)))
-    if out["air_date"] is None:
-        m_c = _RE_FULL_DATE_COMPACT.search(text)
-        if m_c:
-            out["air_date"] = _safe_make_date(int(m_c.group(1)), int(m_c.group(2)), int(m_c.group(3)))
-
-    if out["air_date"] is None and out["short_mmdd"] is None:
-        m_sd = _RE_SHORT_DATE_CN.search(text) or _RE_SHORT_DATE_PREFIX.search(text)
-        if m_sd:
-            mm, dd = int(m_sd.group(1)), int(m_sd.group(2))
-            if _safe_make_date(2024, mm, dd) is not None:
-                out["short_mmdd"] = (mm, dd)
-
-    m_part = _RE_VARIETY_PART.search(text)
-    if m_part:
-        out["part"] = m_part.group(1) or m_part.group(2) or m_part.group(3) or ""
-
-    for tag in _VARIETY_VERSION_TAGS:
-        if tag in text:
-            out["version_tag"] = tag
-            break
-
+    out["part"] = ir.part or ""
+    if ir.variety_tag and ir.variety_tag not in _VARIETY_SPECIAL_TAGS:
+        out["version_tag"] = ir.variety_tag
     for tag in _VARIETY_SPECIAL_TAGS:
         if tag in text:
             out["special_tag"] = tag
             break
-
     if any(k in text for k in _VARIETY_PROMO_JUNK):
         out["is_promo_junk"] = True
 
-    suffix_parts = [p for p in (out["part"], out["version_tag"]) if p]
+    out["content_variant"] = ir.content_variant or ""
+    # M-2: 一等 content_variant（如 Plus / Pure / Preview / Extra / Immersive）透传至 variety_suffix 防同集衍生版撞名吞片
+    suffix_parts: list[str] = []
+    for p in (out["part"], out["version_tag"]):
+        if p and p not in suffix_parts:
+            suffix_parts.append(p)
+    for cv_tok in (out["content_variant"].split(".") if out["content_variant"] else ()):
+        tok = cv_tok.strip()
+        if tok and tok not in suffix_parts and tok not in _VARIETY_SPECIAL_TAGS:
+            suffix_parts.append(tok)
     out["variety_suffix"] = ".".join(suffix_parts)
     return out
 
@@ -213,19 +212,11 @@ def match_tmdb_episode_from_seasons_full(
     special_tag: str = "",
     date_tolerance_days: int = 2,
 ) -> dict[str, Any] | None:
-    """用 TMDB `seasons_full` 真实单集列表精准反查综艺/剧集 `(season, episode, air_date, ep_title)`。
-
-    策略优先级：
-    1. 播出日期 `air_date` 精确命中（±0 天）→ 100% 对齐 TMDB 真实 SxxEyy；
-    2. 播出日期 `air_date` 容差窗口命中（±1~2 天，兼容网播 VIP 提前 1 天 / 时区差）→ 唯一最近集命中；
-    3. `先导片`/`超前企划` 在 S00 特别篇按关键词匹配；
-    4. `第N期` 在目标季单集标题中匹配 `第N期`（解决 E01 为先导片导致期数与集号偏移 +1 的综艺经典坑）。
-    """
+    """用 TMDB `seasons_full` 真实单集列表精准反查综艺/剧集 `(season, episode, air_date, ep_title)`。"""
     episodes = _iter_tmdb_episodes(tv_seasons_full)
     if not episodes:
         return None
 
-    # 若仅有 MM-DD（如 `04.12` / `4月12日`），结合目标季或最新季年份尝试补全完整日期
     target_date = air_date
     if target_date is None and short_mmdd is not None:
         cand_eps = [e for e in episodes if (cn_season is None or e["season_number"] == cn_season) and e["air_date"] is not None]
@@ -238,21 +229,21 @@ def match_tmdb_episode_from_seasons_full(
                     target_date = dt
                     break
 
-    # 1) & 2) 按播出日期 air_date 精确 / ±2 天窗口匹配
     if target_date is not None:
         pool = [e for e in episodes if e["air_date"] is not None]
         if cn_season is not None:
             season_pool = [e for e in pool if e["season_number"] == cn_season]
             if season_pool:
                 pool = season_pool
-
         exact = [e for e in pool if e["air_date"] == target_date]
         if exact:
-            # 特别篇优先 S00，常规期数优先正片季（sn > 0）
-            if special_tag:
-                exact.sort(key=lambda e: (0 if e["season_number"] == 0 else 1, -e["season_number"], e["episode_number"]))
-            else:
-                exact.sort(key=lambda e: (0 if e["season_number"] > 0 else 1, -e["season_number"], e["episode_number"]))
+            exact.sort(
+                key=lambda e: (
+                    0 if (e["season_number"] == 0 if special_tag else e["season_number"] > 0) else 1,
+                    -e["season_number"],
+                    e["episode_number"],
+                )
+            )
             picked = exact[0]
             return {
                 "season": picked["season_number"],
@@ -261,20 +252,16 @@ def match_tmdb_episode_from_seasons_full(
                 "ep_title": picked["name"],
                 "match_source": "tmdb_air_date_exact",
             }
-
         if date_tolerance_days > 0:
-            near: list[tuple[int, dict[str, Any]]] = []
-            for e in pool:
-                if not special_tag and e["season_number"] == 0:
-                    continue
-                diff = abs((e["air_date"] - target_date).days)
-                if 1 <= diff <= date_tolerance_days:
-                    near.append((diff, e))
+            near = [
+                (abs((e["air_date"] - target_date).days), e)
+                for e in pool
+                if (special_tag or e["season_number"] != 0) and 1 <= abs((e["air_date"] - target_date).days) <= date_tolerance_days
+            ]
             if near:
                 near.sort(key=lambda pair: (pair[0], -pair[1]["season_number"], pair[1]["episode_number"]))
                 best_diff = near[0][0]
                 tied = [pair[1] for pair in near if pair[0] == best_diff]
-                # 仅当最小日期差唯一命中（或同季仅 1 集）时采纳，避免双播日误判
                 if len(tied) == 1:
                     picked = tied[0]
                     return {
@@ -285,7 +272,6 @@ def match_tmdb_episode_from_seasons_full(
                         "match_source": f"tmdb_air_date_window_{best_diff}d",
                     }
 
-    # 3) 先导片 / 超前企划匹配 S00 特别篇
     if special_tag and period_no is None:
         kw = "先导" if "先导" in special_tag else ("超前" if "超前" in special_tag else special_tag[:2])
         s00_matches = [e for e in episodes if e["season_number"] == 0 and kw in e["name"]]
@@ -300,208 +286,23 @@ def match_tmdb_episode_from_seasons_full(
                 "match_source": "tmdb_s00_special",
             }
 
-    # 4) 第N期按 TMDB 单集标题反查（解决 E01 是先导片导致「第1期」实为 E02 的偏移问题）
     if period_no is not None and period_no > 0:
         regular_seasons = sorted({e["season_number"] for e in episodes if e["season_number"] > 0})
-        target_sn = cn_season if (cn_season is not None and cn_season in regular_seasons) else (regular_seasons[-1] if regular_seasons else None)
+        target_sn = cn_season if (cn_season is not None and cn_season in regular_seasons) else (regular_seasons[0] if regular_seasons else None)
         if target_sn is not None:
             season_eps = [e for e in episodes if e["season_number"] == target_sn]
             period_pat = re.compile(rf"第\s*0*{period_no}\s*期(?!\d)")
             by_title = [e for e in season_eps if period_pat.search(e["name"])]
-            if by_title:
-                picked = by_title[0]
+            picked = by_title[0] if by_title else next((e for e in season_eps if e["episode_number"] == period_no), None)
+            if picked is not None:
                 return {
                     "season": picked["season_number"],
                     "episode": picked["episode_number"],
                     "air_date": picked["air_date_str"],
                     "ep_title": picked["name"],
-                    "match_source": "tmdb_period_title",
-                }
-            # 标题未写明第N期时，如目标季已有该集号直接返回对应元数据
-            by_num = [e for e in season_eps if e["episode_number"] == period_no]
-            if by_num:
-                picked = by_num[0]
-                return {
-                    "season": picked["season_number"],
-                    "episode": picked["episode_number"],
-                    "air_date": picked["air_date_str"],
-                    "ep_title": picked["name"],
-                    "match_source": "tmdb_period_number",
+                    "match_source": "tmdb_period_title" if by_title else "tmdb_period_number",
                 }
     return None
-
-_TRACE = os.getenv("DEBUG", "0").strip().lower() in {"1", "true", "yes", "y", "on"}
-
-def _max_episode_number() -> int:
-    raw = str(os.getenv("XXM_GUESSIT_MAX_EPISODE") or "").strip()
-    if not raw:
-        return 9999
-    try:
-        n = int(raw)
-    except Exception:
-        return 9999
-    if n < 1:
-        return 9999
-    if n > 999999:
-        return 999999
-    return n
-
-
-_MAX_EPISODE_NUMBER = _max_episode_number()
-
-_VIDEO_EXTS = {
-    ".3g2",
-    ".3gp",
-    ".asf",
-    ".mp4",
-    ".mkv",
-    ".avi",
-    ".divx",
-    ".f4v",
-    ".flv",
-    ".m4v",
-    ".m2t",
-    ".m2ts",
-    ".mk3d",
-    ".mov",
-    ".mp2ts",
-    ".mpeg",
-    ".mpg",
-    ".mts",
-    ".ogm",
-    ".ogv",
-    ".qt",
-    ".rm",
-    ".rmvb",
-    ".tp",
-    ".trp",
-    ".ts",
-    ".vob",
-    ".webm",
-    ".wmv",
-    ".xvid",
-    ".iso",
-    ".cas",
-    ".zip"
-}
-
-
-class _SafeDict(dict):
-    def __missing__(self, key: object) -> str:
-        return ""
-
-
-def _join_guessit_value(value: object, *, sep: str = ".") -> str:
-    if value is None:
-        return ""
-    if isinstance(value, (list, tuple, set)):
-        parts = []
-        for x in value:
-            s = str(x or "").strip()
-            if s:
-                parts.append(s)
-        return sep.join(parts)
-    return str(value).strip()
-
-
-def _build_guessit_tags(info: dict) -> dict[str, str]:
-    screen_size = _join_guessit_value(info.get("screen_size"))
-    source = _join_guessit_value(info.get("source"))
-    video_codec = _join_guessit_value(info.get("video_codec"))
-    audio_codec = _join_guessit_value(info.get("audio_codec"))
-    audio_channels = _join_guessit_value(info.get("audio_channels"))
-    release_group = _join_guessit_value(info.get("release_group"))
-    container = _join_guessit_value(info.get("container"))
-    language = _join_guessit_value(info.get("language"))
-    subtitle_language = _join_guessit_value(info.get("subtitle_language"))
-    other = _join_guessit_value(info.get("other"))
-
-    flat = [screen_size, source, video_codec, audio_codec, audio_channels, language, subtitle_language, other, release_group]
-    flat = [x for x in flat if x]
-    tags_dot = ".".join(flat)
-    tags_space = " ".join(flat)
-    return {
-        "screen_size": screen_size,
-        "source": source,
-        "video_codec": video_codec,
-        "audio_codec": audio_codec,
-        "audio_channels": audio_channels,
-        "release_group": release_group,
-        "container": container,
-        "language": language,
-        "subtitle_language": subtitle_language,
-        "other": other,
-        "tags_dot": tags_dot,
-        "tags_space": tags_space,
-        "tags": tags_dot,
-    }
-
-
-def _trace(tag: str | None, message: str) -> None:
-    if not _TRACE:
-        return
-    prefix = "[guessit_fallback]"
-    if tag:
-        prefix = f"{prefix}[{tag}]"
-    logger.debug("%s %s", prefix, message)
-
-
-def sanitize_for_guessit(name: str) -> str:
-    s = str(name or "")
-    s = _RE_CJK.sub(" ", s)
-    s = _RE_SPECIAL.sub(" ", s)
-    s = _RE_INVALID_FS.sub(" ", s)
-    s = _RE_SPACES.sub(" ", s).strip()
-    return s
-
-
-def _clean_title(title: str) -> str:
-    s = str(title or "")
-    s = _RE_INVALID_FS.sub(" ", s)
-    s = _RE_SPACES.sub(" ", s).strip()
-    return s.strip(".")
-
-
-def _dot_title(title: str) -> str:
-    s = _clean_title(title)
-    if not s:
-        return ""
-    s = s.replace(" ", ".")
-    s = re.sub(r"\.+", ".", s).strip(".")
-    return s
-
-
-def _pick_episode(value: object) -> int | None:
-    if isinstance(value, int):
-        return value if value > 0 else None
-    if isinstance(value, list):
-        eps = []
-        for x in value:
-            if isinstance(x, int) and x > 0:
-                eps.append(x)
-        return min(eps) if eps else None
-    return None
-
-
-def _pick_leading_episode(base: str) -> int | None:
-    s = sanitize_for_guessit(base)
-    if not s:
-        return None
-    m = re.match(
-        rf"^\s*(\d{{1,4}})(?:\s*{_RE_EPISODE_VERSION_MARKER})?\s*(?:[-._\s]+|$)",
-        s,
-        re.IGNORECASE,
-    )
-    if not m:
-        return None
-    try:
-        ep = int(m.group(1))
-    except Exception as exc:
-        logger.debug("guessit int episode parse skipped: %s", exc)
-        return None
-    if ep <= 0 or ep > _MAX_EPISODE_NUMBER:
-        return None
-    return ep
 
 
 _DEFAULT_STRICT_KNOWN_EP_PATTERNS = [
@@ -514,26 +315,16 @@ def _load_strict_known_ep_patterns() -> list[str]:
     raw = str(os.getenv("XXM_GUESSIT_STRICT_KNOWN_EP_PATTERNS") or "").strip()
     if not raw:
         return list(_DEFAULT_STRICT_KNOWN_EP_PATTERNS)
-
     if raw.startswith("["):
         try:
             data = json.loads(raw)
             if isinstance(data, list):
-                out: list[str] = []
-                for x in data:
-                    s = str(x or "").strip()
-                    if s:
-                        out.append(s)
+                out = [str(x or "").strip() for x in data if str(x or "").strip()]
                 if out:
                     return out
         except Exception as exc:
             logger.debug("guessit fallback parse skipped: %s", exc)
-
-    parts: list[str] = []
-    for p in re.split(r"(?:\r?\n|;;)+", raw):
-        s = str(p or "").strip()
-        if s:
-            parts.append(s)
+    parts = [str(p or "").strip() for p in re.split(r"(?:\r?\n|;;)+", raw) if str(p or "").strip()]
     return parts or list(_DEFAULT_STRICT_KNOWN_EP_PATTERNS)
 
 
@@ -546,92 +337,30 @@ def _compile_strict_known_ep_rules() -> list[re.Pattern[str]]:
             rules.append(safe_compile_regex(p, re.IGNORECASE, max_length=2048))
         except Exception as exc:
             logger.warning("guessit_fallback 跳过不安全或非法扩展正则 pattern=%r err=%s", str(p)[:120], exc)
-            continue
     return rules
 
 
 _RE_STRICT_KNOWN_EP_RULES = _compile_strict_known_ep_rules()
 
 
-def _pick_known_episode_strict_detail(base: str) -> tuple[int | None, str | None]:
+def _pick_known_episode_strict(base: str) -> int | None:
     origin = str(base or "").strip()
     if not origin:
-        return None, None
-    s = origin
+        return None
     root, ext = os.path.splitext(origin)
-    if root and ext and ext.lower() in _VIDEO_EXTS:
-        s = root.strip()
-    if not s:
-        return None, None
+    s = root.strip() if (root and ext and ext.lower() in _VIDEO_EXTS) else origin
     for rule in _RE_STRICT_KNOWN_EP_RULES:
         m = rule.match(s)
         if not m:
             continue
-        try:
-            ep = int(m.group(1))
-        except Exception as exc:
-            logger.debug("guessit strict episode parse skipped: %s", exc)
-            continue
-        if ep <= 0 or ep > _MAX_EPISODE_NUMBER:
-            continue
-        return ep, None
-    return None, None
-
-
-def _pick_known_episode_strict(base: str) -> int | None:
-    ep, _ = _pick_known_episode_strict_detail(base)
-    return ep
-
-
-def _map_absolute_episode_to_season(abs_episode: int, tv_seasons: list[dict] | None) -> int | None:
-    if not tv_seasons or abs_episode <= 0:
-        return None
-    seasons: list[tuple[int, int]] = []
-    for raw in tv_seasons:
-        if not isinstance(raw, dict):
-            continue
-        sn = raw.get("season_number")
-        ec = raw.get("episode_count")
-        if not isinstance(sn, int) or not isinstance(ec, int):
-            continue
-        if sn <= 0 or ec <= 0:
-            continue
-        seasons.append((sn, ec))
-    if not seasons:
-        return None
-    seasons.sort(key=lambda x: x[0])
-    remaining = abs_episode
-    for sn, ec in seasons:
-        if remaining <= ec:
-            return sn
-        remaining -= ec
+        ep = parse_cn_number(m.group(1))
+        if ep is not None and 0 < ep <= _MAX_EPISODE_NUMBER:
+            return ep
     return None
 
 
-def _pick_latest_season(tv_seasons: list[dict] | None) -> tuple[int, int] | None:
-    if not tv_seasons:
-        return None
-    seasons: list[tuple[int, int]] = []
-    for raw in tv_seasons:
-        if not isinstance(raw, dict):
-            continue
-        sn = raw.get("season_number")
-        ec = raw.get("episode_count")
-        if not isinstance(sn, int) or not isinstance(ec, int):
-            continue
-        if sn <= 0 or ec <= 0:
-            continue
-        seasons.append((sn, ec))
-    if not seasons:
-        return None
-    seasons.sort(key=lambda x: x[0])
-    return seasons[-1]
-
-
 def _has_explicit_tv_season_number(tv_seasons: list[dict] | None, season_number: int) -> bool:
-    if not tv_seasons:
-        return False
-    for raw in tv_seasons:
+    for raw in tv_seasons or ():
         if not isinstance(raw, dict):
             continue
         try:
@@ -639,13 +368,12 @@ def _has_explicit_tv_season_number(tv_seasons: list[dict] | None, season_number:
                 return True
         except (TypeError, ValueError) as exc:
             logger.debug("guessit season_number parse skipped: %s", exc)
-            continue
     return False
 
 
 def _sanitize_guessit_season(season_raw: object, tv_seasons: list[dict] | None = None) -> int:
-    """INV-09A: 防止 guessit 把标题/文件名中的括号年份（1900–2100）误判为季号（如 S2026E05）。"""
-    if not isinstance(season_raw, int) or season_raw <= 0:
+    """INV-09A: 防止将年份（1900–2100）误判为季号（如 S2026E05）。"""
+    if not isinstance(season_raw, int) or isinstance(season_raw, bool) or season_raw <= 0:
         return 0
     if 1900 <= season_raw <= 2100 and not _has_explicit_tv_season_number(tv_seasons, season_raw):
         return 0
@@ -655,100 +383,10 @@ def _sanitize_guessit_season(season_raw: object, tv_seasons: list[dict] | None =
 def _pick_year(value: object) -> int | None:
     try:
         y = int(value) if value is not None else 0
-    except Exception as exc:
+    except (TypeError, ValueError) as exc:
         logger.debug("guessit year parse skipped: %s", exc)
         return None
-    if y < 1900 or y > 2100:
-        return None
-    return y
-
-
-@lru_cache(maxsize=4096)
-def _guessit_parse(
-    sanitized: str,
-    *,
-    media_type: str | None = None,
-    trace_tag: str | None = None,
-) -> dict:
-    try:
-        from guessit import guessit
-    except Exception as exc:
-        _trace(trace_tag, f"error: import guessit failed: {type(exc).__name__}: {exc}")
-        return {}
-
-    mt = str(media_type or "").strip().lower()
-    try:
-        if mt == "tv":
-            info = guessit(sanitized) or {}
-            if str(info.get("type") or "").lower() == "episode":
-                return info
-            return guessit(sanitized, options={"type": "episode"}) or {}
-        if mt == "movie":
-            return guessit(sanitized, options={"type": "movie"}) or {}
-        return guessit(sanitized) or {}
-    except Exception as exc:
-        _trace(trace_tag, f"error: guessit() failed: {type(exc).__name__}: {exc}")
-        return {}
-
-
-def _resolve_variety_or_cn_episode(
-    base: str,
-    *,
-    tv_seasons: list[dict] | None = None,
-    tv_seasons_full: list[dict] | None = None,
-    trace_tag: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """前置解析中文季集/综艺日期/期数，并优先用 TMDB `seasons_full` 精准反查 SxxEyy。"""
-    signals = parse_variety_signals(base)
-    if signals["is_promo_junk"]:
-        _trace(trace_tag, f"skip promo/trailer extra base={base!r}")
-        return signals, None
-
-    matched: dict[str, Any] | None = None
-    if tv_seasons_full and (
-        signals["air_date"] is not None
-        or signals["short_mmdd"] is not None
-        or signals["period_no"] is not None
-        or signals["special_tag"]
-    ):
-        matched = match_tmdb_episode_from_seasons_full(
-            tv_seasons_full,
-            air_date=signals["air_date"],
-            short_mmdd=signals["short_mmdd"],
-            cn_season=signals["cn_season"],
-            period_no=signals["period_no"],
-            special_tag=signals["special_tag"],
-        )
-        if matched:
-            _trace(
-                trace_tag,
-                f"variety tmdb match ({matched.get('match_source')}): S{matched['season']:02d}E{matched['episode']:02d}",
-            )
-            return signals, matched
-
-    # 无 seasons_full 命中时，若存在明确的「第N期」或中文「第N集」，直接按目标季映射
-    ep_candidate = signals["period_no"] or signals["cn_episode"]
-    if ep_candidate is not None and ep_candidate > 0:
-        sn = signals["cn_season"] or 0
-        if sn <= 0:
-            latest = _pick_latest_season(tv_seasons)
-            if latest:
-                # 综艺期数或连载中新季常领先 TMDB episode_count，优先落到最新正片季
-                if signals["period_no"] is not None or ep_candidate <= latest[1]:
-                    sn = latest[0]
-                else:
-                    sn = _map_absolute_episode_to_season(ep_candidate, tv_seasons) or latest[0]
-            else:
-                sn = 1
-        matched = {
-            "season": int(sn),
-            "episode": int(ep_candidate),
-            "air_date": signals["air_date"].isoformat() if signals["air_date"] else "",
-            "ep_title": "",
-            "match_source": "cn_period" if signals["period_no"] is not None else "cn_episode",
-        }
-        _trace(trace_tag, f"cn/period match ({matched['match_source']}): S{sn:02d}E{ep_candidate:02d}")
-    return signals, matched
+    return y if 1900 <= y <= 2100 else None
 
 
 def check_variety_extra_excluded(
@@ -758,23 +396,173 @@ def check_variety_extra_excluded(
     variety_extra_keywords: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
     """同步监控整理的综艺加更/衍生版排除策略（policy='exclude' 时返回 True + 命中关键词）。"""
-    pol = str(variety_extra_policy or "").strip().lower()
-    if pol != "exclude":
+    if str(variety_extra_policy or "").strip().lower() != "exclude":
         return False, ""
-    from app.services.monitor_organize import episode_seq, identify
+    from app.services.monitor_organize import episode_seq
 
-    parsed = identify.parse_media_name(file_name)
-    is_var = bool(parsed.is_variety or parsed.period_no is not None or parsed.date_period is not None or parsed.version_tag)
-    if not is_var:
-        # 即使不含期号，只要文件名明确命中加更/纯享/花絮等衍生关键词也按策略判定
-        hit, kw = episode_seq.is_variety_extra_file(file_name, extra_keywords=variety_extra_keywords)
-        return (hit, kw) if hit else (False, "")
+    ir = parse_media_path(file_name)
+    is_var = bool(ir.is_variety or ir.period_no is not None or ir.variety_date is not None or ir.variety_tag)
     hit, kw = episode_seq.is_variety_extra_file(
         file_name,
-        version_tag=parsed.version_tag,
+        version_tag=ir.variety_tag if is_var else "",
         extra_keywords=variety_extra_keywords,
     )
     return (hit, kw) if hit else (False, "")
+
+
+def _try_tmdb_season_direct_target(
+    origin: str,
+    base: str,
+    ext: str,
+    *,
+    series_title: str | None,
+    signals: dict[str, Any],
+    tv_seasons_full: list[dict] | None,
+    variety_episode_mode: str | None,
+    parent_dir: str,
+    trace_tag: str | None,
+) -> tuple[bool, str | None]:
+    """追剧 tmdb_season 精确对齐模式。返回 `(handled, target_name)`。"""
+    if str(variety_episode_mode or "").strip().lower() != "tmdb_season" or not tv_seasons_full:
+        return False, None
+    from app.services.monitor_organize import tmdb_season_matcher
+
+    has_explicit_regular_se = bool(re.search(r"(?<![A-Za-z0-9])S0*[1-9]\d?E\d{1,4}(?![A-Za-z0-9])", base, re.I))
+    has_var_sig = bool(
+        signals.get("period_no")
+        or signals.get("part")
+        or signals.get("version_tag")
+        or any(kw in base for kw in tmdb_season_matcher._SPECIAL_KEYWORDS)
+    )
+    has_var_or_date = bool(
+        has_var_sig
+        or (not has_explicit_regular_se and (signals.get("air_date") is not None or signals.get("short_mmdd") is not None))
+    )
+    if not has_var_or_date:
+        return False, None
+
+    show_title_clean = _clean_title(series_title or "")
+    idx = tmdb_season_matcher.TmdbEpisodeIndex(tv_seasons_full, show_title=show_title_clean)
+    mres = tmdb_season_matcher.match_file_to_tmdb_episode(idx, origin, parent_dir=parent_dir or show_title_clean)
+    if mres.matched and mres.season is not None and mres.episode is not None and not mres.needs_confirm:
+        min_w = (3 if idx.max_episode_in_season(0) >= 100 else 2) if mres.season == 0 else 2
+        target_name = tmdb_season_matcher.format_tmdb_season_filename(
+            show_title=show_title_clean or "video",
+            season=mres.season,
+            episode=mres.episode,
+            air_date=mres.tmdb_air_date or mres.parsed_date,
+            tmdb_title=mres.tmdb_title,
+            quality=mres.quality,
+            ext=ext,
+            min_ep_width=min_w,
+        )
+        _trace(trace_tag, f"tmdb_season matched S{mres.season:02d}E{mres.episode:0{min_w}d} -> {target_name!r}")
+        return True, target_name
+    return True, None
+
+
+def _resolve_episode_season_pair(
+    origin: str,
+    base: str,
+    *,
+    parent_dir: str,
+    tv_seasons: list[dict] | None,
+    tv_seasons_full: list[dict] | None,
+    signals: dict[str, Any],
+    variety_episode_mode: str | None,
+    bound_season: int | None,
+    locked_season: int | None,
+    dir_summary: DirEpisodeSummary | None,
+    sibling_names: Sequence[str] | None,
+    existing_dest_episodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None,
+    ongoing_latest_mode: bool,
+) -> tuple[int | None, int | None, str, str, bool]:
+    """统一走 media_parser + 5 级确定性定季，返回 `(season, episode, air_date, ep_title, use_slot_pad)`。"""
+    ir = parse_media_path(base, parent_dir=parent_dir)
+    if ir.is_extra and not _RE_EXPLICIT_SE.search(base):
+        return None, None, "", "", False
+
+    matched_air_date = signals["air_date"].isoformat() if signals.get("air_date") else ""
+    matched_ep_title = ""
+    use_slot_pad = False
+    eff_v_mode = str(variety_episode_mode or "").strip().lower()
+
+    # 1. 显式 SxxExx 优先于宽松规则
+    if ir.has_explicit_season and ir.has_explicit_episode and ir.season is not None and ir.ep_start is not None and _RE_EXPLICIT_SE.search(base):
+        return ir.season, ir.ep_start, matched_air_date, matched_ep_title, False
+
+    # 2. 综艺/日期 TMDB seasons_full 精准反查
+    if tv_seasons_full and (
+        signals.get("air_date") is not None
+        or signals.get("short_mmdd") is not None
+        or signals.get("period_no") is not None
+        or signals.get("special_tag")
+    ):
+        vm = match_tmdb_episode_from_seasons_full(
+            tv_seasons_full,
+            air_date=signals["air_date"],
+            short_mmdd=signals["short_mmdd"],
+            cn_season=signals["cn_season"],
+            period_no=signals["period_no"],
+            special_tag=signals["special_tag"],
+        )
+        if vm:
+            return (
+                int(vm["season"]),
+                int(vm["episode"]),
+                str(vm.get("air_date") or matched_air_date),
+                str(vm.get("ep_title") or ""),
+                False,
+            )
+
+    # 3. 仅有 MMDD 短日期（无期号无集号）：仅 slot 模式产出槽位集号，其余保守跳过
+    if signals.get("short_mmdd") is not None and signals.get("cn_episode") is None and signals.get("period_no") is None and ir.ep_start is None:
+        if eff_v_mode == "slot":
+            from app.services.monitor_organize import episode_seq
+
+            mm, dd = signals["short_mmdd"]
+            slot_ep = episode_seq.compute_variety_slot_episode(
+                None, mm * 100 + dd, str(signals.get("part") or ""), str(signals.get("version_tag") or "")
+            )
+            if slot_ep and slot_ep > 0:
+                dec = resolve_season_single(
+                    ir.with_updates(ep_start=int(slot_ep)),
+                    tv_seasons=tv_seasons,
+                    parent_dir=parent_dir,
+                    bound_season=bound_season,
+                    locked_season=locked_season,
+                    dir_summary=dir_summary,
+                    sibling_names=sibling_names,
+                    existing_dest_episodes=existing_dest_episodes,
+                    ongoing_latest_mode=ongoing_latest_mode,
+                )
+                return dec.season, int(slot_ep), matched_air_date, "", True
+        return None, None, matched_air_date, "", False
+
+    # 4. 常规/动漫/中文集号统一走 media_parser + 5 级确定性定季（彻底零盲猜最新季）
+    eff_ir = ir
+    if eff_ir.ep_start is None:
+        strict_ep = _pick_known_episode_strict(base)
+        if strict_ep is not None:
+            eff_ir = eff_ir.with_updates(ep_start=strict_ep, has_explicit_episode=True, media_type_hint="tv")
+    if eff_ir.ep_start is None:
+        return None, None, matched_air_date, "", False
+
+    dec = resolve_season_single(
+        eff_ir,
+        tv_seasons=tv_seasons,
+        parent_dir=parent_dir,
+        bound_season=bound_season,
+        locked_season=locked_season,
+        dir_summary=dir_summary,
+        sibling_names=sibling_names,
+        existing_dest_episodes=existing_dest_episodes,
+        ongoing_latest_mode=ongoing_latest_mode,
+    )
+    # M-3: 分割放送冲突/多篇章歧义置 needs_confirm=True 时保守不自动改名，彻底防洗版覆删前序集
+    if dec.needs_confirm:
+        return None, None, matched_air_date, "", False
+    return dec.season, dec.episode, matched_air_date, matched_ep_title, use_slot_pad
 
 
 def guessit_episode_target(
@@ -789,269 +577,115 @@ def guessit_episode_target(
     variety_extra_keywords: list[str] | tuple[str, ...] | None = None,
     global_identify_rules: list[dict[str, Any]] | None = None,
     trace_tag: str | None = None,
+    parent_dir: str = "",
+    sibling_names: Sequence[str] | None = None,
+    dir_summary: DirEpisodeSummary | None = None,
+    ongoing_latest_mode: bool = False,
+    locked_season: int | None = None,
+    existing_dest_episodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
 ) -> str | None:
+    """追剧剧集目标文件名生成（全量委托 media_parser + 5 级定季，零盲猜最新季）。"""
     origin = str(file_name or "").strip()
-    _trace(trace_tag, f"start file_name={origin!r} series_title={str(series_title or '').strip()!r} tv_seasons={len(tv_seasons or [])}")
     base, ext = os.path.splitext(origin)
-    if not base or not ext:
-        _trace(trace_tag, "skip: missing base/ext")
-        return None
-    if ext.lower() not in _VIDEO_EXTS:
-        _trace(trace_tag, f"skip: non-video ext={ext.lower()!r}")
+    if not base or not ext or ext.lower() not in _VIDEO_EXTS:
         return None
 
-    # v2.39.11: 追剧转存与监控整理共享全站「片名纠正」规则（屏蔽词/替换词/集号偏移/指定季号）
     ep_offset = 0
+    ep_override: int | None = None
     bound_season: int | None = None
+    words_outcome = None
     if global_identify_rules:
         from app.services.monitor_organize.identify_words import apply_global_identify_words
 
-        words_outcome = apply_global_identify_words(file_name=base, rules=global_identify_rules)
+        words_outcome = apply_global_identify_words(file_name=base, parent_dir=parent_dir, rules=global_identify_rules)
         if words_outcome.file_name and words_outcome.file_name.strip():
             base = words_outcome.file_name.strip()
         ep_offset = int(words_outcome.episode_offset or 0)
+        ep_override = words_outcome.episode_override
         if words_outcome.bound_season is not None:
-            try:
-                bound_season = int(words_outcome.bound_season)
-            except (TypeError, ValueError) as exc:
-                logger.debug("guessit bound_season parse skipped: %s", exc)
+            bound_season = int(words_outcome.bound_season)
 
-    # v2.38.3: 前置中文/综艺信号解析（播出日期 air_date → TMDB 真实 SxxEyy / 期数 / 中文集号 / 多版本防覆盖）
-    signals, variety_match = _resolve_variety_or_cn_episode(
-        base,
-        tv_seasons=tv_seasons,
-        tv_seasons_full=tv_seasons_full,
-        trace_tag=trace_tag,
+    signals = parse_variety_signals(base)
+    if signals["is_promo_junk"] and not _RE_EXPLICIT_SE.search(base):
+        return None
+
+    handled, tmdb_season_target = _try_tmdb_season_direct_target(
+        origin, base, ext,
+        series_title=series_title, signals=signals, tv_seasons_full=tv_seasons_full,
+        variety_episode_mode=variety_episode_mode, parent_dir=parent_dir, trace_tag=trace_tag,
     )
-    if signals["is_promo_junk"] and not re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
-        _trace(trace_tag, "skip: promo/trailer extra without explicit SxxExx")
-        return None
+    if handled:
+        return tmdb_season_target
 
-    # 追剧任务支持 tmdb_season（TMDB 全季与特别篇按播出日期+标题+上下部精准对齐 S00 / SXX 绝对集号）
-    if (
-        str(variety_episode_mode or "").strip().lower() == "tmdb_season"
-        and isinstance(tv_seasons_full, list)
-        and tv_seasons_full
-    ):
-        from app.services.monitor_organize import tmdb_season_matcher
+    season, episode, matched_air_date, matched_ep_title, use_slot_pad = _resolve_episode_season_pair(
+        origin, base,
+        parent_dir=parent_dir, tv_seasons=tv_seasons, tv_seasons_full=tv_seasons_full,
+        signals=signals, variety_episode_mode=variety_episode_mode,
+        bound_season=bound_season, locked_season=locked_season,
+        dir_summary=dir_summary, sibling_names=sibling_names,
+        existing_dest_episodes=existing_dest_episodes, ongoing_latest_mode=ongoing_latest_mode,
+    )
+    if ep_override is None and words_outcome is not None and words_outcome.pending_mpv2_rules and episode is not None:
+        from app.services.monitor_organize.identify_words import apply_pending_mpv2_offset_words
 
-        has_explicit_regular_se = bool(
-            re.search(r"(?<![A-Za-z0-9])S0*[1-9]\d?E\d{1,4}(?![A-Za-z0-9])", base, re.IGNORECASE)
-        )
-        has_variety_or_special_sig = bool(
-            signals.get("period_no")
-            or signals.get("part")
-            or signals.get("version_tag")
-            or any(kw in base for kw in tmdb_season_matcher._SPECIAL_KEYWORDS)
-        )
-        has_var_or_date = bool(
-            has_variety_or_special_sig
-            or (
-                not has_explicit_regular_se
-                and (signals.get("air_date") is not None or signals.get("short_mmdd") is not None)
-            )
-        )
-        if has_var_or_date:
-            show_title_clean = _clean_title(series_title or "")
-            idx = tmdb_season_matcher.TmdbEpisodeIndex(tv_seasons_full, show_title=show_title_clean)
-            mres = tmdb_season_matcher.match_file_to_tmdb_episode(idx, origin)
-            if mres.matched and mres.season is not None and mres.episode is not None and not mres.needs_confirm:
-                s00_pad = 3 if idx.max_episode_in_season(0) >= 100 else 2
-                min_w = s00_pad if mres.season == 0 else 2
-                target_name = tmdb_season_matcher.format_tmdb_season_filename(
-                    show_title=show_title_clean or "video",
-                    season=mres.season,
-                    episode=mres.episode,
-                    air_date=mres.tmdb_air_date or mres.parsed_date,
-                    tmdb_title=mres.tmdb_title,
-                    quality=mres.quality,
-                    ext=ext,
-                    min_ep_width=min_w,
-                )
-                _trace(
-                    trace_tag,
-                    f"tmdb_season matched S{mres.season:02d}E{mres.episode:0{min_w}d} -> {target_name!r}",
-                )
-                return target_name
-            _trace(
-                trace_tag,
-                f"tmdb_season skip(needs_confirm={mres.needs_confirm}): {'; '.join(mres.reasons)}",
-            )
-            return None
-
-    sanitized = sanitize_for_guessit(base)
-    _trace(trace_tag, f"sanitize base={base!r} -> sanitized={sanitized!r}")
-    info = _guessit_parse(sanitized, media_type="tv", trace_tag=trace_tag) if sanitized else {}
-    guessed_is_episode = str(info.get("type") or "").lower() == "episode"
-    _trace(trace_tag, f"guessit type={str(info.get('type') or '').lower()!r} title={info.get('title')!r} series={info.get('series')!r} season={info.get('season')!r} episode={info.get('episode')!r}")
-
-    season: int | None = None
-    episode: int | None = None
-    matched_air_date = signals["air_date"].isoformat() if signals["air_date"] else ""
-    matched_ep_title = ""
-
-    # 显式 SxxExx 优先于宽松规则，但若 TMDB 播出日期/期数已命中则直接采用
-    explicit_se_season_val = _sanitize_guessit_season(info.get("season"), tv_seasons)
-    explicit_se_season = explicit_se_season_val if explicit_se_season_val > 0 else None
-    explicit_se_episode = _pick_episode(info.get("episode")) if (guessed_is_episode and explicit_se_season) else None
-
-    if explicit_se_season is not None and explicit_se_episode is not None and re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
-        season = int(explicit_se_season)
-        episode = int(explicit_se_episode)
-    elif variety_match is not None:
-        season = int(variety_match["season"])
-        episode = int(variety_match["episode"])
-        if variety_match.get("air_date"):
-            matched_air_date = str(variety_match["air_date"])
-        if variety_match.get("ep_title"):
-            matched_ep_title = str(variety_match["ep_title"])
-    elif signals.get("short_mmdd") is not None and signals.get("cn_episode") is None:
-        if str(variety_episode_mode or "").strip().lower() == "slot":
-            from app.services.monitor_organize import episode_seq
-
-            mm, dd = signals["short_mmdd"]
-            slot_ep = episode_seq.compute_variety_slot_episode(
-                None,
-                mm * 100 + dd,
-                str(signals.get("part") or ""),
-                str(signals.get("version_tag") or ""),
-            )
-            if slot_ep and slot_ep > 0:
-                season = signals["cn_season"] or 1
-                episode = int(slot_ep)
-        if season is None or episode is None:
-            _trace(trace_tag, "skip: short_mmdd variety without TMDB seasons_full match")
-            return None
-    else:
-        if not sanitized:
-            _trace(trace_tag, "skip: sanitized empty")
-            return None
-        strict_known_episode, _ = _pick_known_episode_strict_detail(base)
-        if strict_known_episode is not None:
-            _trace(trace_tag, f"match strict-known pattern -> episode={strict_known_episode!r}")
-
-        season_raw = _sanitize_guessit_season(info.get("season"), tv_seasons)
-        season = season_raw if season_raw > 0 else (signals["cn_season"] or 0)
-        episode = _pick_episode(info.get("episode")) if guessed_is_episode else None
-        inferred_abs = False
-        if strict_known_episode is not None:
-            episode = strict_known_episode
-            season = signals["cn_season"] or 0
-            inferred_abs = True
-            _trace(trace_tag, f"episode override strict-known -> season={season!r} episode={episode!r}")
-        if episode is None:
-            episode = _pick_known_episode_strict(base)
-            if episode is not None:
-                inferred_abs = True
-                _trace(trace_tag, f"episode strict-known -> episode={episode!r}")
-            else:
-                # 若文件名含完整播出日期（如 20250412）或 MMDD 短日期但 TMDB 未命中，禁止把日期前导数字误当集号
-                if signals["air_date"] is None and signals["short_mmdd"] is None:
-                    episode = _pick_leading_episode(base)
-                    inferred_abs = True
-                    _trace(trace_tag, f"episode fallback leading-number -> episode={episode!r}")
-        if episode is None:
-            _trace(trace_tag, "skip: episode not found")
-            return None
-        if season <= 0:
-            mapped_season = None
-            if inferred_abs or guessed_is_episode:
-                latest = _pick_latest_season(tv_seasons)
-                if latest and episode <= latest[1]:
-                    mapped_season = latest[0]
-                else:
-                    mapped_season = _map_absolute_episode_to_season(episode, tv_seasons)
-            if mapped_season:
-                season = mapped_season
-                _trace(trace_tag, f"season missing -> mapped by tmdb seasons: S{season:02d}E{episode:02d}")
-            else:
-                if tv_seasons:
-                    _trace(trace_tag, "skip: season missing and tmdb seasons can't map")
-                    return None
-                season = 1
-                _trace(trace_tag, "season missing -> default season=1")
-
-    if bound_season is not None and bound_season >= 0:
-        season = bound_season
-    if ep_offset and episode is not None and episode > 0:
-        episode = max(1, int(episode) + int(ep_offset))
-
+        p_ep, p_season = apply_pending_mpv2_offset_words(words_outcome, current_ep=episode)
+        if p_ep is not None:
+            ep_override = p_ep
+        if p_season is not None:
+            season = p_season
+    if ep_override is not None and ep_override > 0:
+        episode = ep_override
+    elif ep_offset and episode is not None and episode > 0:
+        episode = max(1, int(episode) + ep_offset)
     if season is None or episode is None or season < 0 or episode <= 0:
-        _trace(trace_tag, "skip: invalid resolved season/episode")
         return None
 
-    title = _clean_title(series_title or info.get("title") or info.get("series") or "")
+    ir = parse_media_path(base, parent_dir=parent_dir)
+    title = _clean_title(series_title or ir.clean_title or "")
     if not title:
-        _trace(trace_tag, "skip: title empty")
         return None
 
     template = str(rename_template or "").strip() or "{title}.S{season}E{episode}{ext}"
     if "{ext}" not in template:
         template = f"{template}{{ext}}"
 
-    # 同步监控整理的综艺命名策略（slot Emby 4 位槽位编号 + season00 加更归入特别篇）
-    use_slot_pad = False
     eff_v_mode = str(variety_episode_mode or "").strip().lower()
     eff_v_extra = str(variety_extra_policy or "").strip().lower()
-    has_variety_hint = bool(
-        signals.get("period_no")
-        or signals.get("short_mmdd") is not None
-        or signals.get("part")
-        or signals.get("version_tag")
-        or (variety_match is not None)
-    )
-    if eff_v_mode == "slot" and signals.get("short_mmdd") is not None and not signals.get("period_no") and variety_match is None:
-        use_slot_pad = True
+    has_variety_hint = bool(signals.get("period_no") or signals.get("short_mmdd") is not None or signals.get("part") or signals.get("version_tag"))
     if has_variety_hint:
-        from app.services.monitor_organize import episode_seq, identify
+        from app.services.monitor_organize import episode_seq
 
         if eff_v_extra == "season00":
             is_extra_hit, _ = episode_seq.is_variety_extra_file(
-                origin,
-                version_tag=str(signals.get("version_tag") or ""),
-                extra_keywords=variety_extra_keywords,
+                origin, version_tag=str(signals.get("version_tag") or ""), extra_keywords=variety_extra_keywords
             )
             if is_extra_hit:
                 season = 0
         if eff_v_mode == "slot":
-            parsed_var = identify.parse_media_name(origin)
-            short_dp = (
-                signals["short_mmdd"][0] * 100 + signals["short_mmdd"][1]
-                if signals.get("short_mmdd") is not None
-                else None
-            )
+            short_dp = signals["short_mmdd"][0] * 100 + signals["short_mmdd"][1] if signals.get("short_mmdd") is not None else None
             slot_ep = episode_seq.compute_variety_slot_episode(
-                signals.get("period_no") or parsed_var.period_no or (episode if episode and episode < 100 and signals.get("short_mmdd") is None else None),
-                parsed_var.date_period or short_dp,
-                str(signals.get("part") or parsed_var.part or ""),
-                str(signals.get("version_tag") or parsed_var.version_tag or ""),
+                signals.get("period_no") or ir.period_no or (episode if episode < 100 and signals.get("short_mmdd") is None else None),
+                ir.variety_date or short_dp,
+                str(signals.get("part") or ir.part or ""),
+                str(signals.get("version_tag") or ir.variety_tag or ""),
             )
-            if slot_ep is not None and slot_ep > 0:
-                episode = int(slot_ep)
-                use_slot_pad = True
+            if slot_ep and slot_ep > 0:
+                episode, use_slot_pad = int(slot_ep), True
 
-    # 综艺多版本防碰撞（Emby/Jellyfin 原生多版本规范 `<name> SxxEyy - <label>.ext`）：
-    # 若文件名包含「上/中/下」或「加更版/纯享版/沉浸版」且模板未显式引用相关变量，自动在扩展名前附加 ` - <suffix>`，
-    # 既避免同集上下半场/加更版被判重吞掉，又让媒体库自动合并为同一 TMDB 剧集的多版本下拉项。
     variety_suffix = str(signals.get("variety_suffix") or "").strip()
-    if (
-        variety_suffix
-        and not any(tok in template for tok in ("{variety_suffix}", "{part}", "{version_tag}", "{variant}", "{orig}", "{orig_base}"))
-    ):
+    if variety_suffix and not any(tok in template for tok in ("{variety_suffix}", "{part}", "{version_tag}", "{variant}", "{orig}", "{orig_base}")):
         if use_slot_pad:
-            period_prefix = f"第{int(signals['period_no'])}期." if signals.get("period_no") else ""
-            slot_tail = ".".join(p for p in (period_prefix.rstrip("."), str(signals.get("part") or ""), str(signals.get("version_tag") or "")) if p)
+            period_prefix = f"第{int(signals['period_no'])}期" if signals.get("period_no") else ""
+            slot_tail = ".".join(p for p in (period_prefix, str(signals.get("part") or ""), str(signals.get("version_tag") or "")) if p)
             if slot_tail:
                 template = template.replace("{ext}", f".{slot_tail}{{ext}}", 1)
         else:
             template = template.replace("{ext}", " - {variety_suffix}{ext}", 1)
 
-    from app.services.media_tags import merge_media_tags
+    from app.services.media_tags import extract_media_tags
+    from app.services.monitor_organize.naming import truncate_filename_utf8
 
-    tags = merge_media_tags(_build_guessit_tags(info), origin)
-    origin_full = origin
-    origin_base = base
-    period_str = f"{int(signals['period_no']):02d}" if signals.get("period_no") else ""
+    tags = extract_media_tags(origin)
     ep_str = f"{episode:04d}" if use_slot_pad else f"{episode:02d}"
     season_str = f"{season:02d}"
     ctx = _SafeDict(
@@ -1067,132 +701,30 @@ def guessit_episode_target(
             "season_episode": f"S{season_str}E{ep_str}",
             "year": matched_air_date[:4] if matched_air_date else "",
             "air_date": matched_air_date,
-            "period": period_str,
+            "period": f"{int(signals['period_no']):02d}" if signals.get("period_no") else "",
             "period_num": str(signals.get("period_no") or ""),
             "part": str(signals.get("part") or ""),
             "version_tag": str(signals.get("version_tag") or ""),
-            "variant": str(signals.get("version_tag") or ""),
-            "variant_suffix": f".{signals['version_tag']}" if signals.get("version_tag") else "",
+            "content_variant": str(signals.get("content_variant") or ""),
+            "variant": str(signals.get("version_tag") or signals.get("content_variant") or ""),
+            "variant_suffix": f".{signals['version_tag']}" if signals.get("version_tag") else (f".{signals['content_variant']}" if signals.get("content_variant") else ""),
             "variety_suffix": variety_suffix,
             "ep_title": _clean_title(matched_ep_title),
             "ext": ext,
-            "orig": origin_full,
-            "orig_base": origin_base,
-            "orig_base_dot": _dot_title(origin_base),
+            "orig": origin,
+            "orig_base": base,
+            "orig_base_dot": _dot_title(base),
         }
     )
     try:
         target = template.format_map(ctx)
     except Exception as exc:
-        _trace(trace_tag, f"error: template.format failed: {type(exc).__name__}: {exc}")
+        _trace(trace_tag, f"template.format failed: {exc}")
         target = f"{title}.S{season:02d}E{episode:02d}{ext}"
-    target = _RE_INVALID_FS.sub(" ", str(target or ""))
-    target = re.sub(r"\s*\.\s*", ".", target)
-    target = re.sub(r"\.{2,}", ".", target)
-    target = _RE_SPACES.sub(" ", target).strip()
+    target = _RE_SPACES.sub(" ", re.sub(r"\.{2,}", ".", re.sub(r"\s*\.\s*", ".", _RE_INVALID_FS.sub(" ", str(target or ""))))).strip()
     if ext and not target.lower().endswith(ext.lower()):
         target = f"{target}{ext}"
-    target = target.strip(". ")
-    from app.services.monitor_organize.naming import truncate_filename_utf8
-
-    target = truncate_filename_utf8(target)
-    _trace(trace_tag, f"done target={target!r}")
-    return target
-
-
-@lru_cache(maxsize=4096)
-def _guessit_episode_numbers_cached(
-    sanitized_base: str,
-    tv_seasons_tuple: tuple | None,
-) -> tuple[int | None, int | None]:
-    """Cached implementation - tv_seasons must be tuple or None."""
-    tv_seasons = (
-        [{"season_number": s, "episode_count": e} for s, e in tv_seasons_tuple]
-        if tv_seasons_tuple
-        else None
-    )
-    info = _guessit_parse(sanitized_base, media_type="tv")
-    guessed_is_episode = str(info.get("type") or "").lower() == "episode"
-
-    season = _sanitize_guessit_season(info.get("season"), tv_seasons)
-    episode = _pick_episode(info.get("episode")) if guessed_is_episode else None
-    inferred_abs = False
-
-    strict_known_episode, _ = _pick_known_episode_strict_detail(sanitized_base)
-    if strict_known_episode is not None:
-        episode = strict_known_episode
-        season = 0
-        inferred_abs = True
-    if episode is None:
-        episode = _pick_known_episode_strict(sanitized_base)
-        if episode is not None:
-            inferred_abs = True
-        else:
-            episode = _pick_leading_episode(sanitized_base)
-            if episode is not None:
-                inferred_abs = True
-
-    if episode is None:
-        return None, None
-
-    if season <= 0:
-        mapped_season = None
-        if inferred_abs or guessed_is_episode:
-            latest = _pick_latest_season(tv_seasons)
-            if latest and episode <= latest[1]:
-                mapped_season = latest[0]
-            else:
-                mapped_season = _map_absolute_episode_to_season(episode, tv_seasons)
-        if mapped_season:
-            season = mapped_season
-        else:
-            if tv_seasons:
-                return None, None
-            season = 1
-
-    if season <= 0 or episode <= 0:
-        return None, None
-    return season, episode
-
-
-@lru_cache(maxsize=4096)
-def _guessit_title_episode_numbers_cached(
-    sanitized_title: str,
-    tv_seasons_tuple: tuple | None,
-) -> tuple[int | None, int | None]:
-    """Parse season/episode from a share title without requiring a video extension."""
-    tv_seasons = (
-        [{"season_number": s, "episode_count": e} for s, e in tv_seasons_tuple]
-        if tv_seasons_tuple
-        else None
-    )
-    info = _guessit_parse(sanitized_title, media_type="tv")
-    guessed_is_episode = str(info.get("type") or "").lower() == "episode"
-    if not guessed_is_episode:
-        return None, None
-
-    season = _sanitize_guessit_season(info.get("season"), tv_seasons)
-    episode = _pick_episode(info.get("episode"))
-    if episode is None or (1900 <= episode <= 2100):
-        return None, None
-
-    if season <= 0:
-        mapped_season = None
-        latest = _pick_latest_season(tv_seasons)
-        if latest and episode <= latest[1]:
-            mapped_season = latest[0]
-        else:
-            mapped_season = _map_absolute_episode_to_season(episode, tv_seasons)
-        if mapped_season:
-            season = mapped_season
-        else:
-            if tv_seasons:
-                return None, None
-            season = 1
-
-    if season <= 0 or episode <= 0:
-        return None, None
-    return season, episode
+    return truncate_filename_utf8(target.strip(". "))
 
 
 def guessit_episode_numbers(
@@ -1201,61 +733,30 @@ def guessit_episode_numbers(
     tv_seasons: list[dict] | None = None,
     tv_seasons_full: list[dict] | None = None,
     trace_tag: str | None = None,
+    parent_dir: str = "",
+    sibling_names: Sequence[str] | None = None,
+    dir_summary: DirEpisodeSummary | None = None,
+    ongoing_latest_mode: bool = False,
 ) -> tuple[int | None, int | None]:
+    """提取视频文件 `(season, episode)`（委托 media_parser + 5 级定季，绝不盲猜最新季）。"""
     origin = str(file_name or "").strip()
     base, ext = os.path.splitext(origin)
-    if not base or not ext:
+    if not base or not ext or ext.lower() not in _VIDEO_EXTS:
         return None, None
-    if ext.lower() not in _VIDEO_EXTS:
+    signals = parse_variety_signals(base)
+    if signals["is_promo_junk"] and not _RE_EXPLICIT_SE.search(base):
         return None, None
-
-    signals, variety_match = _resolve_variety_or_cn_episode(
-        base,
-        tv_seasons=tv_seasons,
-        tv_seasons_full=tv_seasons_full,
-        trace_tag=trace_tag,
+    season, episode, _ad, _et, _slot = _resolve_episode_season_pair(
+        origin, base,
+        parent_dir=parent_dir, tv_seasons=tv_seasons, tv_seasons_full=tv_seasons_full,
+        signals=signals, variety_episode_mode=None,
+        bound_season=None, locked_season=None,
+        dir_summary=dir_summary, sibling_names=sibling_names,
+        existing_dest_episodes=None, ongoing_latest_mode=ongoing_latest_mode,
     )
-    if signals["is_promo_junk"] and not re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
+    if season is None or episode is None or season <= 0 or episode <= 0:
         return None, None
-    if variety_match is not None and not re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
-        sn = int(variety_match["season"])
-        ep = int(variety_match["episode"])
-        if sn > 0 and ep > 0:
-            return sn, ep
-
-    # v2.39.10: 行首短集号（如 `26—老猫.iso` / `02-老猫.mkv` / `08_无水印.mp4`）
-    if signals["air_date"] is None and signals["short_mmdd"] is None and not re.search(r"S\d{1,2}E\d{1,4}", base, re.IGNORECASE):
-        m_lead = re.match(r"^\s*0*(\d{1,3})\s*(?:—+|–+|-+|_+|\s+|\.)\s*(.+)$", base)
-        if m_lead:
-            ep_val = int(m_lead.group(1))
-            tail = m_lead.group(2).strip()
-            is_unit_tail = bool(re.match(r"^(?:p|k|fps|bit|hz|mb|gb|tb|月|日|年)(?:\b|[\s._\-]|$)", tail, re.I))
-            is_year_tail = bool(re.match(r"^(?:19|20)\d{2}(?:\b|[\s._\-]|$)", tail))
-            if (
-                1 <= ep_val <= 999
-                and ep_val not in (480, 576, 720)
-                and not is_unit_tail
-                and not is_year_tail
-                and not re.match(r"^\d", tail)
-            ):
-                return 1, ep_val
-
-    sanitized = sanitize_for_guessit(base)
-    _trace(trace_tag, f"file sanitize origin={origin!r} -> sanitized={sanitized!r}")
-    if not sanitized:
-        return None, None
-
-    # Convert tv_seasons to hashable tuple for caching
-    if tv_seasons:
-        tv_seasons_tuple = tuple(
-            (s.get("season_number", 0), s.get("episode_count", 0))
-            for s in tv_seasons
-            if isinstance(s, dict)
-        )
-    else:
-        tv_seasons_tuple = None
-
-    return _guessit_episode_numbers_cached(sanitized, tv_seasons_tuple)
+    return int(season), int(episode)
 
 
 def guessit_title_episode_numbers(
@@ -1263,26 +764,20 @@ def guessit_title_episode_numbers(
     *,
     tv_seasons: list[dict] | None = None,
     trace_tag: str | None = None,
+    parent_dir: str = "",
+    ongoing_latest_mode: bool = False,
 ) -> tuple[int | None, int | None]:
+    """从分享标题（无扩展名）提取 `(season, episode)`（委托 media_parser + 5 级定季，绝不盲猜最新季）。"""
     origin = str(title or "").strip()
     if not origin:
         return None, None
-
-    sanitized = sanitize_for_guessit(origin)
-    _trace(trace_tag, f"title sanitize origin={origin!r} -> sanitized={sanitized!r}")
-    if not sanitized:
+    ir = parse_media_path(origin, parent_dir=parent_dir, treat_as_path=False)
+    if ir.ep_start is None or ir.ep_start <= 0 or (1900 <= ir.ep_start <= 2100):
         return None, None
-
-    if tv_seasons:
-        tv_seasons_tuple = tuple(
-            (s.get("season_number", 0), s.get("episode_count", 0))
-            for s in tv_seasons
-            if isinstance(s, dict)
-        )
-    else:
-        tv_seasons_tuple = None
-
-    return _guessit_title_episode_numbers_cached(sanitized, tv_seasons_tuple)
+    dec = resolve_season_single(ir, tv_seasons=tv_seasons, parent_dir=parent_dir, ongoing_latest_mode=ongoing_latest_mode)
+    if dec.season <= 0 or dec.episode is None or dec.episode <= 0:
+        return None, None
+    return int(dec.season), int(dec.episode)
 
 
 def guessit_media_target(
@@ -1300,6 +795,12 @@ def guessit_media_target(
     variety_extra_keywords: list[str] | tuple[str, ...] | None = None,
     global_identify_rules: list[dict[str, Any]] | None = None,
     trace_tag: str | None = None,
+    parent_dir: str = "",
+    sibling_names: Sequence[str] | None = None,
+    dir_summary: DirEpisodeSummary | None = None,
+    ongoing_latest_mode: bool = False,
+    locked_season: int | None = None,
+    existing_dest_episodes: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
 ) -> str | None:
     mt = str(media_type or "").strip().lower()
     if mt not in {"movie", "tv"}:
@@ -1316,52 +817,39 @@ def guessit_media_target(
             variety_extra_keywords=variety_extra_keywords,
             global_identify_rules=global_identify_rules,
             trace_tag=trace_tag,
+            parent_dir=parent_dir,
+            sibling_names=sibling_names,
+            dir_summary=dir_summary,
+            ongoing_latest_mode=ongoing_latest_mode,
+            locked_season=locked_season,
+            existing_dest_episodes=existing_dest_episodes,
         )
 
     origin = str(file_name or "").strip()
-    _trace(trace_tag, f"start(movie) file_name={origin!r} tmdb_title={str(tmdb_title or '').strip()!r} tmdb_year={tmdb_year!r}")
     base, ext = os.path.splitext(origin)
-    if not base or not ext:
-        _trace(trace_tag, "skip(movie): missing base/ext")
+    if not base or not ext or ext.lower() not in _VIDEO_EXTS:
         return None
-    if ext.lower() not in _VIDEO_EXTS:
-        _trace(trace_tag, f"skip(movie): non-video ext={ext.lower()!r}")
-        return None
-
     if global_identify_rules:
         from app.services.monitor_organize.identify_words import apply_global_identify_words
 
-        words_outcome = apply_global_identify_words(file_name=base, rules=global_identify_rules)
-        if words_outcome.file_name and words_outcome.file_name.strip():
-            base = words_outcome.file_name.strip()
+        wo = apply_global_identify_words(file_name=base, parent_dir=parent_dir, rules=global_identify_rules)
+        if wo.file_name and wo.file_name.strip():
+            base = wo.file_name.strip()
 
-    sanitized = sanitize_for_guessit(base)
-    _trace(trace_tag, f"sanitize(movie) base={base!r} -> sanitized={sanitized!r}")
-    if not sanitized:
-        _trace(trace_tag, "skip(movie): sanitized empty")
+    ir = parse_media_path(base, parent_dir=parent_dir)
+    if ir.is_extra:
         return None
-
-    info = _guessit_parse(sanitized, media_type="movie", trace_tag=trace_tag)
-    _trace(trace_tag, f"guessit(movie) type={str(info.get('type') or '').lower()!r} title={info.get('title')!r} year={info.get('year')!r}")
-    if str(info.get("type") or "").lower() != "movie":
-        _trace(trace_tag, "skip(movie): guessit type is not movie")
-        return None
-
-    title = _clean_title(tmdb_title or info.get("title") or info.get("movie") or "")
+    title = _clean_title(tmdb_title or ir.clean_title or "")
     if not title:
-        _trace(trace_tag, "skip(movie): title empty")
         return None
-
-    year = _pick_year(tmdb_year) or _pick_year(info.get("year"))
+    year = _pick_year(tmdb_year) or _pick_year(ir.year)
     dot = _dot_title(title)
     template = str(movie_rename_template or "").strip() or "{title_dot}.{year}{ext}"
     if "{ext}" not in template:
         template = f"{template}{{ext}}"
-    from app.services.media_tags import merge_media_tags
+    from app.services.media_tags import extract_media_tags
 
-    tags = merge_media_tags(_build_guessit_tags(info), origin)
-    origin_full = origin
-    origin_base = base
+    tags = extract_media_tags(origin)
     ctx = _SafeDict(
         {
             **tags,
@@ -1375,27 +863,20 @@ def guessit_media_target(
             "season_episode": "",
             "year": str(year) if year else "",
             "ext": ext,
-            "orig": origin_full,
-            "orig_base": origin_base,
-            "orig_base_dot": _dot_title(origin_base),
+            "orig": origin,
+            "orig_base": base,
+            "orig_base_dot": _dot_title(base),
         }
     )
     try:
         target = template.format_map(ctx)
     except Exception as exc:
-        _trace(trace_tag, f"error: movie template.format failed: {type(exc).__name__}: {exc}")
+        _trace(trace_tag, f"movie template.format failed: {exc}")
         target = f"{dot}.{year}{ext}" if year else f"{dot}{ext}"
-    target = _RE_INVALID_FS.sub(" ", str(target or ""))
-    target = re.sub(r"\s*\.\s*", ".", target)
-    target = re.sub(r"\.{2,}", ".", target)
-    target = _RE_SPACES.sub(" ", target).strip()
-    target = re.sub(r"\.(?:\s*\.)+", ".", target)
-    target = re.sub(r"\(\s*\)", "", target).strip()
+    target = re.sub(r"\(\s*\)", "", _RE_SPACES.sub(" ", re.sub(r"\.{2,}", ".", re.sub(r"\s*\.\s*", ".", _RE_INVALID_FS.sub(" ", str(target or "")))))).strip()
     if ext and not target.lower().endswith(ext.lower()):
         target = f"{target}{ext}"
-    target = target.strip(". ")
-    _trace(trace_tag, f"done(movie) target={target!r}")
-    return target
+    return target.strip(". ")
 
 
 def resolve_drama_ai_fallback_target(
@@ -1411,7 +892,7 @@ def resolve_drama_ai_fallback_target(
     sibling_names: list[str] | None = None,
     circuit_state: dict[str, int] | None = None,
 ) -> str | None:
-    """v2.40.0: 追剧任务可选 AI 识别兜底（仅当规则与 guessit 均无法提取有效季/集号时调用全局大模型，含 3 次失败熔断）。"""
+    """追剧任务可选 AI 识别兜底（仅当规则与 media_parser 均无法提取有效季/集号时调用，含 3 次失败熔断）。"""
     state = circuit_state if circuit_state is not None else {}
     if int(state.get("failures") or 0) >= 3:
         return None
@@ -1427,16 +908,11 @@ def resolve_drama_ai_fallback_target(
             if not cfg.enabled or not cfg.api_key:
                 state["failures"] = 3
                 return None
-            candidates = []
-            if tmdb_id and int(tmdb_id) > 0:
-                candidates.append(
-                    {
-                        "tmdb_id": int(tmdb_id),
-                        "media_type": "movie" if str(media_type or "").lower() == "movie" else "tv",
-                        "title": title,
-                        "year": tmdb_year,
-                    }
-                )
+            candidates = (
+                [{"tmdb_id": int(tmdb_id), "media_type": "movie" if str(media_type or "").lower() == "movie" else "tv", "title": title, "year": tmdb_year}]
+                if (tmdb_id and int(tmdb_id) > 0)
+                else []
+            )
             ai_res = ai_provider.identify_with_ai(
                 config=cfg,
                 file_name=filename,
@@ -1459,41 +935,31 @@ def resolve_drama_ai_fallback_target(
     if mt == "movie":
         tpl = str(movie_rename_template or "").strip() or "{title}.{year}{ext}"
         yr = str(tmdb_year or ai_res.get("year") or "").strip()
-        rendered = _SafeDict({"title": title, "title_dot": _dot_title(title), "year": yr, "ext": ext})
         try:
-            out = tpl.format_map(rendered)
-            out = re.sub(r"\.{2,}", ".", out).strip(".")
-            return out if out else None
+            out = re.sub(r"\.{2,}", ".", tpl.format_map(_SafeDict({"title": title, "title_dot": _dot_title(title), "year": yr, "ext": ext}))).strip(".")
+            return out or None
         except Exception as exc:
             logger.debug("drama AI fallback movie format failed: %s", exc)
             return f"{title}.{yr}{ext}" if yr else f"{title}{ext}"
 
-    ep_raw = ai_res.get("episode")
-    sn_raw = ai_res.get("season") or 1
     try:
-        ep = int(ep_raw)
-        sn = max(0, int(sn_raw))
+        ep = int(ai_res.get("episode"))
+        sn = max(0, int(ai_res.get("season") or 1))
     except (TypeError, ValueError) as exc:
-        logger.debug("drama AI fallback invalid episode/season ep=%r sn=%r err=%s", ep_raw, sn_raw, exc)
+        logger.debug("drama AI fallback invalid ep/sn: %s", exc)
         return None
     if ep <= 0:
         return None
     tpl = str(tv_rename_template or "").strip() or "{title}.S{season}E{episode}{ext}"
     rendered = _SafeDict(
         {
-            "title": title,
-            "title_dot": _dot_title(title),
-            "year": str(tmdb_year or ""),
-            "season": f"{sn:02d}",
-            "episode": f"{ep:02d}",
-            "season_episode": f"S{sn:02d}E{ep:02d}",
-            "ext": ext,
+            "title": title, "title_dot": _dot_title(title), "year": str(tmdb_year or ""),
+            "season": f"{sn:02d}", "episode": f"{ep:02d}", "season_episode": f"S{sn:02d}E{ep:02d}", "ext": ext,
         }
     )
     try:
-        out = tpl.format_map(rendered)
-        out = re.sub(r"\.{2,}", ".", out).strip(".")
-        return out if out else f"{title}.S{sn:02d}E{ep:02d}{ext}"
+        out = re.sub(r"\.{2,}", ".", tpl.format_map(rendered)).strip(".")
+        return out or f"{title}.S{sn:02d}E{ep:02d}{ext}"
     except Exception as exc:
         logger.debug("drama AI fallback tv format failed: %s", exc)
         return f"{title}.S{sn:02d}E{ep:02d}{ext}"

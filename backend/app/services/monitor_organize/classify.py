@@ -9,9 +9,10 @@ match 为空（None/{}）表示兜底规则，必然会命中——所以每种 
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
-from typing import Any
+from typing import Any, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -21,6 +22,45 @@ from app.models.category_rule import CategoryRule
 logger = logging.getLogger(__name__)
 
 MEDIA_TYPES = ("movie", "tv")
+
+
+@dataclass(frozen=True)
+class CategoryRuleSnapshot:
+    """不可变分类规则快照（纯 Python 值对象，零 ORM Session 引用，可安全跨线程池共享）。"""
+
+    id: int | None
+    media_type: str
+    name: str
+    target: str
+    match_json: str | None
+    sort_order: int = 0
+    enabled: bool = True
+
+
+CategoryRuleLike = CategoryRule | CategoryRuleSnapshot
+
+
+def snapshot_rule(rule: CategoryRuleLike) -> CategoryRuleSnapshot:
+    if isinstance(rule, CategoryRuleSnapshot):
+        return rule
+    return CategoryRuleSnapshot(
+        id=getattr(rule, "id", None),
+        media_type=str(getattr(rule, "media_type", "") or ""),
+        name=str(getattr(rule, "name", "") or ""),
+        target=str(getattr(rule, "target", "") or ""),
+        match_json=getattr(rule, "match_json", None),
+        sort_order=int(getattr(rule, "sort_order", 0) or 0),
+        enabled=bool(getattr(rule, "enabled", True)),
+    )
+
+
+def snapshot_rules_by_type(
+    rules_by_type: dict[str, Sequence[CategoryRuleLike]] | None,
+) -> dict[str, list[CategoryRuleSnapshot]]:
+    out: dict[str, list[CategoryRuleSnapshot]] = {}
+    for mt, rules in (rules_by_type or {}).items():
+        out[str(mt)] = [snapshot_rule(r) for r in (rules or ())]
+    return out
 
 # 默认规则表：target 是「相对目标根的多段路径」，与通用媒体库结构一致：
 #   /媒体库/电影/{动画电影, 国语电影, 外语电影}
@@ -111,7 +151,7 @@ def _load_match(raw: str | None) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def rule_to_dict(rule: CategoryRule) -> dict[str, Any]:
+def rule_to_dict(rule: CategoryRuleLike) -> dict[str, Any]:
     return {
         "id": rule.id,
         "media_type": rule.media_type,
@@ -148,7 +188,7 @@ def seed_default_rules(db: Session) -> int:
     return created
 
 
-def find_rule_by_name(rules: list[CategoryRule], name: str) -> CategoryRule | None:
+def find_rule_by_name(rules: Sequence[CategoryRuleLike], name: str) -> CategoryRuleLike | None:
     """按分类名找规则（没有 TMDB 元数据时，`is_variety` 这类强信号直接兜到「综艺」）。"""
     target = str(name or "").strip()
     if not target:
@@ -159,7 +199,7 @@ def find_rule_by_name(rules: list[CategoryRule], name: str) -> CategoryRule | No
     return None
 
 
-def find_rule_by_target(rules: list[CategoryRule], target: str) -> CategoryRule | None:
+def find_rule_by_target(rules: Sequence[CategoryRuleLike], target: str) -> CategoryRuleLike | None:
     """按目标路径找规则（同样用于强信号兜底：知道该落 `电视剧/综艺` 时不必再看元数据）。"""
     wanted = str(target or "").strip().strip("/")
     if not wanted:
@@ -186,7 +226,7 @@ _FALLBACK_PATH_PRIOR_SEGMENTS = frozenset(
 )
 
 
-def match_rule_by_path(rules: list[CategoryRule], segments: set[str]) -> CategoryRule | None:
+def match_rule_by_path(rules: Sequence[CategoryRuleLike], segments: set[str]) -> CategoryRuleLike | None:
     """路径强先验：父路径里出现某规则的分类目录名（综艺/韩剧/国漫…）就按它分类。
 
     规则的 `target` 末段就是分类目录名（`电视剧/综艺` → 综艺），拿它和真实目录名比对。
@@ -252,8 +292,10 @@ def upgrade_legacy_defaults(db: Session) -> int:
     return replaced
 
 
-def load_rules(db: Session, *, media_type: str | None = None, create_defaults: bool = True) -> dict[str, list[CategoryRule]]:
-    """按 media_type 分组返回启用的规则（按 sort_order、id 排序）。"""
+def load_rules(
+    db: Session, *, media_type: str | None = None, create_defaults: bool = True
+) -> dict[str, list[CategoryRuleSnapshot]]:
+    """按 media_type 分组返回启用的不可变规则快照（按 sort_order、id 排序，零 ORM Session 引用）。"""
     if create_defaults:
         seed_default_rules(db)
 
@@ -262,9 +304,9 @@ def load_rules(db: Session, *, media_type: str | None = None, create_defaults: b
         stmt = stmt.where(CategoryRule.media_type == media_type)
     stmt = stmt.order_by(CategoryRule.media_type, CategoryRule.sort_order, CategoryRule.id)
 
-    grouped: dict[str, list[CategoryRule]] = {mt: [] for mt in MEDIA_TYPES}
+    grouped: dict[str, list[CategoryRuleSnapshot]] = {mt: [] for mt in MEDIA_TYPES}
     for rule in db.scalars(stmt):
-        grouped.setdefault(rule.media_type, []).append(rule)
+        grouped.setdefault(rule.media_type, []).append(snapshot_rule(rule))
     return grouped
 
 
@@ -338,7 +380,7 @@ def _match_one(match: dict[str, Any], details: dict[str, Any] | None) -> tuple[b
     return True, ", ".join(reasons)
 
 
-def match_rule(rules: list[CategoryRule], details: dict[str, Any]) -> tuple[CategoryRule | None, str]:
+def match_rule(rules: Sequence[CategoryRuleLike], details: dict[str, Any]) -> tuple[CategoryRuleLike | None, str]:
     """按顺序匹配，第一个命中即返回。返回 (规则, 命中说明)。"""
     for rule in rules:
         matched, reason = _match_one(_load_match(rule.match_json), details)
@@ -361,7 +403,7 @@ def match_details(details: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def resolve_target_dir(target_root: str, rule: CategoryRule | None) -> str:
+def resolve_target_dir(target_root: str, rule: CategoryRuleLike | None) -> str:
     """把 target_root 与规则里的 target 拼成网盘目标目录（避免双斜杠）。"""
     root = (target_root or "").rstrip("/")
     if rule is None or not (rule.target or "").strip():
@@ -371,6 +413,7 @@ def resolve_target_dir(target_root: str, rule: CategoryRule | None) -> str:
 
 
 __all__ = [
+    "CategoryRuleSnapshot",
     "DEFAULT_CATEGORY_RULES",
     "LEGACY_DEFAULT_TARGETS",
     "MEDIA_TYPES",
@@ -386,4 +429,6 @@ __all__ = [
     "resolve_target_dir",
     "rule_to_dict",
     "seed_default_rules",
+    "snapshot_rule",
+    "snapshot_rules_by_type",
 ]

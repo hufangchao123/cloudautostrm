@@ -39,39 +39,7 @@ from app.services.dl302_settings import (
 
 logger = logging.getLogger(__name__)
 
-_VIDEO_EXTS = {
-    ".3g2",
-    ".3gp",
-    ".asf",
-    ".mp4",
-    ".mkv",
-    ".avi",
-    ".divx",
-    ".f4v",
-    ".flv",
-    ".m4v",
-    ".m2t",
-    ".m2ts",
-    ".mk3d",
-    ".mov",
-    ".mp2ts",
-    ".mpeg",
-    ".mpg",
-    ".mts",
-    ".ogm",
-    ".ogv",
-    ".qt",
-    ".rm",
-    ".rmvb",
-    ".tp",
-    ".trp",
-    ".ts",
-    ".vob",
-    ".webm",
-    ".wmv",
-    ".xvid",
-    ".iso"
-}
+from app.services.media_parser.types import VIDEO_EXTS as _VIDEO_EXTS
 _CAS_EXTS = {".cas"}
 
 DRIVE_TYPE_ROUTE_MAP = {
@@ -180,38 +148,52 @@ _SIDECAR_MULTI_SUFFIX_RE = re.compile(
 
 
 def _truncate_component_utf8(segment: str, *, max_bytes: int = _MAX_COMPONENT_UTF8_BYTES) -> str:
-    """v2.50.0 (M-02): 按 UTF-8 字节长度安全截断超长目录/文件名（防 Linux Errno 36），
-    保留 .strm/.nfo/多段字幕（.chs.ass 等）及海报后缀，并基于共享视频主干计算一致短哈希保证 Emby 挂靠。
+    """v2.50.0 (M-02) / v2.63.0 (GAP-02): 按 UTF-8 字节长度安全截断超长目录/文件名（防 Linux Errno 36），
+    保留 .strm/.nfo/多段字幕（.chs.ass 等）/海报及 -mediainfo.json 后缀，统一 240B / 207B 主干预算，并硬保 <=255B。
     """
     raw = str(segment or "").strip()
     if not raw:
         return raw
+    eff_max = min(int(max_bytes or _MAX_COMPONENT_UTF8_BYTES), 255)
     encoded = raw.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return raw
     m = _SIDECAR_MULTI_SUFFIX_RE.match(raw)
     if m and len(m.group("suffix").encode("utf-8")) <= 64:
-        base = m.group("stem")
-        suffix = m.group("suffix")
+        base, suffix = m.group("stem"), m.group("suffix")
+        if len(encoded) <= eff_max and len(base.encode("utf-8")) <= eff_max - 24:
+            return raw
         digest = hashlib.sha1(base.encode("utf-8")).hexdigest()[:8]
         tail = f"_{digest}{suffix}"
         tail_bytes = len(tail.encode("utf-8"))
-        # 统一预留固定后缀槽位（24 字节），确保同作品 .strm / .nfo / .chs.ass 等截断后共享完全一致的 stem
-        uniform_budget = max_bytes - 9 - 24
-        budget = max(16, min(max_bytes - tail_bytes, uniform_budget))
+        # 统一预留固定后缀槽位（24 字节），确保同作品 .strm / .nfo / .chs.ass 等截断后共享完全一致的 stem (207B)
+        uniform_budget = eff_max - 9 - 24
+        budget = max(16, min(eff_max - tail_bytes, uniform_budget))
     else:
-        base = raw
-        suffix = ""
+        if len(encoded) <= eff_max:
+            return raw
+        base, suffix = raw, ""
         digest = hashlib.sha1(encoded).hexdigest()[:8]
         tail = f"_{digest}"
         tail_bytes = len(tail.encode("utf-8"))
-        budget = max(16, max_bytes - tail_bytes)
+        budget = max(16, eff_max - tail_bytes)
     prefix_bytes = base.encode("utf-8")[:budget]
     # 避免把多字节 UTF-8 字符从中间劈开
     safe_prefix = prefix_bytes.decode("utf-8", errors="ignore").rstrip(" ._-")
     if not safe_prefix:
         safe_prefix = "strm"
-    return f"{safe_prefix}{tail}"
+    out = f"{safe_prefix}{tail}"
+    if len(out.encode("utf-8")) > 255:
+        hard_budget = max(1, 255 - len(tail.encode("utf-8")))
+        clamped_prefix = base.encode("utf-8")[:hard_budget].decode("utf-8", errors="ignore").rstrip(" ._-")
+        if clamped_prefix and len((clamped_prefix + tail).encode("utf-8")) <= 255:
+            out = f"{clamped_prefix}{tail}"
+        else:
+            h8 = hashlib.sha1(encoded).hexdigest()[:8]
+            b_keep = encoded[: 255 - 9].decode("utf-8", errors="ignore").rstrip(" ._-") or "strm"
+            out = f"{b_keep}_{h8}"
+    return out
+
+
+truncate_component_utf8 = _truncate_component_utf8
 
 
 def _safe_strm_path_parts(clean_parts: list[str]) -> list[str]:
@@ -395,22 +377,18 @@ def _list_active_dl302_accounts(db: Session) -> list[DriveAccount]:
 
 
 def list_strm_source_accounts(db: Session) -> list[DriveAccount]:
-    return [row for row in _list_active_dl302_accounts(db) if account_supports_strm_302(row)[0]]
+    from app.services.drive_account_roles import get_account_role
+    return [row for row in _list_active_dl302_accounts(db) if get_account_role(row) != "sub_player" and account_supports_strm_302(row)[0]]
 
 
 def list_strm_cookie_missing_accounts(db: Session) -> list[dict[str, Any]]:
+    from app.services.drive_account_roles import get_account_role
     skipped: list[dict[str, Any]] = []
     for row in _list_active_dl302_accounts(db):
+        if get_account_role(row) == "sub_player": continue
         supported, reason = account_supports_strm_302(row)
         if not supported:
-            skipped.append(
-                {
-                    "account_id": int(getattr(row, "id", 0) or 0),
-                    "name": str(getattr(row, "name", "") or ""),
-                    "drive_type": str(getattr(row, "drive_type", "") or ""),
-                    "reason": reason or "tv_only_no_cookie",
-                }
-            )
+            skipped.append({"account_id": int(getattr(row, "id", 0) or 0), "name": str(getattr(row, "name", "") or ""), "drive_type": str(getattr(row, "drive_type", "") or ""), "reason": reason or "tv_only_no_cookie"})
     return skipped
 
 
@@ -1404,11 +1382,12 @@ def cleanup_dl302_strm_outputs(*, root_dir: str, mode: str) -> dict[str, Any]:
         root = Path(str(root_dir or "").strip() or "/strm")
         manifest_path = root / f"{_MANIFEST_PREFIX}{norm_mode}.json"
         hashes_path = root / f"{_HASHES_PREFIX}{norm_mode}.json"
-        previous_files = _load_manifest(manifest_path)
-        removed_files = 0
-        for relative_strm_path in previous_files:
-            if _delete_managed_file(root, relative_strm_path):
-                removed_files += 1
+        from app.services.dl302_strm_parts.manifest_store import (
+            clear_manifest_entries_detached,
+            collect_all_manifest_rel_paths_for_cleanup,
+        )
+        previous_files = collect_all_manifest_rel_paths_for_cleanup(root_dir=root, mode=norm_mode, manifest_path=manifest_path)
+        removed_files = sum(1 for rel_p in previous_files if _delete_managed_file(root, rel_p))
         for meta_path in (manifest_path, hashes_path):
             try:
                 if meta_path.exists() or meta_path.is_symlink():
@@ -1417,10 +1396,8 @@ def cleanup_dl302_strm_outputs(*, root_dir: str, mode: str) -> dict[str, Any]:
                 logger.debug("删除 STRM 元数据文件失败 path=%s err=%s", meta_path, exc)
         with _MANIFEST_SUMMARY_LOCK:
             _MANIFEST_SUMMARY_CACHE.pop(str(manifest_path), None)
-        return {
-            "ok": True,
-            "removed_files": removed_files,
-        }
+        clear_manifest_entries_detached(root_dir=root, mode=norm_mode)
+        return {"ok": True, "removed_files": removed_files}
     finally:
         _release_strm_root_lock(lock_key)
 
@@ -1467,7 +1444,8 @@ def get_dl302_strm_summary(db: Session, *, mode: str | None = None) -> dict[str,
     accounts = list_strm_source_accounts(db)
     cookie_missing_accounts = list_strm_cookie_missing_accounts(db)
     path_ready_account_count = sum(1 for account in accounts if list_account_strm_sources(config, account))
-    file_count, dir_count = _get_manifest_counts_cached(Path(root_dir) / f"{_MANIFEST_PREFIX}{effective_mode}.json")
+    from app.services.dl302_strm_parts.manifest_store import get_summary_counts_with_fallback
+    file_count, dir_count = get_summary_counts_with_fallback(db, root_dir=root_dir, mode=effective_mode)
     return {
         "enabled": bool(config.get("strm_enabled")),
         "mode": "independent" if effective_mode == "independent" else "auto",
@@ -2552,10 +2530,9 @@ def reconcile_orphan_strm_files(
                 "message": "未检测到已配置 STRM 扫描路径的启用网盘账号，已跳过孤儿回收以保护存量目录",
             }
 
+        from app.services.dl302_strm_parts.manifest_store import finalize_orphan_reconcile_manifest, load_effective_manifest_rel_paths
         norm_mode = _normalize_strm_mode(effective_mode)
-        manifest_path = root / f"{_MANIFEST_PREFIX}{norm_mode}.json"
-        has_valid_manifest, loaded_manifest = _load_manifest_with_state(manifest_path)
-        manifest_files = set(loaded_manifest)
+        has_valid_manifest, manifest_files = load_effective_manifest_rel_paths(root, norm_mode, db=db)
         # STAGING-B2: 首次尚未建立本系统 manifest 时，正式回收（dry_run=False，含 04:17 定时巡检）必须 Fail-Closed 跳过，
         # 绝不把外部挂载目录中的存量 .strm 移入 .trash/。
         if not has_valid_manifest and not dry_run:
@@ -2574,7 +2551,7 @@ def reconcile_orphan_strm_files(
         disk_count = 0
         orphan_count = 0
         skipped_unmanaged_external = 0
-        orphans: list[str] = []
+        orphans: list[str] = []; trashed_rel_paths: list[str] = []
         trashed_count = 0
         trashed_sidecars = 0
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2604,6 +2581,7 @@ def reconcile_orphan_strm_files(
                             dst.parent.mkdir(parents=True, exist_ok=True)
                             shutil.move(str(abs_path), str(dst))
                             trashed_count += 1
+                            trashed_rel_paths.append(rel_posix)
                             # M-5: 多集目录清理单条孤儿 .strm 时，同步将同 stem 的 -mediainfo.json / .nfo 移入 .trash/
                             stem = abs_path.stem
                             for sc_name in (f"{stem}-mediainfo.json", f"{stem}.nfo"):
@@ -2644,15 +2622,10 @@ def reconcile_orphan_strm_files(
         if dry_run:
             _do_reconcile_walk()
         else:
-            with write_gate(
-                db,
-                task="STRM 孤儿对账",
-                module="strm_reconcile",
-                action="reconcile",
-                register_heartbeat=False,
-                use_heavy_slot=True,
-            ):
+            with write_gate(db, task="STRM 孤儿对账", module="strm_reconcile", action="reconcile", register_heartbeat=False, use_heavy_slot=True):
                 _do_reconcile_walk()
+            if trashed_count > 0:
+                finalize_orphan_reconcile_manifest(db, root_dir=root, mode=norm_mode, trashed_rel_paths=trashed_rel_paths)
 
         summary = (
             f"{'[预览] ' if dry_run else ''}STRM 孤儿对账完成：缓存应有 {len(expected_set)}，磁盘 {disk_count}，"

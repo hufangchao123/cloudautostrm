@@ -10,6 +10,9 @@ from urllib.parse import quote, unquote, urlencode, urljoin
 
 import requests
 
+from app.core.net_safety import is_same_origin, validate_outbound_url
+from app.services.media_post.drivers.safe_http import safe_media_request
+
 
 logger = logging.getLogger(__name__)
 
@@ -232,10 +235,21 @@ class Fnv_refresh_v2:
     def _discover_js_files(self) -> list[str]:
         html = self._fetch_text(f"{self.endpoint}/v/")
         scripts = re.findall(r'src="([^"]+\.js)"', html)
-        return [urljoin(self.endpoint, item) for item in scripts]
+        safe_urls: list[str] = []
+        for item in scripts:
+            cand = urljoin(self.endpoint, item)
+            if not is_same_origin(self.endpoint, cand):
+                continue
+            try:
+                validate_outbound_url(cand)
+            except ValueError as exc:
+                logger.debug("%s: 跳过非法外部 JS 地址 %s: %s", self.plugin_name, cand, exc)
+                continue
+            safe_urls.append(cand)
+        return safe_urls
 
     def _fetch_text(self, url: str) -> str:
-        response = self.session.get(url, timeout=5)
+        response = safe_media_request("GET", url, session=self.session, timeout=5)
         response.raise_for_status()
         return response.text
 
@@ -254,8 +268,10 @@ class Fnv_refresh_v2:
             **self._cookie_headers(),
         }
         try:
-            response = self.session.post(
+            response = safe_media_request(
+                "POST",
                 url,
+                session=self.session,
                 headers=headers,
                 data=self._serialize_data(payload).encode("utf-8"),
                 timeout=5,
@@ -309,9 +325,10 @@ class Fnv_refresh_v2:
             headers.get("authx", "<无签名>"),
         )
         try:
-            response = self.session.request(
+            response = safe_media_request(
                 method.upper(),
                 url,
+                session=self.session,
                 headers=headers,
                 params=params,
                 data=body_text.encode("utf-8"),
@@ -414,12 +431,25 @@ class Fnv_refresh_v2:
 
     def _get_matching_library_ids(self, target_path: str) -> list[str]:
         payload = self._request("GET", f"{self.API_PREFIX}/mdb/list")
-        libraries = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            logger.warning("%s: 获取媒体库列表响应为空，请检查服务地址或 Trim-MC-token 配置", self.plugin_name)
+            return []
+        code = payload.get("code")
+        libraries = payload.get("data")
+        # GAP-13: fnOS 1.2.1011 鉴权失效返回 code=10003 或缺失 data 时安全空值容错并提示 Trim-MC-token
+        if code == 10003 or libraries is None:
+            logger.warning(
+                "%s: 飞牛影视返回异常或缺少 data（code=%s msg=%s），请检查并更新 Trim-MC-token 凭据",
+                self.plugin_name,
+                code,
+                self._payload_message(payload),
+            )
+            return []
         if not isinstance(libraries, list) or not libraries:
             logger.warning(
                 "%s: 获取媒体库列表失败或为空 code=%s msg=%s",
                 self.plugin_name,
-                payload.get("code") if isinstance(payload, dict) else None,
+                code,
                 self._payload_message(payload),
             )
             return []
@@ -441,15 +471,18 @@ class Fnv_refresh_v2:
             f"{self.API_PREFIX}/mdb/scan/{library_id}",
             data={"dir_list": [target_path]},
         )
-        ok = bool(payload and payload.get("code") == 0)
+        ok = bool(isinstance(payload, dict) and payload.get("code") == 0)
         if not ok:
+            code = payload.get("code") if isinstance(payload, dict) else None
+            hint = "（请检查并更新 Trim-MC-token）" if code == 10003 or (isinstance(payload, dict) and "data" not in payload) else ""
             logger.warning(
-                "%s: 触发扫描失败 library_id=%s path=%s code=%s msg=%s",
+                "%s: 触发扫描失败 library_id=%s path=%s code=%s msg=%s%s",
                 self.plugin_name,
                 library_id,
                 target_path,
-                payload.get("code") if isinstance(payload, dict) else None,
+                code,
                 self._payload_message(payload),
+                hint,
             )
         return ok
 
@@ -563,7 +596,8 @@ class Fnv_refresh_v2:
 
     def _is_auth_failure(self, payload: dict[str, Any]) -> bool:
         code = payload.get("code")
-        if code in {-2, 401, 403}:
+        # GAP-13: fnOS 1.2.1011 鉴权失效常返回 code=10003
+        if code in {-2, 401, 403, 10003}:
             return True
         message = self._payload_message(payload).lower()
         return "token" in message and ("invalid" in message or "expired" in message or "失效" in message)

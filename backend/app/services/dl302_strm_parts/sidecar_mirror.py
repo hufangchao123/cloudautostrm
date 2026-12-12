@@ -29,6 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import is_path_within, is_same_origin, validate_outbound_url, validate_strm_root_path
+from app.core.path_utils import escape_like as _escape_like
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.core.playback_contract import DL2_DRIVE_TYPE_TO_KEY
@@ -133,12 +134,9 @@ class _SidecarCandidate:
 
 
 def shutdown_sidecar_mirror_executor(*, wait: bool = False) -> None:
-    """服务退出时通知伴随镜像任务协作停止（兼容钩子）。"""
-    _ = wait
-    _MIRROR_SHUTDOWN_EVENT.set()
-    _MIRROR_CANCEL_EVENT.set()
-
-
+    _ = wait; _MIRROR_SHUTDOWN_EVENT.set(); _MIRROR_CANCEL_EVENT.set()
+def reset_sidecar_mirror_shutdown() -> None:
+    _MIRROR_SHUTDOWN_EVENT.clear(); _MIRROR_CANCEL_EVENT.clear()
 def _is_stop_requested() -> bool:
     return _MIRROR_SHUTDOWN_EVENT.is_set() or _MIRROR_CANCEL_EVENT.is_set()
 
@@ -254,10 +252,6 @@ def _is_retryable_download_exception(exc: Exception) -> bool:
     if isinstance(exc, (_TransientHttpStatusError, requests.exceptions.SSLError, requests.exceptions.ConnectionError, requests.exceptions.Timeout, ConnectionResetError, TimeoutError)):
         return True
     return False
-
-
-def _escape_like(text: str) -> str:
-    return str(text or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def is_allowed_sidecar_filename(
@@ -549,9 +543,7 @@ def _default_download_sidecar(
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_name(
-        f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.part"
-    )
+    tmp_path = target_path.with_name(f".strmtmp.{secrets.token_hex(6)}")
     for link_attempt in range(2):
         force_fresh = link_attempt > 0
         resolved = core_client.resolve_direct_link(

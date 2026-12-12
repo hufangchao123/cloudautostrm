@@ -18,7 +18,7 @@ class DriveAccountBase(BaseModel):
 
 
 class DriveAccountCreateIn(DriveAccountBase):
-    pass
+    promote_master_account_id: int | None = Field(default=None, ge=1)
 
 
 class DriveAccountUpdateIn(BaseModel):
@@ -102,6 +102,13 @@ class DriveAccountOut(BaseModel):
     dl2_cooldown_remaining_s: int = 0
     dl2_daily_redirects: int = 0
     dl2_quota_exhausted: bool = False
+    account_role: str = "standalone"
+    master_account_id: int | None = None
+    master_playback_policy: str = "master_fallback_only"
+    offload_mode: str = "auto"
+    replica_cache_dir: str = "/_cloudautostrm_play_cache"
+    replica_quota_gb: int = 200
+    storage_space: str = "personal"
     created_at: datetime
     updated_at: datetime
 
@@ -114,6 +121,13 @@ class DriveAccountBatchActionIn(BaseModel):
     dl2_max_qps: float | None = Field(default=None, ge=0.0, le=50.0)
     dl2_daily_redirect_limit: int | None = Field(default=None, ge=0, le=1_000_000)
     account_group: str | None = Field(default=None, max_length=48)
+    account_role: str | None = Field(default=None, max_length=32)
+    master_account_id: int | None = Field(default=None, ge=1)
+    master_playback_policy: str | None = Field(default=None, max_length=32)
+    offload_mode: str | None = Field(default=None, max_length=32)
+    replica_cache_dir: str | None = Field(default=None, max_length=256)
+    replica_quota_gb: int | None = Field(default=None, ge=0, le=1_000_000)
+    storage_space: str | None = Field(default=None, max_length=16)
     proxy_url: str | None = Field(default=None, max_length=512)
     clear_proxy: bool = False
     force_delete: bool = False

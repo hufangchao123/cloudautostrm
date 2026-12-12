@@ -37,6 +37,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request
+from app.core.path_utils import escape_like as _escape_like
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.media_post import ExternalMediaTarget
@@ -52,10 +53,9 @@ logger = logging.getLogger(__name__)
 
 PROTECTED_SEGMENTS = {"/", "/_回收", "/.", "/.."}
 SIDECAR_SUFFIXES = (".nfo", ".jpg", ".jpeg", ".png", "-mediainfo.json", ".mediainfo.json")
-VIDEO_EXTS = {
-    ".mp4", ".mkv", ".mov", ".m4v", ".avi", ".ts", ".rmvb", ".flv", ".wmv",
-    ".webm", ".mpg", ".mpeg", ".iso", ".strm", ".m2ts", ".vob", ".mts",
-}
+from app.services.media_parser.types import VIDEO_EXTS as _MP_VIDEO_EXTS
+
+VIDEO_EXTS = _MP_VIDEO_EXTS | frozenset({".strm"})
 
 
 def detect_scope(path: str) -> str:
@@ -140,10 +140,6 @@ def _segments_contain_subseq(haystack: list[str], needles: list[str]) -> bool:
         if haystack[i : i + n_len] == needles:
             return True
     return False
-
-
-def _escape_like(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 _GENERIC_SUBDIR_NAMES: frozenset[str] = frozenset(
@@ -453,11 +449,18 @@ def _cleanup_db_rows(
 
 
 def _refresh_emby(db: Session, work_path: str) -> list[dict[str, Any]]:
+    # v2.66.0: 严格传局部 paths=[work_path] 禁止裸调全服 /Library/Refresh，同步记账 StorageMutationEvent
+    clean_wp = str(work_path or "").strip()
+    if not clean_wp:
+        return []
+    from app.services.storage_mutation_bus import emit_simple_mutation
+
+    emit_simple_mutation(source="library_delete", ops=["delete"], paths=[clean_wp], rebuild_strm=False, refresh_media=False)
     results: list[dict[str, Any]] = []
     targets = db.execute(select(ExternalMediaTarget).where(ExternalMediaTarget.enabled.is_(True))).scalars().all()
     for target in targets:
         try:
-            outcome = media_refresh.refresh_target(db, target, trigger="library_delete")
+            outcome = media_refresh.refresh_target(db, target, paths=[clean_wp], trigger="library_delete")
         except Exception as exc:  # pragma: no cover - 外部库异常不影响删除结果
             logger.warning("刷新外部媒体库失败 target=%s err=%s", getattr(target, "id", None), exc)
             outcome = {"ok": False, "message": str(exc)}

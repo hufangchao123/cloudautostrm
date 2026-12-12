@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { Loader2, RefreshCw } from 'lucide-vue-next'
+import { AlertCircle, CheckCircle2, Loader2, PlugZap } from 'lucide-vue-next'
 
-import { fetchRemoteLibraries } from '@/api/mediaTargets'
+import { probeDraftMediaTarget } from '@/api/mediaTargets'
 import MonitorModal from '@/components/business/monitor/MonitorModal.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -56,6 +56,7 @@ const dialog = reactive({
 
 const remoteLibraries = ref<RemoteLibraryItem[]>([])
 const loadingRemote = ref(false)
+const draftProbeStatus = ref<{ ok: boolean; message: string } | null>(null)
 
 const isEdit = computed(() => Boolean(props.target))
 const isFnv = computed(() => dialog.form.kind === 'fnv')
@@ -136,6 +137,7 @@ function resetForm() {
   dialog.form.path_prefix = row?.path_prefix || ''
   dialog.form.enabled = row ? Boolean(row.enabled) : true
   remoteLibraries.value = []
+  draftProbeStatus.value = null
 }
 
 watch(
@@ -146,18 +148,55 @@ watch(
 )
 
 async function loadRemoteLibs() {
-  if (!props.target?.id) return
+  const url = dialog.form.url.trim()
+  if (!url || !/^https?:\/\//i.test(url)) {
+    toast.error('请先填写合法的服务器地址（以 http:// 或 https:// 开头）')
+    return
+  }
+  if (!isEdit.value && dialog.form.kind !== 'fnv' && !dialog.form.token.trim()) {
+    toast.error('请先填写 Token / API Key')
+    return
+  }
+  if (!isEdit.value && dialog.form.kind === 'fnv' && !dialog.form.token.trim() && !(dialog.form.username.trim() && dialog.form.password.trim())) {
+    toast.error('飞牛影视请先填写 Token 或 用户名+密码')
+    return
+  }
   loadingRemote.value = true
+  draftProbeStatus.value = null
   try {
-    const res = await fetchRemoteLibraries(props.target.id)
+    const extraConfig: Record<string, unknown> =
+      isEdit.value && props.target?.extra_config && typeof props.target.extra_config === 'object'
+        ? { ...props.target.extra_config }
+        : {}
+    if (dialog.form.strm_path_map.trim()) extraConfig.strm_path_map = dialog.form.strm_path_map.trim()
+    else delete extraConfig.strm_path_map
+    if (dialog.form.kind === 'fnv') extraConfig.remove_useless_wait = Number(dialog.form.remove_useless_wait) || 180
+    const res = await probeDraftMediaTarget({
+      kind: dialog.form.kind,
+      url,
+      token: dialog.form.token.trim() || undefined,
+      username: dialog.form.username.trim() || undefined,
+      password: dialog.form.password.trim() || undefined,
+      secret: dialog.form.secret.trim() || undefined,
+      api_key: dialog.form.api_key.trim() || undefined,
+      path_prefix: dialog.form.path_prefix.trim() || undefined,
+      extra_config: Object.keys(extraConfig).length ? extraConfig : undefined,
+      target_id: props.target?.id ?? undefined,
+    })
     if (res.ok) {
       remoteLibraries.value = res.libraries || []
-      toast.success(res.message || `已拉取 ${remoteLibraries.value.length} 个远端媒体库`)
+      const msg = res.message || `连接成功，已拉取 ${remoteLibraries.value.length} 个远端媒体库`
+      draftProbeStatus.value = { ok: true, message: msg }
+      toast.success(msg)
     } else {
-      toast.error(res.message || '拉取远端媒体库失败')
+      const msg = res.message || '连接测试失败'
+      draftProbeStatus.value = { ok: false, message: msg }
+      toast.error(msg)
     }
   } catch (error) {
-    toast.error(extractErrorMessage(error, '拉取远端媒体库失败'))
+    const msg = extractErrorMessage(error, '测试连接并拉取媒体库失败')
+    draftProbeStatus.value = { ok: false, message: msg }
+    toast.error(msg)
   } finally {
     loadingRemote.value = false
   }
@@ -302,12 +341,12 @@ function handleSubmit() {
         </div>
         <div class="grid gap-3 sm:grid-cols-3">
           <label class="block">
-            <span class="field-label">签名 Secret（可选，留空自动提取）</span>
-            <Input v-model="dialog.form.secret" type="password" placeholder="自动从前端提取" />
+            <span class="field-label">签名 Secret（可选，留空自动获取）</span>
+            <Input v-model="dialog.form.secret" type="password" placeholder="留空时自动从飞牛服务端获取" />
           </label>
           <label class="block">
-            <span class="field-label">签名 API Key（可选，留空自动提取）</span>
-            <Input v-model="dialog.form.api_key" type="password" placeholder="自动从前端提取" />
+            <span class="field-label">签名 API Key（可选，留空自动获取）</span>
+            <Input v-model="dialog.form.api_key" type="password" placeholder="留空时自动从飞牛服务端获取" />
           </label>
           <label class="block">
             <span class="field-label">刷新后清理等待（秒）</span>
@@ -317,19 +356,32 @@ function handleSubmit() {
       </div>
 
       <div>
-        <div class="mb-1 flex items-center justify-between">
+        <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
           <span class="field-label mb-0">媒体库 ID / guid 或路径</span>
           <Button
-            v-if="isEdit"
+            type="button"
             variant="outline"
             size="sm"
             :disabled="loadingRemote"
             @click="loadRemoteLibs"
           >
-            <Loader2 v-if="loadingRemote" class="mr-1 h-3 w-3 animate-spin" />
-            <RefreshCw v-else class="mr-1 h-3 w-3" />
-            拉取远端媒体库列表
+            <Loader2 v-if="loadingRemote" class="mr-1 h-3.5 w-3.5 animate-spin" />
+            <PlugZap v-else class="mr-1 h-3.5 w-3.5" />
+            {{ loadingRemote ? '测试中...' : '测试连接并拉取媒体库' }}
           </Button>
+        </div>
+        <div
+          v-if="draftProbeStatus"
+          class="mb-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs"
+          :class="
+            draftProbeStatus.ok
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+          "
+        >
+          <CheckCircle2 v-if="draftProbeStatus.ok" class="h-3.5 w-3.5 shrink-0" />
+          <AlertCircle v-else class="h-3.5 w-3.5 shrink-0" />
+          <span>{{ draftProbeStatus.message }}</span>
         </div>
         <Input v-model="dialog.form.library_id_or_path" :placeholder="libraryPlaceholder" />
         <div v-if="remoteLibraries.length" class="mt-2 flex flex-wrap gap-1.5">

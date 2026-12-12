@@ -4,11 +4,24 @@ import threading
 import posixpath
 import re
 import logging
+from urllib.parse import urljoin
 import requests
 from cachetools import TTLCache
 
+from app.core.net_safety import is_same_origin, validate_outbound_url
+
 
 logger = logging.getLogger(__name__)
+
+
+def validate_openlist_outbound_url(raw_url: str) -> str:
+    """校验 OpenList 外发地址：允许用户局域网/本机 OpenList，开启 DNS 校验严禁域名解析至云元数据 IP 与非法协议。"""
+    return validate_outbound_url(
+        raw_url,
+        allow_private_networks=True,
+        allow_loopback=True,
+        resolve_dns=True,
+    )
 
 
 class Openlist:
@@ -104,21 +117,42 @@ class Openlist:
         return headers
 
     def _request_json(self, method, url, *, params=None, json=None):
+        safe_url = validate_openlist_outbound_url(url)
         last_exc = None
         for attempt in range(int(self.max_retries) + 1):
             try:
-                resp = requests.request(
-                    method,
-                    url,
-                    headers=self._headers(),
-                    params=params,
-                    json=json,
-                    timeout=float(self.timeout_seconds),
-                )
+                cur_url = safe_url
+                cur_headers = dict(self._headers())
+                resp = None
+                for _hop in range(6):
+                    resp = requests.request(
+                        method,
+                        cur_url,
+                        headers=cur_headers,
+                        params=params if _hop == 0 else None,
+                        json=json if _hop == 0 else None,
+                        timeout=float(self.timeout_seconds),
+                        allow_redirects=False,
+                    )
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = str(resp.headers.get("Location") or "").strip()
+                        if not loc:
+                            break
+                        next_url = validate_openlist_outbound_url(urljoin(cur_url, loc))
+                        if not is_same_origin(cur_url, next_url):
+                            cur_headers.pop("Authorization", None)
+                            cur_headers.pop("authorization", None)
+                            cur_headers.pop("Cookie", None)
+                        cur_url = next_url
+                        continue
+                    break
+                assert resp is not None
                 if resp.status_code in (429, 500, 502, 503, 504):
                     raise requests.exceptions.HTTPError(f"status={resp.status_code}", response=resp)
                 resp.raise_for_status()
                 return resp.json()
+            except ValueError:
+                raise
             except Exception as e:
                 last_exc = e
                 if attempt >= int(self.max_retries):
@@ -127,6 +161,52 @@ class Openlist:
                 sleep_s = sleep_s + random.random() * max(0.0, sleep_s / 5)
                 time.sleep(sleep_s)
         raise last_exc
+
+    def get_file_download_spec(
+        self,
+        path: str,
+        *,
+        driver: str | None = None,
+        password: str = "",
+    ) -> dict | None:
+        """API-7 只读播放取链：通过 `/api/fs/get` 获取直链与透传请求头，返回标准 DownloadSpec（零写操作）。"""
+        resolved_path, driver_password = self.resolve_path(driver=driver, path=path)
+        eff_password = password or driver_password or ""
+        data = self._request_json(
+            "POST",
+            self._join("/api/fs/get"),
+            json={"path": resolved_path, "password": eff_password},
+        )
+        if not isinstance(data, dict) or data.get("code") != 200:
+            return None
+        payload = data.get("data")
+        if not isinstance(payload, dict) or payload.get("is_dir"):
+            return None
+        raw_url = str(payload.get("raw_url") or "").strip()
+        if not raw_url:
+            return None
+        safe_direct_url = validate_openlist_outbound_url(raw_url)
+        raw_headers = payload.get("header") if isinstance(payload.get("header"), dict) else {}
+        headers: dict[str, str] = {}
+        for hk, hv in raw_headers.items():
+            k = str(hk or "").strip()
+            if not k:
+                continue
+            if isinstance(hv, list) and hv:
+                headers[k] = str(hv[0])
+            elif hv is not None:
+                headers[k] = str(hv)
+        return {
+            "url": safe_direct_url,
+            "headers": headers,
+            "size": int(payload.get("size") or 0),
+            "name": str(payload.get("name") or posixpath.basename(resolved_path) or ""),
+            "path": resolved_path,
+            "provider": str(payload.get("provider") or "openlist"),
+            "sign": str(payload.get("sign") or ""),
+            "source": "openlist_escape_hatch",
+            "readonly": True,
+        }
 
     def _check_connection(self):
         try:
@@ -414,3 +494,39 @@ class Openlist:
         if p == ".":
             return "/"
         return p
+
+
+class OpenListEdgeReadonlyDriver:
+    """API-7 独立 `openlist` 边缘盘只读驱动（物理隔离，绝不写/污染原生盘 lsdir_cache 或 fid）。"""
+
+    drive_type = "openlist"
+    readonly = True
+    writes_native_lsdir_cache = False
+
+    def __init__(self, *, url: str, token: str = "", timeout_seconds: float = 10.0) -> None:
+        safe_base = validate_openlist_outbound_url(url)
+        self._client = Openlist(
+            url=safe_base,
+            token=str(token or "").strip(),
+            timeout_seconds=float(timeout_seconds),
+        )
+
+    def list_dir(
+        self,
+        path: str = "/",
+        *,
+        password: str = "",
+        refresh: bool = False,
+        page: int = 1,
+        per_page: int = 100,
+    ) -> dict:
+        return self._client.list_dir(
+            path,
+            password=password,
+            refresh=refresh,
+            page=page,
+            per_page=per_page,
+        )
+
+    def get_download_spec(self, path: str, *, password: str = "") -> dict | None:
+        return self._client.get_file_download_spec(path, password=password)

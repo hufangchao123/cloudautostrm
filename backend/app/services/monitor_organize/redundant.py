@@ -5,18 +5,21 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from pathlib import Path
 import posixpath
 from typing import Any
 
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
+from app.core.net_safety import validate_local_organize_path
 from app.db.config_store import read_config_raw, write_config_raw
 from app.models.drive_account import DriveAccount
 from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.models.operation_log import OperationLog
-from app.services import operation_logs
+from app.services import drive_trash, media_sync_hooks, operation_logs
+from app.services.lsdir_engine.profiles import get_drive_scan_profile
 from app.services.monitor_organize import applier, runner
 
 logger = logging.getLogger(__name__)
@@ -147,7 +150,11 @@ def get_account_redundant_settings(db: Session) -> dict[str, Any]:
     custom_enabled = bool(cfg.get("custom_enabled", False))
     saved_accounts: dict[str, str] = dict(cfg.get("accounts") or {})
     all_accounts = list(
-        db.scalars(select(DriveAccount).order_by(DriveAccount.priority.desc(), DriveAccount.id.asc())).all()
+        db.scalars(
+            select(DriveAccount).order_by(
+                DriveAccount.priority.asc(), DriveAccount.is_default.desc(), DriveAccount.id.asc()
+            )
+        ).all()
     )
     account_items: list[dict[str, Any]] = []
     for acc in all_accounts:
@@ -361,6 +368,57 @@ def get_redundant_stats(db: Session) -> dict[str, Any]:
     }
 
 
+def _iso_z(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _confirm_cloud_path_absent_strict(adapter: Any, dst_path: str, drive_type: str = "") -> tuple[bool, str]:
+    """INV-52: 零吞错严格核验云盘目标路径是否真实消失（严禁调吞错的 resolve_fid_with_fallback）。"""
+    clean = "/" + str(dst_path or "").strip().replace("\\", "/").strip("/")
+    segs = [s for s in clean.strip("/").split("/") if s]
+    if not segs:
+        return False, "路径为空"
+    prof = get_drive_scan_profile(drive_type or getattr(adapter, "DRIVE_TYPE", ""))
+    cur_fid = str(prof.root_fid or "0")
+    cur_path = ""
+    for idx, seg in enumerate(segs):
+        is_last = idx == len(segs) - 1
+        try:
+            resp = adapter.ls_dir(cur_fid)
+        except Exception as exc:
+            return False, f"列举目录失败({exc})"
+        if not isinstance(resp, dict):
+            return False, "列举目录返回非字典响应"
+        code = resp.get("code")
+        if code not in (0, "0"):
+            msg = resp.get("message") or resp.get("msg") or f"code={code}"
+            return False, f"网盘接口异常({msg})"
+        data = resp.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+            return False, "网盘返回缺少目录列表"
+        matched_fid = ""
+        for entry in data["list"]:
+            if not isinstance(entry, dict):
+                continue
+            ename = str(entry.get("file_name") or entry.get("server_filename") or entry.get("fileName") or entry.get("name") or "").strip()
+            if ename == seg:
+                matched_fid = str(entry.get("fid") or entry.get("fs_id") or entry.get("file_id") or entry.get("id") or "").strip()
+                break
+        if not matched_fid:
+            return True, "confirmed_absent"
+        if is_last:
+            return False, "云端文件仍存在，非失联幽灵"
+        cur_path = f"{cur_path}/{seg}"
+        cur_fid = cur_path if prof.dir_id_mode == "path" else matched_fid
+    return False, "云端文件仍存在"
+
+
 def list_redundant_items(db: Session, *, page: int = 1, page_size: int = 20) -> dict[str, Any]:
     all_rows = list(
         db.scalars(
@@ -370,18 +428,21 @@ def list_redundant_items(db: Session, *, page: int = 1, page_size: int = 20) -> 
             .limit(2000)
         ).all()
     )
+    sources_by_id = {int(s.id): s for s in db.scalars(select(MonitorSource)).all()}
     total = len(all_rows)
     start = (page - 1) * page_size
     page_rows = all_rows[start : start + page_size]
     items: list[dict[str, Any]] = []
     for row in page_rows:
         detail = _parse_log_detail(row)
+        src = sources_by_id.get(int(detail["source_id"])) if detail.get("source_id") else None
+        acc_name = str(detail.get("account_name") or (getattr(src, "account_name", "") if src else "") or "")
         items.append(
             {
                 "id": int(row.id),
                 "task_id": detail.get("task_id"),
                 "source_id": detail.get("source_id"),
-                "account_name": detail.get("account_name") or "",
+                "account_name": acc_name,
                 "origin_name": detail.get("origin_name") or row.target_name or "",
                 "src_path": detail.get("src_path") or "",
                 "src_fid": detail.get("src_fid") or "",
@@ -390,8 +451,9 @@ def list_redundant_items(db: Session, *, page: int = 1, page_size: int = 20) -> 
                 "size": int(detail.get("size") or 0),
                 "restored": bool(detail.get("restored", False)),
                 "purged": bool(detail.get("purged", False)),
+                "purged_ghost": bool(detail.get("purged_ghost", False)),
                 "summary": row.summary or "",
-                "created_at": row.started_at.isoformat() if row.started_at else None,
+                "created_at": _iso_z(row.started_at),
             }
         )
     return {"items": items, "total": total, "page": page, "page_size": page_size}
@@ -449,6 +511,8 @@ def restore_redundant_item(db: Session, log_id: int) -> dict[str, Any]:
     acc_name = str(getattr(source, "account_name", "") or "").strip()
     write_key = normalize_account_key(acc_name, is_local=is_local_src)
     mutated_ok = False
+    renamed_ok = False
+    acc_row_for_sync: DriveAccount | None = None
     with acquire_account_write(
         write_key,
         paths=[dst_path, src_path],
@@ -458,22 +522,33 @@ def restore_redundant_item(db: Session, log_id: int) -> dict[str, Any]:
         try:
             if orig_name and cur_name != orig_name:
                 r_ren = adapter.rename(dst_fid, orig_name)
+                if isinstance(r_ren, dict) and r_ren.get("code") not in (None, 0, "0"):
+                    return {"ok": False, "error": f"还原重命名失败：code={r_ren.get('code')}", "status_code": 400}
+                renamed_ok = True
                 data = r_ren.get("data") if isinstance(r_ren, dict) else None
                 if isinstance(data, dict) and data.get("fid"):
                     move_fid = str(data["fid"])
 
             resp = adapter.move_files([move_fid], orig_dir_fid)
             code = resp.get("code") if isinstance(resp, dict) else None
-            if code not in (None, 0):
+            if code not in (None, 0, "0"):
+                if renamed_ok and cur_name:
+                    try:
+                        adapter.rename(move_fid, cur_name)
+                    except Exception as rb_exc:
+                        logger.warning("redundant restore rename rollback failed log_id=%s err=%s", log_id, rb_exc)
                 return {"ok": False, "error": f"还原移动失败：code={code}", "status_code": 400}
             mutated_ok = True
         finally:
             if mutated_ok and not is_local_src and acc_name:
-                acc_row = db.scalars(select(DriveAccount).where(DriveAccount.name == acc_name)).first()
-                if acc_row is not None:
+                acc_row_for_sync = db.scalars(select(DriveAccount).where(DriveAccount.name == acc_name)).first()
+                if acc_row_for_sync is not None:
+                    from app.services.organize_records import invalidate_lsdir_cache_for_paths
+
+                    invalidate_lsdir_cache_for_paths(db, account_id=int(acc_row_for_sync.id), paths=[dst_path, src_path])
                     dst_parent = posixpath.dirname(dst_path.replace("\\", "/")) or "/"
                     notify_mutation(
-                        acc_row,
+                        acc_row_for_sync,
                         [orig_dir, dst_parent],
                         write_through_done=False,
                         invalidate_adapter_cache=True,
@@ -481,7 +556,7 @@ def restore_redundant_item(db: Session, log_id: int) -> dict[str, Any]:
                     )
 
     detail["restored"] = True
-    detail["restored_at"] = datetime.now(timezone.utc).isoformat()
+    detail["restored_at"] = _iso_z(datetime.now(timezone.utc))
     row.detail_json = json.dumps(detail, ensure_ascii=False)
     operation_logs.write_operation_log(
         db,
@@ -496,19 +571,138 @@ def restore_redundant_item(db: Session, log_id: int) -> dict[str, Any]:
         detail={"log_id": log_id, "src_path": src_path, "dst_path": dst_path},
     )
     db.flush()
+    media_sync_hooks.sync_after_storage_mutation(
+        db,
+        storage_kind="local" if is_local_src else "cloud",
+        account_id=int(acc_row_for_sync.id) if acc_row_for_sync is not None else None,
+        touched_paths=[dst_path, src_path],
+        trigger=f"redundant_restore:{log_id}",
+        rebuild_strm=not is_local_src,
+        refresh_media=True,
+    )
     return {"ok": True, "restored_to": src_path, "message": f"已还原至 {src_path}"}
 
 
-def purge_redundant_items(db: Session, *, keep_days: int = 30, dry_run: bool = True) -> dict[str, Any]:
+def _purge_one_redundant_row(
+    db: Session,
+    *,
+    row: OperationLog,
+    detail: dict[str, Any],
+    src: MonitorSource | None,
+    acc_name: str,
+    dst_path: str,
+    accounts_by_name: dict[str, DriveAccount],
+    allow_permanent_delete: bool,
+    cleanup_missing_ghosts: bool,
+) -> tuple[bool, str | None]:
+    if src is None:
+        return False, f"#{row.id}: 监控源不存在"
+    is_local_src = str(getattr(src, "source_type", "") or "").strip().lower() == "local"
+    try:
+        if is_local_src:
+            validate_local_organize_path(dst_path, field_name="dst_path")
+            p_obj = Path(dst_path).resolve()
+            if p_obj.is_symlink() or p_obj.is_file():
+                if cleanup_missing_ghosts:
+                    return False, f"#{row.id}: 本地文件仍存在，非幽灵台账"
+                p_obj.unlink()
+                detail["purged"] = True
+                detail["purged_at"] = _iso_z(datetime.now(timezone.utc))
+                row.detail_json = json.dumps(detail, ensure_ascii=False)
+                return True, None
+            if cleanup_missing_ghosts:
+                detail["purged"] = True
+                detail["purged_ghost"] = True
+                detail["purged_at"] = _iso_z(datetime.now(timezone.utc))
+                row.detail_json = json.dumps(detail, ensure_ascii=False)
+                return True, None
+            return False, f"#{row.id}: 本地冗余文件不存在（{dst_path}），如需销账请使用「清理失联幽灵台账」"
+
+        acc_row = accounts_by_name.get(acc_name)
+        if acc_row is None:
+            return False, f"#{row.id}: 未找到对应云盘账号（{acc_name}）"
+        adapter = runner.get_source_adapter(db, src)
+        if adapter is None:
+            return False, f"#{row.id}: 网盘适配器不可用，未执行删除"
+        if cleanup_missing_ghosts:
+            absent, reason_msg = _confirm_cloud_path_absent_strict(adapter, dst_path, str(acc_row.drive_type or ""))
+            if not absent:
+                return False, f"#{row.id}: 拒绝销账（{reason_msg}）"
+            detail["purged"] = True
+            detail["purged_ghost"] = True
+            detail["purged_at"] = _iso_z(datetime.now(timezone.utc))
+            row.detail_json = json.dumps(detail, ensure_ascii=False)
+            return True, None
+
+        dst_fid = str(detail.get("dst_fid") or "").strip()
+        trash_res = drive_trash.trash_drive_files(
+            db,
+            account_id=int(acc_row.id),
+            fids=[dst_fid] if dst_fid else None,
+            paths=[dst_path] if dst_path else None,
+            dry_run=False,
+            confirm=True,
+            permanent=False,
+            sync_strm_delete=False,
+            require_safe_trash=(not bool(allow_permanent_delete)),
+            adapter_override=adapter,
+            reason=f"冗余区清理(#{row.id})",
+        ) or {}
+        if not bool(trash_res.get("ok")) or int(trash_res.get("trashed_count") or 0) <= 0:
+            raw_errs = trash_res.get("errors") or []
+            hint = "; ".join(str(x) for x in raw_errs[:2]) if raw_errs else "云端删除返回 0 项"
+            return False, f"#{row.id}: {hint}"
+        detail["purged"] = True
+        detail["purged_fid"] = dst_fid
+        detail["purged_at"] = _iso_z(datetime.now(timezone.utc))
+        row.detail_json = json.dumps(detail, ensure_ascii=False)
+        return True, None
+    except Exception as exc:
+        return False, f"#{row.id}: {exc}"
+
+
+def purge_redundant_items(
+    db: Session,
+    *,
+    keep_days: int = 30,
+    dry_run: bool = True,
+    item_ids: list[int] | None = None,
+    allow_permanent_delete: bool = False,
+    cleanup_missing_ghosts: bool = False,
+) -> dict[str, Any]:
+    if item_ids is not None:
+        clean_ids = [int(x) for x in item_ids if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
+        if not clean_ids:
+            return {
+                "ok": True, "status": "success", "dry_run": bool(dry_run), "keep_days": int(keep_days),
+                "candidates_count": 0, "total_bytes": 0, "purged": 0, "candidates": [], "errors": [],
+                "message": "未选中任何冗余记录，已保守跳过",
+            }
+        rows = list(
+            db.scalars(
+                select(OperationLog)
+                .where(
+                    OperationLog.module == "organize_redundant",
+                    OperationLog.action == "move",
+                    OperationLog.status == "success",
+                    OperationLog.id.in_(clean_ids),
+                )
+                .order_by(OperationLog.id.asc())
+            ).all()
+        )
+    else:
+        rows = list(
+            db.scalars(
+                select(OperationLog)
+                .where(OperationLog.module == "organize_redundant", OperationLog.action == "move", OperationLog.status == "success")
+                .order_by(OperationLog.id.asc())
+                .limit(2000)
+            ).all()
+        )
+
     cutoff = datetime.now(timezone.utc) - timedelta(days=max(0, int(keep_days)))
-    rows = list(
-        db.scalars(
-            select(OperationLog)
-            .where(OperationLog.module == "organize_redundant", OperationLog.action == "move", OperationLog.status == "success")
-            .order_by(OperationLog.id.asc())
-            .limit(2000)
-        ).all()
-    )
+    sources_by_id = {int(s.id): s for s in db.scalars(select(MonitorSource)).all()}
+    accounts_by_name = {str(a.name): a for a in db.scalars(select(DriveAccount)).all() if getattr(a, "name", None)}
     candidates: list[dict[str, Any]] = []
     purged = 0
     errors: list[str] = []
@@ -518,102 +712,85 @@ def purge_redundant_items(db: Session, *, keep_days: int = 30, dry_run: bool = T
         if detail.get("restored") or detail.get("purged"):
             continue
         ts = row.started_at
-        if ts is not None:
+        if item_ids is None and ts is not None:
             ts_utc = ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
             if keep_days > 0 and ts_utc > cutoff:
                 continue
         dst_path = str(detail.get("dst_path") or "").strip()
-        cand = {
-            "id": int(row.id),
-            "dst_path": dst_path,
-            "size": int(detail.get("size") or 0),
-            "created_at": ts.isoformat() if ts else None,
-        }
-        candidates.append(cand)
-        if not dry_run:
-            source_id = detail.get("source_id")
-            source = db.get(MonitorSource, int(source_id)) if source_id else None
-            if source is None:
-                errors.append(f"#{row.id}: 监控源不存在")
-                continue
-            try:
-                adapter = runner.get_source_adapter(db, source)
-                if adapter is None:
-                    errors.append(f"#{row.id}: 网盘适配器不可用，未执行删除")
-                    continue
-                delete_fn = getattr(adapter, "delete", None)
-                if not callable(delete_fn):
-                    errors.append(f"#{row.id}: 当前网盘适配器不支持删除操作，未标记已清理")
-                    continue
-                # R2-24: 严格校验 fid 存在且 delete 返回成功，绝不出现「文件还在却标已清理」假成功
-                fid = applier.resolve_fid_with_fallback(adapter, dst_path) or str(detail.get("dst_fid") or "").strip() or None
-                if not fid:
-                    errors.append(f"#{row.id}: 无法在网盘解析冗余文件 fid（{dst_path}），未标记已清理")
-                    continue
-                from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
-                from app.services.cache_freshness_coordinator import notify_mutation
+        src = sources_by_id.get(int(detail["source_id"])) if detail.get("source_id") else None
+        acc_name = str(detail.get("account_name") or (getattr(src, "account_name", "") if src else "") or "")
+        candidates.append(
+            {
+                "id": int(row.id),
+                "account_name": acc_name,
+                "origin_name": str(detail.get("origin_name") or row.target_name or ""),
+                "dst_path": dst_path,
+                "size": int(detail.get("size") or 0),
+                "created_at": _iso_z(ts),
+            }
+        )
+        if dry_run:
+            continue
+        ok_one, err_one = _purge_one_redundant_row(
+            db, row=row, detail=detail, src=src, acc_name=acc_name, dst_path=dst_path,
+            accounts_by_name=accounts_by_name, allow_permanent_delete=allow_permanent_delete,
+            cleanup_missing_ghosts=cleanup_missing_ghosts,
+        )
+        if ok_one:
+            purged += 1
+        elif err_one:
+            errors.append(err_one)
 
-                is_local_src = str(getattr(source, "source_type", "") or "").strip().lower() == "local"
-                acc_name = str(getattr(source, "account_name", "") or "").strip()
-                with acquire_account_write(
-                    normalize_account_key(acc_name, is_local=is_local_src),
-                    paths=[dst_path],
-                    owner=f"redundant_purge:{row.id}",
-                    wait_seconds=60.0,
-                ):
-                    resp = delete_fn([fid])
-                    if isinstance(resp, dict):
-                        code = resp.get("code")
-                        if code not in (None, 0, "0"):
-                            msg = resp.get("message") or resp.get("msg") or f"code={code}"
-                            errors.append(f"#{row.id}: 网盘删除失败（{msg}）")
-                            continue
-                    elif resp is False:
-                        errors.append(f"#{row.id}: 网盘删除返回失败")
-                        continue
-                    if not is_local_src and acc_name:
-                        acc_row = db.scalars(select(DriveAccount).where(DriveAccount.name == acc_name)).first()
-                        if acc_row is not None:
-                            notify_mutation(
-                                acc_row,
-                                [posixpath.dirname(dst_path.replace("\\", "/")) or "/"],
-                                write_through_done=False,
-                                invalidate_adapter_cache=True,
-                                source=f"redundant_purge:{row.id}",
-                            )
-                detail["purged"] = True
-                detail["purged_fid"] = str(fid)
-                detail["purged_at"] = datetime.now(timezone.utc).isoformat()
-                row.detail_json = json.dumps(detail, ensure_ascii=False)
-                purged += 1
-            except Exception as exc:
-                errors.append(f"#{row.id}: {exc}")
-
+    status_str = "success" if not errors else ("partial" if purged > 0 else "failed")
+    total_bytes = sum(int(c.get("size") or 0) for c in candidates)
     if not dry_run:
         operation_logs.write_operation_log(
             db,
             module="organize_redundant",
-            action="purge",
-            status="success" if not errors else "partial",
+            action="purge_ghosts" if cleanup_missing_ghosts else "purge",
+            status=status_str,
             trigger="manual",
             target_type="redundant",
-            summary=f"清理冗余区（keep_days={keep_days}）：清理 {purged}/{len(candidates)} 个",
-            detail={"keep_days": keep_days, "candidates": len(candidates), "purged": purged, "errors": errors[:10]},
+            summary=f"{'清理失联幽灵台账' if cleanup_missing_ghosts else '清理冗余区'}（keep_days={keep_days}）：清理 {purged}/{len(candidates)} 个",
+            detail={"keep_days": keep_days, "candidates": len(candidates), "purged": purged, "cleanup_missing_ghosts": bool(cleanup_missing_ghosts), "errors": errors[:10]},
         )
         db.flush()
 
+    from app.services import delete_protection
+
+    candidate_drive_types: list[str] = []
+    permanent_drive_accounts: list[str] = []
+    for c in candidates:
+        cname = str(c.get("account_name") or "").strip()
+        acc_c = accounts_by_name.get(cname)
+        if acc_c is not None:
+            dt_c = str(getattr(acc_c, "drive_type", "") or "").strip().lower()
+            if dt_c:
+                candidate_drive_types.append(dt_c)
+                if delete_protection.resolve_delete_safety_meta([dt_c])["requires_permanent_confirm"] and cname not in permanent_drive_accounts:
+                    permanent_drive_accounts.append(cname)
+    safety_meta = delete_protection.resolve_delete_safety_meta(candidate_drive_types) if (candidate_drive_types and not cleanup_missing_ghosts) else {"requires_permanent_confirm": False}
+
     return {
-        "ok": True,
+        "ok": len(errors) == 0,
+        "status": status_str,
         "dry_run": bool(dry_run),
         "keep_days": int(keep_days),
         "candidates_count": len(candidates),
+        "total_bytes": total_bytes,
         "purged": purged,
+        "requires_permanent_confirm": bool(safety_meta.get("requires_permanent_confirm")),
+        "permanent_drive_accounts": permanent_drive_accounts,
         "candidates": candidates[:50],
         "errors": errors[:20],
         "message": (
             f"[预览] 找到 {len(candidates)} 个可清理的冗余文件（>{keep_days} 天）"
             if dry_run
-            else f"已清理 {purged}/{len(candidates)} 个冗余文件"
+            else (
+                f"已清理 {purged}/{len(candidates)} 个冗余文件"
+                if not errors
+                else f"清理完成（成功 {purged}/{len(candidates)}，失败 {len(errors)}）"
+            )
         ),
     }
 

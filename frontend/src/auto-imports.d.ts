@@ -9,6 +9,7 @@ declare global {
   const EffectScope: typeof import('vue')['EffectScope']
   const HOME_WIDGET_META: typeof import('./composables/useHomeLayout')['HOME_WIDGET_META']
   const acceptHMRUpdate: typeof import('pinia')['acceptHMRUpdate']
+  const computeDriveTopology: typeof import('./composables/useDriveTopologyMode')['computeDriveTopology']
   const computed: typeof import('vue')['computed']
   const createApp: typeof import('vue')['createApp']
   const createPinia: typeof import('pinia')['createPinia']
@@ -16,11 +17,13 @@ declare global {
   const defineAsyncComponent: typeof import('vue')['defineAsyncComponent']
   const defineComponent: typeof import('vue')['defineComponent']
   const defineStore: typeof import('pinia')['defineStore']
+  const discardAllDirtySettings: typeof import('./composables/useSettingsDirtyGuard')['discardAllDirtySettings']
   const effectScope: typeof import('vue')['effectScope']
   const getActivePinia: typeof import('pinia')['getActivePinia']
   const getCurrentInstance: typeof import('vue')['getCurrentInstance']
   const getCurrentScope: typeof import('vue')['getCurrentScope']
   const h: typeof import('vue')['h']
+  const hasAnyDirtySettings: typeof import('./composables/useSettingsDirtyGuard')['hasAnyDirtySettings']
   const inject: typeof import('vue')['inject']
   const isProxy: typeof import('vue')['isProxy']
   const isReactive: typeof import('vue')['isReactive']
@@ -49,10 +52,13 @@ declare global {
   const onUnmounted: typeof import('vue')['onUnmounted']
   const onUpdated: typeof import('vue')['onUpdated']
   const onWatcherCleanup: typeof import('vue')['onWatcherCleanup']
+  const patchUiPreferences: typeof import('./composables/useUiPreferences')['patchUiPreferences']
   const provide: typeof import('vue')['provide']
   const reactive: typeof import('vue')['reactive']
   const readonly: typeof import('vue')['readonly']
   const ref: typeof import('vue')['ref']
+  const registerSettingsDirtyChecker: typeof import('./composables/useSettingsDirtyGuard')['registerSettingsDirtyChecker']
+  const resetUiPreferencesForTests: typeof import('./composables/useUiPreferences')['resetUiPreferencesForTests']
   const resolveComponent: typeof import('vue')['resolveComponent']
   const setActivePinia: typeof import('pinia')['setActivePinia']
   const setMapStoreSuffix: typeof import('pinia')['setMapStoreSuffix']
@@ -60,6 +66,7 @@ declare global {
   const shallowReadonly: typeof import('vue')['shallowReadonly']
   const shallowRef: typeof import('vue')['shallowRef']
   const storeToRefs: typeof import('pinia')['storeToRefs']
+  const syncUiPreferencesFromServer: typeof import('./composables/useUiPreferences')['syncUiPreferencesFromServer']
   const toRaw: typeof import('vue')['toRaw']
   const toRef: typeof import('vue')['toRef']
   const toRefs: typeof import('vue')['toRefs']
@@ -68,12 +75,12 @@ declare global {
   const unref: typeof import('vue')['unref']
   const useAgentDrawer: typeof import('./composables/useAgentDrawer')['useAgentDrawer']
   const useAttrs: typeof import('vue')['useAttrs']
-  const useConfirm: typeof import('./composables/useConfirm')['useConfirm']
   const useConfirmDialog: typeof import('./composables/useConfirmDialog')['useConfirmDialog']
   const useConfirmDialogState: typeof import('./composables/useConfirmDialog')['useConfirmDialogState']
   const useCssModule: typeof import('vue')['useCssModule']
   const useCssVars: typeof import('vue')['useCssVars']
   const useDramaTaskLauncher: typeof import('./composables/useDramaTaskLauncher')['useDramaTaskLauncher']
+  const useDriveTopologyMode: typeof import('./composables/useDriveTopologyMode')['useDriveTopologyMode']
   const useHomeDashboardData: typeof import('./composables/useHomeDashboardData')['useHomeDashboardData']
   const useHomeLayout: typeof import('./composables/useHomeLayout')['useHomeLayout']
   const useId: typeof import('vue')['useId']
@@ -83,11 +90,13 @@ declare global {
   const useOnboarding: typeof import('./composables/useOnboarding')['useOnboarding']
   const useRoute: typeof import('vue-router')['useRoute']
   const useRouter: typeof import('vue-router')['useRouter']
+  const useSettingsDirtyGuard: typeof import('./composables/useSettingsDirtyGuard')['useSettingsDirtyGuard']
   const useSlots: typeof import('vue')['useSlots']
   const useStreamLog: typeof import('./composables/useStreamLog')['useStreamLog']
   const useTemplateRef: typeof import('vue')['useTemplateRef']
   const useTheme: typeof import('./composables/useTheme')['useTheme']
   const useToast: typeof import('./composables/useToast')['useToast']
+  const useUiPreferences: typeof import('./composables/useUiPreferences')['useUiPreferences']
   const watch: typeof import('vue')['watch']
   const watchEffect: typeof import('vue')['watchEffect']
   const watchPostEffect: typeof import('vue')['watchPostEffect']
@@ -99,11 +108,11 @@ declare global {
   export type { Component, ComponentPublicInstance, ComputedRef, DirectiveBinding, ExtractDefaultPropTypes, ExtractPropTypes, ExtractPublicPropTypes, InjectionKey, PropType, Ref, MaybeRef, MaybeRefOrGetter, VNode, WritableComputedRef } from 'vue'
   import('vue')
   // @ts-ignore
-  export type { ConfirmTone, ConfirmOptions, ConfirmState } from './composables/useConfirm'
-  import('./composables/useConfirm')
-  // @ts-ignore
   export type { ConfirmDialogOptions, PromptDialogOptions } from './composables/useConfirmDialog'
   import('./composables/useConfirmDialog')
+  // @ts-ignore
+  export type { DriveTopologyMode, DriveTopologySnapshot } from './composables/useDriveTopologyMode'
+  import('./composables/useDriveTopologyMode')
   // @ts-ignore
   export type { HomeWidgetId, HomeWidgetSize, HomeCanvasWidth, HomeLayoutState } from './composables/useHomeLayout'
   import('./composables/useHomeLayout')
@@ -116,6 +125,9 @@ declare global {
   // @ts-ignore
   export type { ToastVariant, ToastItem } from './composables/useToast'
   import('./composables/useToast')
+  // @ts-ignore
+  export type { UserUiPreferences } from './composables/useUiPreferences'
+  import('./composables/useUiPreferences')
 }
 
 // for vue template auto import
@@ -126,6 +138,7 @@ declare module 'vue' {
     readonly EffectScope: UnwrapRef<typeof import('vue')['EffectScope']>
     readonly HOME_WIDGET_META: UnwrapRef<typeof import('./composables/useHomeLayout')['HOME_WIDGET_META']>
     readonly acceptHMRUpdate: UnwrapRef<typeof import('pinia')['acceptHMRUpdate']>
+    readonly computeDriveTopology: UnwrapRef<typeof import('./composables/useDriveTopologyMode')['computeDriveTopology']>
     readonly computed: UnwrapRef<typeof import('vue')['computed']>
     readonly createApp: UnwrapRef<typeof import('vue')['createApp']>
     readonly createPinia: UnwrapRef<typeof import('pinia')['createPinia']>
@@ -133,11 +146,13 @@ declare module 'vue' {
     readonly defineAsyncComponent: UnwrapRef<typeof import('vue')['defineAsyncComponent']>
     readonly defineComponent: UnwrapRef<typeof import('vue')['defineComponent']>
     readonly defineStore: UnwrapRef<typeof import('pinia')['defineStore']>
+    readonly discardAllDirtySettings: UnwrapRef<typeof import('./composables/useSettingsDirtyGuard')['discardAllDirtySettings']>
     readonly effectScope: UnwrapRef<typeof import('vue')['effectScope']>
     readonly getActivePinia: UnwrapRef<typeof import('pinia')['getActivePinia']>
     readonly getCurrentInstance: UnwrapRef<typeof import('vue')['getCurrentInstance']>
     readonly getCurrentScope: UnwrapRef<typeof import('vue')['getCurrentScope']>
     readonly h: UnwrapRef<typeof import('vue')['h']>
+    readonly hasAnyDirtySettings: UnwrapRef<typeof import('./composables/useSettingsDirtyGuard')['hasAnyDirtySettings']>
     readonly inject: UnwrapRef<typeof import('vue')['inject']>
     readonly isProxy: UnwrapRef<typeof import('vue')['isProxy']>
     readonly isReactive: UnwrapRef<typeof import('vue')['isReactive']>
@@ -166,10 +181,13 @@ declare module 'vue' {
     readonly onUnmounted: UnwrapRef<typeof import('vue')['onUnmounted']>
     readonly onUpdated: UnwrapRef<typeof import('vue')['onUpdated']>
     readonly onWatcherCleanup: UnwrapRef<typeof import('vue')['onWatcherCleanup']>
+    readonly patchUiPreferences: UnwrapRef<typeof import('./composables/useUiPreferences')['patchUiPreferences']>
     readonly provide: UnwrapRef<typeof import('vue')['provide']>
     readonly reactive: UnwrapRef<typeof import('vue')['reactive']>
     readonly readonly: UnwrapRef<typeof import('vue')['readonly']>
     readonly ref: UnwrapRef<typeof import('vue')['ref']>
+    readonly registerSettingsDirtyChecker: UnwrapRef<typeof import('./composables/useSettingsDirtyGuard')['registerSettingsDirtyChecker']>
+    readonly resetUiPreferencesForTests: UnwrapRef<typeof import('./composables/useUiPreferences')['resetUiPreferencesForTests']>
     readonly resolveComponent: UnwrapRef<typeof import('vue')['resolveComponent']>
     readonly setActivePinia: UnwrapRef<typeof import('pinia')['setActivePinia']>
     readonly setMapStoreSuffix: UnwrapRef<typeof import('pinia')['setMapStoreSuffix']>
@@ -177,6 +195,7 @@ declare module 'vue' {
     readonly shallowReadonly: UnwrapRef<typeof import('vue')['shallowReadonly']>
     readonly shallowRef: UnwrapRef<typeof import('vue')['shallowRef']>
     readonly storeToRefs: UnwrapRef<typeof import('pinia')['storeToRefs']>
+    readonly syncUiPreferencesFromServer: UnwrapRef<typeof import('./composables/useUiPreferences')['syncUiPreferencesFromServer']>
     readonly toRaw: UnwrapRef<typeof import('vue')['toRaw']>
     readonly toRef: UnwrapRef<typeof import('vue')['toRef']>
     readonly toRefs: UnwrapRef<typeof import('vue')['toRefs']>
@@ -185,12 +204,12 @@ declare module 'vue' {
     readonly unref: UnwrapRef<typeof import('vue')['unref']>
     readonly useAgentDrawer: UnwrapRef<typeof import('./composables/useAgentDrawer')['useAgentDrawer']>
     readonly useAttrs: UnwrapRef<typeof import('vue')['useAttrs']>
-    readonly useConfirm: UnwrapRef<typeof import('./composables/useConfirm')['useConfirm']>
     readonly useConfirmDialog: UnwrapRef<typeof import('./composables/useConfirmDialog')['useConfirmDialog']>
     readonly useConfirmDialogState: UnwrapRef<typeof import('./composables/useConfirmDialog')['useConfirmDialogState']>
     readonly useCssModule: UnwrapRef<typeof import('vue')['useCssModule']>
     readonly useCssVars: UnwrapRef<typeof import('vue')['useCssVars']>
     readonly useDramaTaskLauncher: UnwrapRef<typeof import('./composables/useDramaTaskLauncher')['useDramaTaskLauncher']>
+    readonly useDriveTopologyMode: UnwrapRef<typeof import('./composables/useDriveTopologyMode')['useDriveTopologyMode']>
     readonly useHomeDashboardData: UnwrapRef<typeof import('./composables/useHomeDashboardData')['useHomeDashboardData']>
     readonly useHomeLayout: UnwrapRef<typeof import('./composables/useHomeLayout')['useHomeLayout']>
     readonly useId: UnwrapRef<typeof import('vue')['useId']>
@@ -200,11 +219,13 @@ declare module 'vue' {
     readonly useOnboarding: UnwrapRef<typeof import('./composables/useOnboarding')['useOnboarding']>
     readonly useRoute: UnwrapRef<typeof import('vue-router')['useRoute']>
     readonly useRouter: UnwrapRef<typeof import('vue-router')['useRouter']>
+    readonly useSettingsDirtyGuard: UnwrapRef<typeof import('./composables/useSettingsDirtyGuard')['useSettingsDirtyGuard']>
     readonly useSlots: UnwrapRef<typeof import('vue')['useSlots']>
     readonly useStreamLog: UnwrapRef<typeof import('./composables/useStreamLog')['useStreamLog']>
     readonly useTemplateRef: UnwrapRef<typeof import('vue')['useTemplateRef']>
     readonly useTheme: UnwrapRef<typeof import('./composables/useTheme')['useTheme']>
     readonly useToast: UnwrapRef<typeof import('./composables/useToast')['useToast']>
+    readonly useUiPreferences: UnwrapRef<typeof import('./composables/useUiPreferences')['useUiPreferences']>
     readonly watch: UnwrapRef<typeof import('vue')['watch']>
     readonly watchEffect: UnwrapRef<typeof import('vue')['watchEffect']>
     readonly watchPostEffect: UnwrapRef<typeof import('vue')['watchPostEffect']>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { computed, ref, watch } from 'vue'
 import {
   Activity,
   CheckCircle2,
@@ -177,15 +178,6 @@ function close() {
   emit('update:open', false)
 }
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open) {
-    close()
-  }
-}
-
-onMounted(() => window.addEventListener('keydown', handleKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
-
 watch(
   () => [props.open, props.accountId],
   ([isOpen, accId]) => {
@@ -199,23 +191,13 @@ watch(
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition
-      enter-active-class="transition duration-200 ease-out"
-      enter-from-class="opacity-0"
-      enter-to-class="opacity-100"
-      leave-active-class="transition duration-150 ease-in"
-      leave-from-class="opacity-100"
-      leave-to-class="opacity-0"
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-3xl"
+      z-class="z-[70]"
+      @close="close"
     >
-      <div
-        v-if="open"
-        class="modal-backdrop fixed inset-0 z-[70] flex items-center justify-center p-3 sm:p-6"
-        @click.self="close"
-      >
-        <div
-          class="modal-surface flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
-        >
           <!-- Header -->
           <div class="modal-header flex items-start justify-between gap-3 px-5 py-4 sm:px-6">
             <div class="min-w-0">
@@ -555,8 +537,5 @@ watch(
           <div class="flex items-center justify-end border-t border-[hsl(var(--border))] px-5 py-3 sm:px-6">
             <Button variant="outline" size="sm" @click="close">关闭</Button>
           </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+        </BaseModal>
 </template>

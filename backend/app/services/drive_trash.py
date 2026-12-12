@@ -26,6 +26,7 @@ from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.soft_delete_item import SoftDeleteItem
 from app.services import operation_logs
 from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
+from app.services.lsdir_engine.profiles import get_drive_scan_profile
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +198,7 @@ def _ensure_remote_dir_fid(adapter: Any, dir_path: str, fid_cache: dict[str, str
     """逐级确保网盘目录存在并返回目录 fid（支持 Cloud189 等 mkdir(path) 或 ensure_dir_path）。"""
     norm = _norm_path(dir_path)
     if norm == "/":
-        return "0"
+        return str(get_drive_scan_profile(getattr(adapter, "DRIVE_TYPE", "")).root_fid or "0")
     cache = fid_cache if fid_cache is not None else {}
     if norm in cache:
         return cache[norm]
@@ -297,7 +298,7 @@ def list_drive_account_files(
     dir_fid = str(fid or "").strip()
     if not dir_fid:
         if norm_p == "/":
-            dir_fid = "0"
+            dir_fid = str(prof.root_fid or "0")
         elif prof.dir_id_mode == "path":
             dir_fid = norm_p
         else:
@@ -430,7 +431,7 @@ def list_drive_account_files_short_session(
         dir_fid = str(fid or "").strip()
         if not dir_fid:
             if norm_p == "/":
-                dir_fid = "0"
+                dir_fid = str(prof.root_fid or "0")
             elif prof.dir_id_mode == "path":
                 dir_fid = norm_p
             else:
@@ -579,14 +580,9 @@ def trash_drive_files(
     if not raw_fids and not raw_paths:
         raise bad_request("DRIVE_TRASH_EMPTY", "请至少指定一个文件 fid 或路径")
 
-    from app.services.monitor_organize.redundant import get_effective_custom_redundant_root_for_account
-
-    custom_redundant_root = get_effective_custom_redundant_root_for_account(db, account_id)
-    extra_protected: set[str] = {custom_redundant_root} if custom_redundant_root else set()
-
-    for p in raw_paths:
-        if _is_protected_path(p, extra_protected_roots=extra_protected):
-            raise bad_request("DRIVE_TRASH_PROTECTED_PATH", f"安全限制：禁止删除受保护根目录 {p}")
+    from app.services.delete_protection import assert_no_protected_delete_conflicts, validate_trash_targets_protected
+    if raw_paths:
+        assert_no_protected_delete_conflicts(db, storage_kind="cloud", account_id=account_id, paths=raw_paths)
 
     account, adapter = _load_account_and_adapter(db, account_id, adapter_override=adapter_override)
     semantics = get_adapter_delete_semantics(adapter, account.drive_type)
@@ -686,16 +682,15 @@ def trash_drive_files(
                 )
             ).all()
         }
+        root_fid_s = str(get_drive_scan_profile(account.drive_type).root_fid or "0")
         for fid_s in raw_fids:
-            if fid_s in ("0", "root"):
+            if fid_s in ("0", "root", "/", root_fid_s):
                 raise bad_request("DRIVE_TRASH_PROTECTED_PATH", "安全限制：禁止删除网盘根目录")
             if fid_s in seen_fids:
                 continue
             row = cache_by_fid.get(fid_s)
             hint_path = validated_hints.get(fid_s, "")
             eff_path = str(row.full_path) if row is not None else hint_path
-            if eff_path and _is_protected_path(eff_path, extra_protected_roots=extra_protected):
-                raise bad_request("DRIVE_TRASH_PROTECTED_PATH", f"安全限制：禁止删除受保护根目录 {eff_path}")
             eff_name = (
                 str(row.name)
                 if row is not None
@@ -711,6 +706,7 @@ def trash_drive_files(
                     "size": int(row.size or 0) if row is not None else 0,
                 }
             )
+    validate_trash_targets_protected(db, account_id=int(account.id), targets=targets, adapter=adapter)
 
     if len(targets) > MAX_TRASH_BATCH:
         raise bad_request(
@@ -1048,21 +1044,15 @@ def trash_drive_files(
             except Exception as rb_exc:
                 logger.warning("drive_trash native deferred strm rebuild failed: %s", rb_exc)
 
+    if targets:
+        from app.services.storage_mutation_bus import emit_simple_mutation
+        emit_simple_mutation(source="drive_trash:trash", ops=["delete"], paths=[str(t.get("path") or "/") for t in targets[:64]], account_id=int(account.id), account_name=str(account.name or ""), drive_type=str(account.drive_type or ""), write_through_done=True, rebuild_strm=False, refresh_media=False)
     return {
-        "ok": True,
-        "dry_run": False,
-        "soft_deleted": False,
-        "source": "permanent" if is_permanent else "native",
-        "delete_semantics": semantics,
-        "account_id": int(account.id),
-        "account_name": account.name,
-        "drive_type": account.drive_type,
-        "count": len(targets),
-        "trashed_count": len(targets),
-        "targets": targets,
-        "unresolved_paths": unresolved_paths,
-        "strm_sync": strm_sync_res_native,
-        "message": summary_text,
+        "ok": True, "dry_run": False, "soft_deleted": False,
+        "source": "permanent" if is_permanent else "native", "delete_semantics": semantics,
+        "account_id": int(account.id), "account_name": account.name, "drive_type": account.drive_type,
+        "count": len(targets), "trashed_count": len(targets),
+        "targets": targets, "unresolved_paths": unresolved_paths, "strm_sync": strm_sync_res_native, "message": summary_text,
     }
 
 
@@ -1378,15 +1368,9 @@ def restore_drive_trash(
             entries=[("INFO" if ok else "ERROR", "soft_delete_restore", msg)],
         )
         if restored_count > 0:
-            from app.services.cache_freshness_coordinator import notify_mutation
-
-            notify_mutation(
-                account,
-                restore_lock_paths,
-                write_through_done=False,
-                invalidate_adapter_cache=True,
-                source="drive_trash:restore_soft_delete",
-            )
+            db.commit()
+            from app.services.storage_mutation_bus import emit_simple_mutation
+            emit_simple_mutation(source="drive_trash:restore", ops=["create"], paths=restore_lock_paths or ["/"], account_id=int(account.id), account_name=str(account.name or ""), drive_type=str(account.drive_type or ""), write_through_done=False, flush_cache_first=True, rebuild_strm=True, refresh_media=True)
         return {
             "ok": ok,
             "source": "soft_delete",
@@ -1578,17 +1562,11 @@ def restore_drive_trash(
         },
     )
     if restored_count > 0:
-        from app.services.cache_freshness_coordinator import notify_mutation
+        db.commit()
         from app.services.dl302_settings import extract_dl302_cache_base_paths
-
+        from app.services.storage_mutation_bus import emit_simple_mutation
         native_restore_paths = extract_dl302_cache_base_paths(account) or ["/"]
-        notify_mutation(
-            account,
-            native_restore_paths,
-            write_through_done=False,
-            invalidate_adapter_cache=True,
-            source="drive_trash:restore_native",
-        )
+        emit_simple_mutation(source="drive_trash:restore", ops=["create"], paths=native_restore_paths, account_id=int(account.id), account_name=str(account.name or ""), drive_type=str(account.drive_type or ""), write_through_done=False, flush_cache_first=True, rebuild_strm=True, refresh_media=True)
     return {
         "ok": ok,
         "source": "native",
@@ -1938,13 +1916,11 @@ def purge_expired_soft_delete_items(
         },
         entries=[("INFO" if failed_total == 0 else "WARNING", "soft_delete_purge", summary)],
     )
+    if purged_total > 0:
+        from app.services.storage_mutation_bus import emit_simple_mutation
+        emit_simple_mutation(source="drive_trash:purge", ops=["delete"], paths=["/"], account_id=int(account_id or 0), write_through_done=True, rebuild_strm=False, refresh_media=False)
     return {
-        "ok": failed_total == 0,
-        "purged": purged_total,
-        "failed": failed_total,
-        "accounts": len(touched_account_ids),
-        "recycle_cleaned_accounts": recycle_cleaned_accounts,
-        "skipped_accounts": skipped_accounts,
-        "errors": errors[:5],
-        "message": summary,
+        "ok": failed_total == 0, "purged": purged_total, "failed": failed_total,
+        "accounts": len(touched_account_ids), "recycle_cleaned_accounts": recycle_cleaned_accounts,
+        "skipped_accounts": skipped_accounts, "errors": errors[:5], "message": summary,
     }

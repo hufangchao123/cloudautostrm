@@ -74,6 +74,119 @@ def find_conditional_shadow_imports(root: Path) -> list[str]:
     return findings
 
 
+def _collect_comp_targets(node: ast.AST) -> set[str]:
+    targets: set[str] = set()
+    for gen in getattr(node, "generators", ()):
+        for sub in ast.walk(gen.target):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                targets.add(sub.id)
+    return targets
+
+
+def _collect_fn_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    params: set[str] = set()
+    for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+        params.add(arg.arg)
+    if fn.args.vararg:
+        params.add(fn.args.vararg.arg)
+    if fn.args.kwarg:
+        params.add(fn.args.kwarg.arg)
+    return params
+
+
+def find_local_load_before_store(root: Path) -> list[str]:
+    """通用 F823 检查：扫描函数体普通局部变量首处 Load 行号早于首处 Store 行号（防 UnboundLocalError）。"""
+    findings: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(path))
+        for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            params = _collect_fn_param_names(fn)
+            first_store: dict[str, int] = {}
+            first_load: dict[str, int] = {}
+            global_nonlocal: set[str] = set()
+
+            stack: list[ast.AST] = list(reversed(fn.body))
+            while stack:
+                node = stack.pop()
+                if isinstance(node, (ast.Global, ast.Nonlocal)):
+                    global_nonlocal.update(node.names)
+                    continue
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    first_store.setdefault(node.name, node.lineno)
+                    continue
+                if isinstance(node, ast.Lambda):
+                    # Lambda body is lazily evaluated at call time; only default values evaluate eagerly.
+                    for dflt in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                        stack.append(dflt)
+                    continue
+                if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    comp_stack: list[tuple[ast.AST, frozenset[str]]] = [(node, frozenset())]
+                    while comp_stack:
+                        cnode, bound = comp_stack.pop()
+                        if isinstance(cnode, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                            new_bound = bound | _collect_comp_targets(cnode)
+                            # generators[0].iter evaluates in enclosing scope (outer bound)
+                            if cnode.generators:
+                                comp_stack.append((cnode.generators[0].iter, bound))
+                            for g_idx, gen in enumerate(cnode.generators):
+                                if g_idx > 0:
+                                    comp_stack.append((gen.iter, new_bound))
+                                for cond in gen.ifs:
+                                    comp_stack.append((cond, new_bound))
+                            for attr in ("elt", "key", "value"):
+                                child_expr = getattr(cnode, attr, None)
+                                if child_expr is not None:
+                                    comp_stack.append((child_expr, new_bound))
+                            continue
+                        if isinstance(cnode, ast.Lambda):
+                            for dflt in (*cnode.args.defaults, *(d for d in cnode.args.kw_defaults if d is not None)):
+                                comp_stack.append((dflt, bound))
+                            continue
+                        if isinstance(cnode, ast.NamedExpr):
+                            if isinstance(cnode.target, ast.Name):
+                                first_store.setdefault(cnode.target.id, cnode.lineno)
+                            comp_stack.append((cnode.value, bound))
+                            continue
+                        if isinstance(cnode, ast.Name) and isinstance(cnode.ctx, ast.Load):
+                            if cnode.id not in bound:
+                                first_load.setdefault(cnode.id, getattr(cnode, "lineno", node.lineno))
+                            continue
+                        for sub in ast.iter_child_nodes(cnode):
+                            comp_stack.append((sub, bound))
+                    continue
+                if isinstance(node, ast.AnnAssign) and node.value is None:
+                    # Pure type annotation without assignment does not bind the variable at runtime.
+                    continue
+                if isinstance(node, ast.Import):
+                    for al in node.names:
+                        first_store.setdefault(al.asname or al.name.split(".")[0], node.lineno)
+                    continue
+                if isinstance(node, ast.ImportFrom):
+                    for al in node.names:
+                        first_store.setdefault(al.asname or al.name, node.lineno)
+                    continue
+                if isinstance(node, ast.ExceptHandler) and node.name:
+                    first_store.setdefault(node.name, node.lineno)
+                if isinstance(node, ast.Name):
+                    if isinstance(node.ctx, ast.Store):
+                        first_store.setdefault(node.id, node.lineno)
+                    elif isinstance(node.ctx, ast.Load):
+                        first_load.setdefault(node.id, node.lineno)
+                for ch in reversed(list(ast.iter_child_nodes(node))):
+                    stack.append(ch)
+
+            for var, store_ln in sorted(first_store.items()):
+                if var in params or var in global_nonlocal:
+                    continue
+                load_ln = first_load.get(var)
+                if load_ln is not None and load_ln < store_ln:
+                    findings.append(
+                        f"{path}:{load_ln} in {fn.name}() loads local '{var}' at L{load_ln} before first store at L{store_ln}"
+                    )
+    return findings
+
+
 _DATETIME_ATTR_NAMES: frozenset[str] = frozenset(
     {
         "created_at",
@@ -229,6 +342,11 @@ def main() -> int:
     if issues:
         for item in issues:
             print(f"[F823-SHADOW] {item}", file=sys.stderr)
+        return 1
+    local_ub_issues = find_local_load_before_store(target)
+    if local_ub_issues:
+        for item in local_ub_issues:
+            print(f"[F823-UNBOUND-LOCAL] {item}", file=sys.stderr)
         return 1
     f821_issues = find_undefined_names(target)
     if f821_issues:

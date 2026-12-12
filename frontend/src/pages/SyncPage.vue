@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
@@ -626,13 +627,14 @@ function execStatusClass(status: string): string {
     />
 
     <!-- OpenList Config Modal (relocated from Settings) -->
-    <Teleport to="body">
-      <div
-        v-if="openlistModalOpen"
-        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="closeOpenListModal"
-      >
-        <div class="modal-surface relative w-full max-w-xl rounded-[24px] p-5 sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(openlistModalOpen)"
+      hide-header
+      width="max-w-xl"
+      z-class="z-[85]"
+      content-class="p-5"
+      @close="closeOpenListModal"
+    >
           <div class="mb-3 flex items-center justify-between">
             <div>
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">OpenList 服务连接配置</h3>
@@ -649,9 +651,7 @@ function execStatusClass(status: string): string {
             </button>
           </div>
           <OpenListSection />
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
 
     <!-- Sync Log Dialog -->
     <SyncLogDialog

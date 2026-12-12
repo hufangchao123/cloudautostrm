@@ -52,7 +52,7 @@ function rapidTargetHint(acc: CasAccountItem): string {
     return '缺少网页 Cookie（TV 模式），不支持作为秒传目标'
   }
   if ((casEngine.value && !supportedRapidDrives.value.includes(acc.drive_type)) || acc.supports_cas_target === false) {
-    return `${acc.drive_type} 不在当前引擎 supported_rapid_drives（${supportedRapidDrives.value.join(' / ') || '无'}）范围内`
+    return `${acc.drive_type} 暂不支持作为当前引擎的秒传目标盘（当前支持：${supportedRapidDrives.value.join(' / ') || '无'}）`
   }
   return `选择 ${acc.account_name} (${acc.drive_type}) 作为自动秒传备源目标`
 }
@@ -168,8 +168,8 @@ onMounted(() => {
 
 <template>
   <SettingCard
-    title="CAS 自动化增量任务（入库防抖 + 夜间补漏）"
-    description="默认关闭；支持追剧/整理/同步后 60 秒防抖增量生成 .cas（可选自动秒传备源至 189/139），及夜间低峰定时补漏，内置 4 道防风控护栏。"
+    title="CAS 自动化增量任务（入库合并等待 + 夜间补漏）"
+    description="默认关闭；支持追剧/整理/同步后 60 秒合并等待并增量生成 .cas（可选自动秒传备源至 189/139），及夜间低峰定时补漏，内置 4 道防风控护栏。"
     :icon="Bot"
   >
     <template #actions>
@@ -211,9 +211,9 @@ onMounted(() => {
           <div class="min-w-0">
             <div class="flex items-center gap-1 text-xs font-semibold text-[hsl(var(--foreground))]">
               <Zap class="h-3.5 w-3.5 text-amber-500" />
-              模式 A · 入库事件防抖增量
+              模式 A · 入库事件自动增量
             </div>
-            <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">追剧/整理/同步后自动聚合触发</p>
+            <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">追剧/整理/同步后自动合并触发</p>
           </div>
           <ToggleSwitch v-model="form.event_trigger_enabled" :disabled="!canWrite || !form.enabled" />
         </div>
@@ -239,7 +239,7 @@ onMounted(() => {
 
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div class="space-y-1">
-            <label class="field-label mb-0">防抖聚合秒数（10~600s）</label>
+            <label class="field-label mb-0">合并等待秒数（10~600 秒）</label>
             <Input v-model.number="form.debounce_seconds" type="number" min="10" max="600" :disabled="!canWrite" />
           </div>
           <div class="space-y-1">
@@ -263,9 +263,9 @@ onMounted(() => {
         <div class="grid gap-3 md:grid-cols-2">
           <div class="flex items-center justify-between gap-3 rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.25)] px-3 py-2.5">
             <div>
-              <div class="text-xs font-semibold text-[hsl(var(--foreground))]">纯零流量模式（fast_compute_only）</div>
+              <div class="text-xs font-semibold text-[hsl(var(--foreground))]">纯零流量模式（仅用已有指纹）</div>
               <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
-                推荐开启：仅命中本地哈希缓存时秒建 .cas，绝不拉流下载；关闭后才允许流式算哈希
+                推荐开启：仅命中本地文件指纹缓存时秒建 .cas，绝不拉流下载；关闭后才允许流式计算指纹
               </p>
             </div>
             <ToggleSwitch v-model="form.fast_compute_only" :disabled="!canWrite" />
@@ -313,7 +313,7 @@ onMounted(() => {
 
         <div class="rounded-xl border border-[hsl(var(--border)/0.8)] p-3 space-y-2">
           <div class="text-xs font-semibold text-[hsl(var(--foreground))]">
-            限定自动秒传备源盘（仅支持 supported_rapid_drives；不选则自动探测全部支持秒传盘）
+            限定自动秒传备源盘（仅限支持秒传的网盘；不选则自动探测全部支持秒传盘）
           </div>
           <div class="flex flex-wrap gap-1.5">
             <button
@@ -341,7 +341,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- 最近运行态与防抖队列 -->
+      <!-- 最近运行态与合并等待队列 -->
       <div
         v-if="runtime && (runtime.last_summary || runtime.pending_debounce.length)"
         class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.3)] px-3.5 py-2.5 text-xs text-[hsl(var(--muted-foreground))] space-y-1"
@@ -353,7 +353,7 @@ onMounted(() => {
           </span>
         </div>
         <div v-if="runtime.pending_debounce.length" class="text-amber-600 dark:text-amber-300">
-          防抖聚合排队中：{{ runtime.pending_debounce.length }} 个账号正在等待聚合触发
+          合并等待排队中：{{ runtime.pending_debounce.length }} 个账号正在等待批量触发
         </div>
       </div>
     </div>

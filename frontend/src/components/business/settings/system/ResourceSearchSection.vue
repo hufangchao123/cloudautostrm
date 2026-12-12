@@ -112,7 +112,7 @@ const DRIVE_SCOPE_OPTIONS: Array<{ key: string; label: string }> = [
 ]
 
 const form = reactive({
-  net: { enabled: true, drive_scopes: [] as string[], default_drive_scopes: [] as string[], drive_scopes_source: 'default' as string },
+  net: { enabled: false, drive_scopes: [] as string[], default_drive_scopes: [] as string[], drive_scopes_source: 'default' as string },
   cloudsaver: {
     enabled: false,
     server: '',
@@ -336,7 +336,11 @@ function saveSource(key: ResourceSearchSourceKey) {
       form.cloudsaver.passwordInput = ''
       form.juying.tokenInput = ''
       form.re0.tokenInput = ''
-      toast.success('已保存')
+      toast.success(
+        key === 'net' && form.net.enabled
+          ? '已启用网络搜索 (net)：注意该公共源通常有 3–5 秒延迟且结果偏杂，建议仅作临时应急'
+          : '已保存',
+      )
     },
     onError: (err: any) => toast.error(err?.response?.data?.message || '保存失败'),
   })
@@ -407,7 +411,7 @@ async function handleRe0Checkin() {
 
     <div v-else class="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
       <!-- Net -->
-      <SettingCard title="网络搜索 (net)" description="内置聚合网络资源搜索" :icon="Search">
+      <SettingCard title="网络搜索 (net)" description="公共聚合接口（第三方站点可能波动，推荐优先使用 PanSou / CloudSaver / TG / HDHive）" :icon="Search">
         <template #actions>
           <div class="flex items-center gap-2">
             <span
@@ -420,6 +424,13 @@ async function handleRe0Checkin() {
             <ToggleSwitch v-model="form.net.enabled" />
           </div>
         </template>
+        <div
+          v-if="form.net.enabled"
+          data-testid="net-source-latency-warning"
+          class="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800 dark:text-amber-300"
+        >
+          <strong>使用提示：</strong>该源接入第三方公共聚合站，单次搜索通常有 <strong>3–5 秒延迟</strong>，且返回结果容易偏杂（常混入无关条目）。仅建议临时应急手搜使用；日常搜片与自动追剧建议优先配置 <strong>PanSou / CloudSaver / TG 频道 / HDHive</strong>，配好自建源后建议关闭本项以免拖慢整体搜索或抓偏资源。
+        </div>
         <div class="space-y-1.5">
           <div class="flex items-center justify-between text-xs">
             <span class="text-[hsl(var(--muted-foreground))]">适用网盘范围（留空表示不限）</span>

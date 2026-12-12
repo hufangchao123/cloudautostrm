@@ -1300,6 +1300,28 @@ def set_ttl_seconds(db: Session, *, media_type: MediaType, tmdb_id: int, ttl_sec
     return True, row
 
 
+def get_cache_entry(
+    db: Session,
+    *,
+    media_type: str,
+    tmdb_id: int,
+    language: str,
+    poster_language: str,
+) -> TMDBMediaCache | None:
+    return (
+        db.execute(
+            select(TMDBMediaCache).where(
+                TMDBMediaCache.media_type == str(media_type),
+                TMDBMediaCache.tmdb_id == int(tmdb_id),
+                TMDBMediaCache.language == str(language),
+                TMDBMediaCache.poster_language == str(poster_language),
+            )
+        )
+        .scalars()
+        .first()
+    )
+
+
 def delete_cache_item(db: Session, *, media_type: MediaType, tmdb_id: int) -> tuple[bool, int]:
     configured, _, language, poster_language = _get_runtime_tmdb_config(db)
     if not configured:

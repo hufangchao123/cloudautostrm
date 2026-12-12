@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import {
@@ -100,7 +101,7 @@ function resolveQuickFix(msg: string): { fixLabel?: string; fixPath?: string } {
     return { fixLabel: '去配置 TMDB Key', fixPath: '/settings?section=engines&sub=tmdb' }
   }
   if (/AI|大模型|OpenAI|LLM|看图|视觉/i.test(s)) {
-    return { fixLabel: '去配置 AI 模型', fixPath: '/settings?section=ai' }
+    return { fixLabel: '去配置 AI 模型', fixPath: '/settings?section=engines&sub=ai' }
   }
   if (/Cookie|cookie|登录|过期|失效|Token|token|鉴权|未授权|401|账号/i.test(s)) {
     return { fixLabel: '去重新登录网盘', fixPath: '/drives' }
@@ -667,51 +668,19 @@ function close() {
   }
   forceClose()
 }
-
-function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.open) {
-    if (dirtyConfirmOpen.value) {
-      dirtyConfirmOpen.value = false
-      return
-    }
-    close()
-  }
-}
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (typeof document === 'undefined') return
-    document.body.style.overflow = isOpen ? 'hidden' : ''
-  },
-)
-
-onMounted(() => {
-  window.addEventListener('keydown', handleKeydown)
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown)
-  if (typeof document !== 'undefined' && document.body.style.overflow === 'hidden') {
-    document.body.style.overflow = ''
-  }
-})
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="organize-modal">
-      <div
-        v-if="open && activeCtx"
-        role="dialog"
-        aria-modal="true"
-        aria-label="手动整理"
-        class="organize-modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5"
-        @click.self="close"
-      >
-        <div
-          class="organize-glass-modal relative flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]"
-        >
+  <BaseModal
+    :open="Boolean(open && activeCtx)"
+    hide-header
+    width="max-w-[740px]"
+    z-class="z-[80]"
+    content-class="organize-glass-modal"
+    aria-label="手动整理"
+    @close="close"
+  >
+    <template v-if="open && activeCtx">
           <!-- Header（局部渐变底 + 清晰高对比文字） -->
           <div class="organize-glass-header relative z-10 flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="min-w-0 flex-1">
@@ -1458,30 +1427,25 @@ onBeforeUnmount(() => {
               </Button>
             </div>
           </div>
-        </div>
-      </div>
-    </Transition>
+    </template>
+  </BaseModal>
 
-    <!-- 表单脏态防误关确认弹窗 -->
-    <div
-      v-if="dirtyConfirmOpen"
-      role="alertdialog"
-      aria-modal="true"
-      class="fixed inset-0 z-[95] flex items-center justify-center modal-backdrop p-4 "
-      @click.self="dirtyConfirmOpen = false"
-    >
-      <div class="modal-surface w-full max-w-sm rounded-[24px] p-5 shadow-2xl sm:rounded-[28px]">
-        <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">放弃未执行的整理设置？</h4>
-        <p class="mt-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-          当前手动整理表单已有改动，关闭弹窗将丢失已填写的片名、目标路径或命名配置。
-        </p>
-        <div class="mt-4 flex items-center justify-end gap-2">
-          <Button type="button" variant="outline" size="sm" @click="dirtyConfirmOpen = false">继续编辑</Button>
-          <Button type="button" size="sm" class="bg-rose-600 text-white hover:bg-rose-700" @click="forceClose">放弃并关闭</Button>
-        </div>
-      </div>
-    </div>
-  </Teleport>
+  <!-- 表单脏态防误关确认弹窗 -->
+  <BaseModal
+    :open="dirtyConfirmOpen"
+    title="放弃未执行的整理设置？"
+    size="sm"
+    z-class="z-[95]"
+    @close="dirtyConfirmOpen = false"
+  >
+    <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+      当前手动整理表单已有改动，关闭弹窗将丢失已填写的片名、目标路径或命名配置。
+    </p>
+    <template #footer>
+      <Button type="button" variant="outline" size="sm" @click="dirtyConfirmOpen = false">继续编辑</Button>
+      <Button type="button" size="sm" class="bg-rose-600 text-white hover:bg-rose-700" @click="forceClose">放弃并关闭</Button>
+    </template>
+  </BaseModal>
 </template>
 
 <style scoped>

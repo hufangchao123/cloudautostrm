@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import logging
+import os
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.models.operation_log import OperationLog
@@ -21,6 +22,10 @@ from app.services.tmdb_cache_scheduler import get_or_create_tmdb_cache_scheduler
 logger = logging.getLogger(__name__)
 
 _LOCAL_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _is_library_health_plugin_enabled() -> bool:
+    return str(os.getenv("ENABLE_LIBRARY_HEALTH_PLUGIN") or "0").strip() == "1"
 
 # 系统内置周期任务定义（用于调度器未启动时的兜底展示与名称映射）
 _BUILTIN_JOB_CATALOG: list[dict[str, Any]] = [
@@ -168,39 +173,147 @@ def _expand_trigger_minutes(trigger: Any, *, start_dt: datetime, end_dt: datetim
     return fires
 
 
+_LIGHT_POLL_JOB_IDS: frozenset[str] = frozenset(
+    {
+        "playback_log_ingest",
+        "edge_nodes_health_check",
+        "poll_offline_downloads",
+        "flush_quiet_notifications",
+    }
+)
+
+
+def _job_tier(job_id: str) -> str:
+    return "light" if job_id in _LIGHT_POLL_JOB_IDS else "heavy"
+
+
 def _collect_oplog_stats(db: Session, *, hours: int = 24) -> dict[str, dict[str, Any]]:
     since_naive = (datetime.now(timezone.utc) - timedelta(hours=max(24, hours))).replace(tzinfo=None)
-    rows = (
-        db.execute(
-            select(OperationLog)
-            .where(OperationLog.started_at >= since_naive)
-            .order_by(OperationLog.id.desc())
-            .limit(2000)
+    agg_rows = db.execute(
+        select(
+            OperationLog.module,
+            func.count(OperationLog.id),
+            func.sum(case((func.lower(OperationLog.status) == "failed", 1), else_=0)),
+            func.max(OperationLog.id),
         )
-        .scalars()
-        .all()
-    )
-    by_module: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        mod = str(row.module or "").strip()
+        .where(
+            OperationLog.started_at >= since_naive,
+            OperationLog.module.is_not(None),
+            OperationLog.module != "",
+        )
+        .group_by(OperationLog.module)
+    ).all()
+
+    merged_counts: dict[str, tuple[int, int, int]] = {}
+    for raw_mod, total_cnt, fail_cnt, max_id in agg_rows:
+        mod = str(raw_mod or "").strip()
         if not mod:
             continue
-        stat = by_module.get(mod)
-        if stat is None:
-            stat = {
-                "last_run_at": row.started_at.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
-                if row.started_at
-                else None,
-                "last_duration_ms": int(row.duration_ms or 0),
-                "last_status": str(row.status or ""),
-                "fail_count": 0,
-                "total_runs": 0,
-            }
-            by_module[mod] = stat
-        stat["total_runs"] += 1
-        if str(row.status or "").lower() == "failed":
-            stat["fail_count"] += 1
+        prev_total, prev_fail, prev_max = merged_counts.get(mod, (0, 0, 0))
+        merged_counts[mod] = (
+            prev_total + int(total_cnt or 0),
+            prev_fail + int(fail_cnt or 0),
+            max(prev_max, int(max_id or 0)),
+        )
+
+    max_ids = [mid for _t, _f, mid in merged_counts.values() if mid > 0]
+    if not max_ids:
+        return {}
+
+    latest_by_id: dict[int, tuple[Any, int, str]] = {}
+    latest_rows = db.execute(
+        select(
+            OperationLog.id,
+            OperationLog.started_at,
+            OperationLog.duration_ms,
+            OperationLog.status,
+        ).where(OperationLog.id.in_(max_ids))
+    ).all()
+    for row_id, started_at, duration_ms, status in latest_rows:
+        latest_by_id[int(row_id)] = (started_at, int(duration_ms or 0), str(status or ""))
+
+    by_module: dict[str, dict[str, Any]] = {}
+    for mod, (total_runs, fail_count, max_id) in merged_counts.items():
+        started_at, duration_ms, status = latest_by_id.get(max_id, (None, 0, ""))
+        by_module[mod] = {
+            "last_run_at": (
+                started_at.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+                if started_at
+                else None
+            ),
+            "last_duration_ms": duration_ms,
+            "last_status": status,
+            "fail_count": fail_count,
+            "total_runs": total_runs,
+        }
     return by_module
+
+
+def _build_scheduler_heatmap_and_conflicts(
+    *,
+    jobs_by_id: dict[str, dict[str, Any]],
+    triggers_by_id: dict[str, Any],
+    now_local: datetime,
+    end_local: datetime,
+    hours_clamped: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    minute_buckets: dict[datetime, list[str]] = defaultdict(list)
+    for jid, trig in triggers_by_id.items():
+        if not jobs_by_id.get(jid, {}).get("enabled", True):
+            continue
+        fires = _expand_trigger_minutes(trig, start_dt=now_local, end_dt=end_local)
+        for dt in fires:
+            if jid not in minute_buckets[dt]:
+                minute_buckets[dt].append(jid)
+
+    conflicts: list[dict[str, Any]] = []
+    for dt in sorted(minute_buckets.keys()):
+        jids = minute_buckets[dt]
+        if len(jids) >= 3:
+            conflicts.append(
+                {
+                    "minute": dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "local_time": dt.strftime("%Y-%m-%d %H:%M"),
+                    "count": len(jids),
+                    "job_ids": jids,
+                    "job_names": [jobs_by_id[j]["name"] for j in jids if j in jobs_by_id],
+                }
+            )
+
+    hourly_heatmap: list[dict[str, Any]] = []
+    hour_start = now_local.replace(minute=0, second=0, microsecond=0)
+    for h_offset in range(min(hours_clamped, 48)):
+        h_dt = hour_start + timedelta(hours=h_offset)
+        h_end = h_dt + timedelta(hours=1)
+        total_fires = 0
+        heavy_fires = 0
+        light_fires = 0
+        max_per_min = 0
+        heavy_max_per_min = 0
+        for dt, jids in minute_buckets.items():
+            if h_dt <= dt < h_end:
+                total_fires += len(jids)
+                if len(jids) > max_per_min:
+                    max_per_min = len(jids)
+                heavy_in_min = sum(1 for jid in jids if jobs_by_id.get(jid, {}).get("job_tier") != "light")
+                heavy_fires += heavy_in_min
+                light_fires += len(jids) - heavy_in_min
+                if heavy_in_min > heavy_max_per_min:
+                    heavy_max_per_min = heavy_in_min
+        hourly_heatmap.append(
+            {
+                "hour_iso": h_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "hour_label": h_dt.strftime("%H:00"),
+                "date_label": h_dt.strftime("%m-%d"),
+                "fire_count": total_fires,
+                "heavy_fire_count": heavy_fires,
+                "light_fire_count": light_fires,
+                "max_per_minute": max_per_min,
+                "heavy_max_per_minute": heavy_max_per_min,
+                "has_conflict": max_per_min >= 3,
+            }
+        )
+    return hourly_heatmap, conflicts
 
 
 def _build_trigger_from_cron(cron_expr: str | None, tz_name: str = "Asia/Shanghai") -> Any:
@@ -237,7 +350,7 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
 
     for job in live_jobs:
         jid = str(getattr(job, "id", "") or "").strip()
-        if not jid:
+        if not jid or (jid == "library_health_weekly" and not _is_library_health_plugin_enabled()):
             continue
         if jid.startswith("plugin_schedule:"):
             pkey = jid.split(":", 1)[1]
@@ -252,6 +365,7 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "id": jid,
             "name": friendly,
             "category": "plugin" if jid.startswith("plugin_schedule:") else ("workflow" if jid.startswith("workflow:") else ("monitor" if jid.startswith("monitor") else "system")),
+            "job_tier": _job_tier(jid),
             "module": mod_key,
             "trigger": str(trig),
             "func": getattr(job, "func_ref", None) or getattr(getattr(job, "func", None), "__name__", ""),
@@ -285,6 +399,7 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
                 "id": jid,
                 "name": fname,
                 "category": "configured",
+                "job_tier": _job_tier(jid),
                 "module": mod_key,
                 "trigger": f"cron[{cron_str}]" if cron_str else "disabled",
                 "func": jid,
@@ -315,6 +430,7 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
                 "id": sp_jid,
                 "name": f"定时插件：{sp['plugin_key']}",
                 "category": "plugin",
+                "job_tier": _job_tier(sp_jid),
                 "module": "plugins",
                 "trigger": f"cron[{sp['cron']}]",
                 "func": sp_jid,
@@ -335,7 +451,7 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
 
     for item in _BUILTIN_JOB_CATALOG:
         jid = item["id"]
-        if jid in jobs_by_id:
+        if jid in jobs_by_id or (jid == "library_health_weekly" and not _is_library_health_plugin_enabled()):
             continue
         trig: Any = None
         if item.get("cron"):
@@ -348,6 +464,7 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
             "id": jid,
             "name": item["name"],
             "category": item["category"],
+            "job_tier": _job_tier(jid),
             "module": item["module"],
             "trigger": str(trig) if trig else "",
             "func": jid,
@@ -364,55 +481,14 @@ def build_scheduler_calendar(db: Session, *, hours: int = 24) -> dict[str, Any]:
         if trig is not None:
             triggers_by_id[jid] = trig
 
-    # 4. 24h 热力条与分钟级冲突组
-
-    # 5. 按分钟展开触发矩阵，检测同一分钟 >= 3 个 job 的冲突桶
-    minute_buckets: dict[datetime, list[str]] = defaultdict(list)
-    for jid, trig in triggers_by_id.items():
-        if not jobs_by_id.get(jid, {}).get("enabled", True):
-            continue
-        fires = _expand_trigger_minutes(trig, start_dt=now_local, end_dt=end_local)
-        for dt in fires:
-            if jid not in minute_buckets[dt]:
-                minute_buckets[dt].append(jid)
-
-    conflicts: list[dict[str, Any]] = []
-    for dt in sorted(minute_buckets.keys()):
-        jids = minute_buckets[dt]
-        if len(jids) >= 3:
-            conflicts.append(
-                {
-                    "minute": dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-                    "local_time": dt.strftime("%Y-%m-%d %H:%M"),
-                    "count": len(jids),
-                    "job_ids": jids,
-                    "job_names": [jobs_by_id[j]["name"] for j in jids if j in jobs_by_id],
-                }
-            )
-
-    # 6. 按小时汇总 24h 热力条
-    hourly_heatmap: list[dict[str, Any]] = []
-    hour_start = now_local.replace(minute=0, second=0, microsecond=0)
-    for h_offset in range(min(hours_clamped, 48)):
-        h_dt = hour_start + timedelta(hours=h_offset)
-        h_end = h_dt + timedelta(hours=1)
-        total_fires = 0
-        max_per_min = 0
-        for dt, jids in minute_buckets.items():
-            if h_dt <= dt < h_end:
-                total_fires += len(jids)
-                if len(jids) > max_per_min:
-                    max_per_min = len(jids)
-        hourly_heatmap.append(
-            {
-                "hour_iso": h_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "hour_label": h_dt.strftime("%H:00"),
-                "date_label": h_dt.strftime("%m-%d"),
-                "fire_count": total_fires,
-                "max_per_minute": max_per_min,
-                "has_conflict": max_per_min >= 3,
-            }
-        )
+    # 4-6. 展开触发矩阵、冲突检测与 24h 分级热力条
+    hourly_heatmap, conflicts = _build_scheduler_heatmap_and_conflicts(
+        jobs_by_id=jobs_by_id,
+        triggers_by_id=triggers_by_id,
+        now_local=now_local,
+        end_local=end_local,
+        hours_clamped=hours_clamped,
+    )
 
     # 7. 调度限流配额状态占位（按需扩展）
     quota_status: dict[str, Any] = {}

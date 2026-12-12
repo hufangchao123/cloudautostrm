@@ -8,6 +8,8 @@ export interface StreamEvent {
   current?: number
   total?: number
   success?: boolean
+  status?: string
+  ok?: boolean
 }
 
 export interface UseStreamLogOptions {

@@ -109,6 +109,27 @@ class MediaTargetTestOut(BaseModel):
     detail: dict[str, Any] | None = None
 
 
+class MediaTargetDraftProbeIn(BaseModel):
+    kind: MediaTargetKind
+    url: str = Field(min_length=1, max_length=512)
+    token: str | None = Field(default=None, max_length=512)
+    username: str | None = Field(default=None, max_length=128)
+    password: str | None = Field(default=None, max_length=512)
+    secret: str | None = Field(default=None, max_length=512)
+    api_key: str | None = Field(default=None, max_length=512)
+    path_prefix: str | None = Field(default=None, max_length=512)
+    extra_config: dict[str, Any] | None = None
+    target_id: int | None = Field(default=None, ge=1)
+
+
+class MediaTargetDraftProbeOut(BaseModel):
+    ok: bool
+    kind: str
+    message: str | None = None
+    libraries: list[RemoteLibraryItemOut] = Field(default_factory=list)
+    detail: dict[str, Any] | None = None
+
+
 class MediaTargetRefreshIn(BaseModel):
     # 可选：只刷新这些路径（Plex 用目录；Emby 忽略并刷新整库条目；fnv 作为 dir_list 透传）
     paths: list[str] | None = None
@@ -138,6 +159,8 @@ __all__ = [
     "MediaRefreshLogOut",
     "MediaRefreshTrigger",
     "MediaTargetCreateIn",
+    "MediaTargetDraftProbeIn",
+    "MediaTargetDraftProbeOut",
     "MediaTargetKind",
     "MediaTargetOut",
     "MediaTargetRefreshIn",

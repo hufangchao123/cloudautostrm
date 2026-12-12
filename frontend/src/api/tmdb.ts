@@ -6,6 +6,20 @@ export async function fetchTMDBConfig() {
   return response.data
 }
 
+export interface TMDBConnectivityTestResult {
+  ok: boolean
+  latency_ms: number
+  message: string
+  source: 'draft' | 'saved' | string
+}
+
+export async function testTMDBConnectivity(payload?: { api_key?: string | null }) {
+  const response = await http.post<TMDBConnectivityTestResult>('/tmdb/test', payload || {}, {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return response.data
+}
+
 export async function patchTMDBConfig(payload: {
   api_key?: string | null
   language?: string | null

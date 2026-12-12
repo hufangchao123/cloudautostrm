@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
@@ -78,12 +79,16 @@ const { confirm: confirmDialog, prompt: promptDialog } = useConfirmDialog()
 const redundantDrawerOpen = ref(route.query.tab === 'redundant')
 const redundantCount = ref(0)
 const redundantRoot = ref('/冗余')
+const redundantRoots = ref<string[]>(['/冗余'])
 
 async function loadRedundantSummary() {
   try {
     const st = await fetchRedundantStats()
     redundantCount.value = Number(st?.files || 0)
     if (st?.root) redundantRoot.value = String(st.root).trim() || '/冗余'
+    const rawRoots = Array.isArray((st as { roots?: unknown })?.roots) ? ((st as { roots?: unknown[] }).roots || []) : []
+    const parsedRoots = rawRoots.map((r) => String(r || '').trim().replace(/\/+$/, '')).filter(Boolean)
+    redundantRoots.value = parsedRoots.length ? parsedRoots : [redundantRoot.value.replace(/\/+$/, '') || '/冗余']
   } catch {
     // 无权限或暂不可用时静默忽略角标
   }
@@ -108,9 +113,11 @@ function closeRedundantDrawer() {
 
 const isInRedundantDir = computed(() => {
   const cur = String(currentPath.value || '').trim().replace(/\/+$/, '')
-  const root = String(redundantRoot.value || '/冗余').trim().replace(/\/+$/, '')
-  if (!cur || !root) return false
-  return cur === root || cur.startsWith(`${root}/`)
+  if (!cur) return false
+  return redundantRoots.value.some((root) => {
+    const cleanRoot = String(root || '').trim().replace(/\/+$/, '')
+    return Boolean(cleanRoot) && (cur === cleanRoot || cur.startsWith(`${cleanRoot}/`))
+  })
 })
 
 watch(
@@ -184,6 +191,20 @@ function syncWriteWatch() {
   }
 }
 
+const cacheAgeTick = ref(0)
+const cacheAgeUpdatedAt = ref(Date.now())
+const cacheInfoPopoverOpen = ref(false)
+let cacheAgeTimer: ReturnType<typeof setInterval> | null = null
+let deepSearchSeq = 0
+let deepSearchAbort: AbortController | null = null
+
+const liveCacheAgeSeconds = computed<number | null>(() => {
+  void cacheAgeTick.value
+  if (cacheAgeSeconds.value === null || cacheAgeSeconds.value === undefined) return null
+  const delta = Math.max(0, Math.floor((Date.now() - cacheAgeUpdatedAt.value) / 1000))
+  return cacheAgeSeconds.value + delta
+})
+
 function formatCacheAgeLabel(ageSec: number | null): string {
   if (ageSec === null || ageSec === undefined) return ''
   if (ageSec < 60) return `${ageSec} 秒前`
@@ -204,10 +225,10 @@ const browseRiskBadge = computed(() => {
   const p = browseProfile.value
   if (!p) return null
   if (p.risk_level === 'strict') {
-    return { label: '严防风控', cls: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300' }
+    return { label: '防风控保护', cls: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300' }
   }
   if (p.risk_level === 'relaxed') {
-    return { label: '高速直览', cls: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300' }
+    return { label: '标准直览', cls: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300' }
   }
   return { label: '均衡策略', cls: 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] text-[hsl(var(--muted-foreground))]' }
 })
@@ -377,6 +398,11 @@ const historyDrawerOpen = ref(false)
 const batchesLoading = ref(false)
 const batches = ref<OrganizeBatchItem[]>([])
 const rollingBackId = ref<number | null>(null)
+const expandedBatchIds = ref<Record<string, boolean>>({})
+
+function toggleExpandBatch(key: string) {
+  expandedBatchIds.value = { ...expandedBatchIds.value, [key]: !expandedBatchIds.value[key] }
+}
 
 async function loadBatches() {
   batchesLoading.value = true
@@ -500,11 +526,14 @@ async function loadSources() {
     sources.value = await fetchStorageSources()
     if (!activeSourceKey.value && sources.value.length > 0) {
       const qAccId = Number(route.query.account_id)
+      const qAccName = String(route.query.account || '').trim()
       const qPath = String(route.query.path || '').trim()
       const matched =
         Number.isFinite(qAccId) && qAccId > 0
           ? sources.value.find((s) => s.storage_kind === 'cloud' && s.account_id === qAccId)
-          : null
+          : qAccName
+            ? sources.value.find((s) => s.storage_kind === 'cloud' && s.account_name === qAccName)
+            : null
       const initSrc = matched || sources.value[0]
       activeSourceKey.value = initSrc.source_key
       currentPath.value = qPath || initSrc.root_path
@@ -555,6 +584,7 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
     cachedAt.value = res.cached_at || null
     cacheZone.value = res.cache_zone || 'normal'
     cacheAgeSeconds.value = typeof res.cache_age_seconds === 'number' ? res.cache_age_seconds : null
+    cacheAgeUpdatedAt.value = Date.now()
     cacheStale.value = Boolean(res.cache_stale)
     browseProfile.value = res.browse_profile || null
     browseTruncated.value = Boolean(res.truncated)
@@ -621,10 +651,21 @@ async function loadDir(refresh = false, targetPath?: string, opts?: { silent?: b
 }
 
 function handleSwitchSource(key: string) {
+  if (deepSearchAbort) {
+    deepSearchAbort.abort()
+    deepSearchAbort = null
+  }
+  ++deepSearchSeq
   activeSourceKey.value = key
   const src = sources.value.find((s) => s.source_key === key)
   currentPath.value = src?.root_path || '/'
   instantFilter.value = ''
+  liveBrowseMode.value = false
+  deepSearchMode.value = false
+  deepSearchItems.value = []
+  deepSearchMessage.value = ''
+  selectedPaths.value = []
+  cacheInfoPopoverOpen.value = false
   void loadDir(false, currentPath.value)
 }
 
@@ -641,23 +682,36 @@ async function runDeepSearch(cloudLive = false) {
     toast.info('云端实时搜至少需要输入 2 个有效字符（防触发网盘风控）')
     return
   }
+  if (deepSearchAbort) {
+    deepSearchAbort.abort()
+    deepSearchAbort = null
+  }
+  const reqSeq = ++deepSearchSeq
+  const ctrl = new AbortController()
+  deepSearchAbort = ctrl
   deepSearchLoading.value = true
   selectedPaths.value = []
   try {
-    const res = await searchStorageFiles({
-      source_key: activeSourceKey.value,
-      path: currentPath.value,
-      q,
-      case_sensitive: caseSensitive.value,
-      cloud_live: cloudLive,
-    })
+    const res = await searchStorageFiles(
+      {
+        source_key: activeSourceKey.value,
+        path: currentPath.value,
+        q,
+        case_sensitive: caseSensitive.value,
+        cloud_live: cloudLive,
+      },
+      ctrl.signal,
+    )
+    if (pageDisposed || reqSeq !== deepSearchSeq) return
     deepSearchMode.value = true
     deepSearchItems.value = res.items || []
     deepSearchMessage.value = res.message || `共命中 ${deepSearchItems.value.length} 项`
-  } catch (err) {
+  } catch (err: any) {
+    if (pageDisposed || reqSeq !== deepSearchSeq || err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError') return
     toast.error(extractErrorMessage(err, '搜索失败'))
   } finally {
-    deepSearchLoading.value = false
+    if (deepSearchAbort === ctrl) deepSearchAbort = null
+    if (reqSeq === deepSearchSeq) deepSearchLoading.value = false
   }
 }
 
@@ -781,31 +835,31 @@ async function handleEvictGhost(entry: StorageEntryItem) {
   }
 }
 
-function handleModalKeydown(e: KeyboardEvent) {
-  if (e.key !== 'Escape') return
-  if (redundantDrawerOpen.value) {
-    closeRedundantDrawer()
-  } else if (historyDrawerOpen.value) {
-    historyDrawerOpen.value = false
-  }
-}
-
 onMounted(() => {
   void loadSources()
   void restoreRunningJobState()
   void loadRedundantSummary()
-  window.addEventListener('keydown', handleModalKeydown)
+  cacheAgeTimer = setInterval(() => {
+    cacheAgeTick.value += 1
+  }, 15000)
 })
 
 onUnmounted(() => {
   pageDisposed = true
+  if (cacheAgeTimer !== null) {
+    clearInterval(cacheAgeTimer)
+    cacheAgeTimer = null
+  }
   if (loadDirAbort) {
     loadDirAbort.abort()
     loadDirAbort = null
   }
+  if (deepSearchAbort) {
+    deepSearchAbort.abort()
+    deepSearchAbort = null
+  }
   stopJobPolling()
   stopWriteWatch()
-  window.removeEventListener('keydown', handleModalKeydown)
 })
 </script>
 
@@ -850,42 +904,62 @@ onUnmounted(() => {
                 </option>
               </select>
 
-              <span
-                v-if="activeSource?.storage_kind === 'cloud'"
-                class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px]"
-                :class="
-                  !fromCache
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                    : cacheStale
-                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                      : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] text-[hsl(var(--muted-foreground))]'
-                "
-                :title="cacheBadgeTooltip"
-              >
-                <Loader2 v-if="silentRefreshing" class="h-3 w-3 animate-spin" />
-                <Clock v-else class="h-3 w-3" />
-                <span v-if="silentRefreshing">后台静默刷新中...</span>
-                <span v-else-if="browseCooldownSec > 0">冷却保护 · 缓存</span>
-                <span v-else-if="!fromCache">实时 · 刚刚</span>
-                <span v-else>
-                  缓存{{ formatCacheAgeLabel(cacheAgeSeconds) ? ` · ${formatCacheAgeLabel(cacheAgeSeconds)}` : '（0 风控）' }}
-                </span>
-                <span
-                  v-if="cacheZoneLabel"
-                  class="rounded bg-[hsl(var(--background)/0.75)] px-1.5 py-0.2 text-[10px] opacity-85"
+              <div v-if="activeSource?.storage_kind === 'cloud'" class="relative inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] cursor-pointer transition hover:opacity-90"
+                  :class="
+                    !fromCache
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : cacheStale
+                        ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.45)] text-[hsl(var(--muted-foreground))]'
+                  "
+                  @click="cacheInfoPopoverOpen = !cacheInfoPopoverOpen"
                 >
-                  {{ cacheZoneLabel }}
-                </span>
-              </span>
+                  <Loader2 v-if="silentRefreshing" class="h-3 w-3 animate-spin" />
+                  <Clock v-else class="h-3 w-3" />
+                  <span v-if="silentRefreshing">后台静默刷新中...</span>
+                  <span v-else-if="browseCooldownSec > 0">冷却保护 · 缓存</span>
+                  <span v-else-if="!fromCache">实时 · 刚刚</span>
+                  <span v-else>
+                    缓存{{ formatCacheAgeLabel(liveCacheAgeSeconds) ? ` · ${formatCacheAgeLabel(liveCacheAgeSeconds)}` : '（0 风控）' }}
+                  </span>
+                  <span
+                    v-if="cacheZoneLabel"
+                    class="rounded bg-[hsl(var(--background)/0.75)] px-1.5 py-0.2 text-[10px] opacity-85"
+                  >
+                    {{ cacheZoneLabel }}
+                  </span>
+                </button>
 
-              <span
-                v-if="activeSource?.storage_kind === 'cloud' && browseRiskBadge"
-                class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium"
-                :class="browseRiskBadge.cls"
-                :title="cacheBadgeTooltip"
-              >
-                {{ browseRiskBadge.label }}
-              </span>
+                <button
+                  v-if="browseRiskBadge"
+                  type="button"
+                  class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium cursor-pointer transition hover:opacity-90"
+                  :class="browseRiskBadge.cls"
+                  @click="cacheInfoPopoverOpen = !cacheInfoPopoverOpen"
+                >
+                  {{ browseRiskBadge.label }}
+                </button>
+
+                <div
+                  v-if="cacheInfoPopoverOpen"
+                  class="absolute left-0 top-full z-40 mt-1.5 w-80 max-w-[85vw] rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3 text-[11px] leading-relaxed text-[hsl(var(--foreground))] shadow-lg whitespace-pre-line"
+                >
+                  <div class="mb-1 flex items-center justify-between font-semibold">
+                    <span>目录缓存与浏览保护说明</span>
+                    <button
+                      type="button"
+                      class="rounded p-0.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+                      @click="cacheInfoPopoverOpen = false"
+                    >
+                      <X class="h-3 w-3" />
+                    </button>
+                  </div>
+                  <div class="text-[hsl(var(--muted-foreground))]">{{ cacheBadgeTooltip }}</div>
+                </div>
+              </div>
 
               <button
                 v-if="activeSource?.storage_kind === 'cloud'"
@@ -1365,6 +1439,7 @@ onUnmounted(() => {
             size="sm"
             variant="outline"
             class="h-7 rounded-full text-xs"
+            :disabled="isDirWriteLocked"
             @click="openOrganizeForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
           >
             <Wand2 class="mr-1 h-3.5 w-3.5" />
@@ -1374,6 +1449,7 @@ onUnmounted(() => {
             size="sm"
             variant="outline"
             class="h-7 rounded-full text-xs"
+            :disabled="isDirWriteLocked"
             @click="openScrapeForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
           >
             <Sparkles class="mr-1 h-3.5 w-3.5 text-amber-500" />
@@ -1383,6 +1459,7 @@ onUnmounted(() => {
             size="sm"
             variant="destructive"
             class="h-7 rounded-full text-xs"
+            :disabled="isDirWriteLocked"
             @click="openDeleteForEntries(displayEntries.filter((e) => selectedSet.has(e.path)))"
           >
             <Trash2 class="mr-1 h-3.5 w-3.5" />
@@ -1400,16 +1477,14 @@ onUnmounted(() => {
     </div>
 
     <!-- 整理冗余区居中宽弹窗（与「手动整理」同款圆角毛玻璃格局，宽幅完整展示 6 列表格，兼容 ?tab=redundant） -->
-    <Teleport to="body">
-      <div
-        v-if="redundantDrawerOpen"
-        role="dialog"
-        aria-modal="true"
-        aria-label="整理冗余区"
-        class="fixed inset-0 z-[84] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="closeRedundantDrawer"
-      >
-        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-5xl flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88dvh] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(redundantDrawerOpen)"
+      hide-header
+      width="max-w-5xl"
+      z-class="z-[84]"
+      content-class="border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))]"
+      @close="closeRedundantDrawer"
+    >
           <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
@@ -1445,21 +1520,17 @@ onUnmounted(() => {
               关闭
             </Button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
 
     <!-- 整理历史 / 一键回滚居中宽弹窗（与「手动整理」同款圆角毛玻璃格局，云盘 + 本地 + 兼容旧批次） -->
-    <Teleport to="body">
-      <div
-        v-if="historyDrawerOpen"
-        role="dialog"
-        aria-modal="true"
-        aria-label="整理历史与一键回滚"
-        class="fixed inset-0 z-[82] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="historyDrawerOpen = false"
-      >
-        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))] shadow-2xl sm:max-h-[88dvh] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(historyDrawerOpen)"
+      hide-header
+      width="max-w-[740px]"
+      z-class="z-[82]"
+      content-class="border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--background))]"
+      @close="historyDrawerOpen = false"
+    >
           <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
@@ -1472,7 +1543,7 @@ onUnmounted(() => {
                 </span>
               </div>
               <p class="mt-1 truncate text-[11.5px] text-[hsl(var(--muted-foreground))] sm:text-xs">
-                查看近期手动整理与批量重整批次明细，误整理时可按批次一键回滚还原至原路径
+                仅展示手动整理与旧版批量重整批次（不含自动监控与追剧转存）；误整理或部分失败可一键回滚/重试剩余项
               </p>
             </div>
             <button
@@ -1517,6 +1588,9 @@ onUnmounted(() => {
                     <span v-if="b.rolled_back" class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]">
                       已回滚
                     </span>
+                    <span v-else-if="b.rollback_partial" class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                      部分已回滚（剩余 {{ b.remaining_count ?? 0 }}）
+                    </span>
                   </div>
                   <div class="text-[hsl(var(--foreground))]">{{ b.summary }}</div>
                   <div class="text-[11px] text-[hsl(var(--muted-foreground))]">
@@ -1535,14 +1609,33 @@ onUnmounted(() => {
                 >
                   <Loader2 v-if="rollingBackId === b.batch_id" class="mr-1 h-3 w-3 animate-spin" />
                   <RotateCcw v-else class="mr-1 h-3 w-3" />
-                  一键回滚
+                  {{ b.rollback_partial ? `重试失败项（${b.remaining_count ?? 0}）` : '一键回滚' }}
                 </Button>
               </div>
 
-              <div v-if="b.sample_moves.length" class="space-y-1 rounded-lg bg-[hsl(var(--muted)/0.35)] px-2.5 py-2 text-[11px]">
-                <div v-for="(mv, i) in b.sample_moves" :key="i" class="truncate text-[hsl(var(--muted-foreground))]">
-                  {{ mv.origin_path }} → <span class="text-[hsl(var(--foreground))]">{{ mv.target_path }}</span>
+              <div v-if="(b.moves?.length || b.sample_moves.length)" class="space-y-1 rounded-lg bg-[hsl(var(--muted)/0.35)] px-2.5 py-2 text-[11px]">
+                <div
+                  v-for="(mv, i) in (expandedBatchIds[`${b.source_module}-${b.batch_id}`] ? (b.moves || b.sample_moves) : b.sample_moves)"
+                  :key="i"
+                  class="space-y-0.5"
+                >
+                  <div class="flex items-center gap-1.5 truncate text-[hsl(var(--muted-foreground))]">
+                    <span v-if="mv.rolled_back" class="shrink-0 rounded bg-emerald-500/15 px-1 text-[10px] text-emerald-600 dark:text-emerald-400">已回退</span>
+                    <span v-else-if="mv.rollback_error" class="shrink-0 rounded bg-rose-500/15 px-1 text-[10px] text-rose-600 dark:text-rose-400">失败</span>
+                    <span class="truncate">{{ mv.origin_path }} → <span class="text-[hsl(var(--foreground))]">{{ mv.target_path }}</span></span>
+                  </div>
+                  <div v-if="mv.rollback_error" class="pl-2 text-[10.5px] text-rose-600 dark:text-rose-400">
+                    原因：{{ mv.rollback_error }}
+                  </div>
                 </div>
+                <button
+                  v-if="(b.moves?.length || 0) > b.sample_moves.length"
+                  type="button"
+                  class="mt-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="toggleExpandBatch(`${b.source_module}-${b.batch_id}`)"
+                >
+                  {{ expandedBatchIds[`${b.source_module}-${b.batch_id}`] ? '收起明细' : `展开全部 ${b.moves?.length} 条明细` }}
+                </button>
               </div>
             </div>
           </div>
@@ -1556,9 +1649,7 @@ onUnmounted(() => {
               刷新批次
             </Button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
 
     <ManualOrganizeDrawer
       v-model:open="organizeDrawerOpen"

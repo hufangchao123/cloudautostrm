@@ -5,7 +5,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps.long_task import long_task
@@ -43,6 +42,16 @@ from app.services.sync_tasks import (
     validate_netdisk_sync_account,
 )
 from app.services.sync_execution_recovery import refresh_running_sync_execution
+from app.services.sync_tasks_queries import (
+    build_sync_task_account_map,
+    find_running_sync_execution,
+    get_drive_account_by_name,
+    get_sync_execution_for_task,
+    list_linked_drama_task_uids,
+    load_sync_task_drama_links_map,
+    load_sync_tasks_execution_snapshots,
+    resolve_retry_failed_paths as _resolve_retry_failed_paths,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -65,26 +74,7 @@ def _parse_min_started_at(value: str | None) -> datetime | None:
 
 
 def _build_account_map(db: Session, rows: list[SyncTask]) -> dict[int, dict[str, object]]:
-    account_ids: set[int] = set()
-    for item in rows:
-        for raw in (getattr(item, "source_account_id", None), getattr(item, "target_account_id", None)):
-            try:
-                if raw is not None:
-                    account_ids.add(int(raw))
-            except (TypeError, ValueError) as exc:
-                logger.debug("skip invalid sync_task account_id=%r: %s", raw, exc)
-                continue
-    if not account_ids:
-        return {}
-    accounts = db.execute(select(DriveAccount).where(DriveAccount.id.in_(sorted(account_ids)))).scalars().all()
-    return {
-        int(item.id): {
-            "account_id": int(item.id),
-            "account_name": str(getattr(item, "name", "") or "").strip() or None,
-            "drive_type": str(getattr(item, "drive_type", "") or "").strip() or None,
-        }
-        for item in accounts
-    }
+    return build_sync_task_account_map(db, rows)
 
 
 def _endpoint_out(tp: str, path: str, account_id: int | None, account_map: dict[int, dict[str, object]]) -> dict[str, object]:
@@ -169,11 +159,7 @@ def post_cancel_sync_execution(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    execution = (
-        db.execute(select(SyncExecution).where(SyncExecution.id == sync_execution_id, SyncExecution.sync_task_id == sync_task_id))
-        .scalars()
-        .first()
-    )
+    execution = get_sync_execution_for_task(db, sync_task_id=sync_task_id, sync_execution_id=sync_execution_id)
     if execution is None:
         raise ApiError(code="SYNC_EXECUTION_NOT_FOUND", message="同步执行不存在", http_status=404)
     if str(execution.status or "") != "running" or execution.finished_at is not None:
@@ -212,64 +198,10 @@ def post_cancel_sync_execution(
 def get_sync_tasks(current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     rows = list_sync_tasks(db)
     uids = [str(t.uid) for t in rows if getattr(t, "uid", None)]
-    mapping: dict[str, list[str]] = {}
-    if uids:
-        links = (
-            db.execute(
-                select(SyncTaskDramaLink)
-                .join(Task, SyncTaskDramaLink.task_uid == Task.task_uid)
-                .where(SyncTaskDramaLink.sync_task_uid.in_(uids))
-            )
-            .scalars()
-            .all()
-        )
-        for it in links:
-            mapping.setdefault(str(it.sync_task_uid), []).append(str(it.task_uid))
+    mapping = load_sync_task_drama_links_map(db, uids)
     account_map = _build_account_map(db, rows)
-    # Query running & latest executions for all tasks (for card progress bar & quick retry)
     task_ids = [int(t.id) for t in rows]
-    running_map: dict[int, int] = {}
-    latest_map: dict[int, dict[str, Any]] = {}
-    if task_ids:
-        recent_execs = (
-            db.execute(
-                select(SyncExecution)
-                .where(SyncExecution.sync_task_id.in_(task_ids))
-                .order_by(SyncExecution.started_at.desc(), SyncExecution.id.desc())
-            )
-            .scalars()
-            .all()
-        )
-        for ex in recent_execs:
-            tid = int(ex.sync_task_id)
-            if ex.status == "running" and ex.finished_at is None and tid not in running_map:
-                running_map[tid] = int(ex.id)
-            if tid not in latest_map:
-                st: dict[str, Any] = {}
-                if ex.stats_json:
-                    try:
-                        parsed = json.loads(ex.stats_json)
-                        if isinstance(parsed, dict):
-                            st = parsed
-                    except Exception as exc:
-                        logger.debug("parse latest sync execution stats failed id=%s err=%s", ex.id, exc)
-                latest_map[tid] = {
-                    "id": int(ex.id),
-                    "status": str(ex.status or ""),
-                    "stage": ex.stage,
-                    "started_at": ex.started_at.isoformat() if ex.started_at else None,
-                    "finished_at": ex.finished_at.isoformat() if ex.finished_at else None,
-                    "total_files": int(st.get("total_files", 0) or 0),
-                    "done_files": int(st.get("done_files", 0) or 0),
-                    "copied_files": int(st.get("copied_files", 0) or 0),
-                    "deleted_files": int(st.get("deleted_files", 0) or 0),
-                    "skipped_files": int(st.get("skipped_files", 0) or 0),
-                    "failed_files": int(st.get("failed_files", 0) or 0),
-                    "total_bytes": int(st.get("total_bytes", 0) or 0),
-                    "done_bytes": int(st.get("done_bytes", 0) or 0),
-                    "source_deleted_files": int(st.get("source_deleted_files", 0) or 0),
-                    "message": ex.message,
-                }
+    running_map, latest_map = load_sync_tasks_execution_snapshots(db, task_ids)
     result = []
     for t in rows:
         out = _task_out(t, drama_task_uids=mapping.get(str(t.uid), []), account_map=account_map)
@@ -307,16 +239,8 @@ def post_sync_task(request: Request, payload: SyncTaskCreateIn, current: Current
     )
     db.commit()
     db.refresh(task)
-    linked = (
-        db.execute(
-            select(SyncTaskDramaLink.task_uid)
-            .join(Task, SyncTaskDramaLink.task_uid == Task.task_uid)
-            .where(SyncTaskDramaLink.sync_task_uid == str(task.uid))
-        )
-        .scalars()
-        .all()
-    )
-    return _task_out(task, drama_task_uids=[str(x) for x in linked if x], account_map=_build_account_map(db, [task]))
+    linked = list_linked_drama_task_uids(db, str(task.uid))
+    return _task_out(task, drama_task_uids=linked, account_map=_build_account_map(db, [task]))
 
 
 @router.patch("/{sync_task_id:int}", response_model=SyncTaskOut, dependencies=[Depends(require_permissions(SYNC_WRITE))])
@@ -334,16 +258,8 @@ def patch_sync_task(request: Request, sync_task_id: int, payload: SyncTaskUpdate
     )
     db.commit()
     db.refresh(task)
-    linked = (
-        db.execute(
-            select(SyncTaskDramaLink.task_uid)
-            .join(Task, SyncTaskDramaLink.task_uid == Task.task_uid)
-            .where(SyncTaskDramaLink.sync_task_uid == str(task.uid))
-        )
-        .scalars()
-        .all()
-    )
-    return _task_out(task, drama_task_uids=[str(x) for x in linked if x], account_map=_build_account_map(db, [task]))
+    linked = list_linked_drama_task_uids(db, str(task.uid))
+    return _task_out(task, drama_task_uids=linked, account_map=_build_account_map(db, [task]))
 
 
 @router.delete("/{sync_task_id:int}", dependencies=[Depends(require_permissions(SYNC_WRITE))])
@@ -483,9 +399,7 @@ def post_netdisk_browse(payload: DriveBrowseIn, current: CurrentUser = Depends(g
     account_name = str(payload.account_name or "").strip()
     if not account_name:
         raise ApiError(code="SYNC_NETDISK_ACCOUNT_INVALID", message="请先选择网盘账号", http_status=400)
-    account = (
-        db.execute(select(DriveAccount).where(DriveAccount.name == account_name)).scalars().first()
-    )
+    account = get_drive_account_by_name(db, account_name)
     if account is None:
         raise ApiError(code="DRIVE_ACCOUNT_NOT_FOUND", message="指定账号不存在", http_status=404)
     # R2-31: 账号停用或 inactive 时明确报错并透传 last_error，不再静默回落到空目录
@@ -534,15 +448,7 @@ def post_run_sync_task(
             get_client_ip(request),
             json.dumps(override, ensure_ascii=False) if override else None,
         )
-    running = (
-        db.execute(
-            select(SyncExecution)
-            .where(SyncExecution.sync_task_id == sync_task_id, SyncExecution.status == "running", SyncExecution.finished_at.is_(None))
-            .order_by(SyncExecution.started_at.desc())
-        )
-        .scalars()
-        .first()
-    )
+    running = find_running_sync_execution(db, sync_task_id)
     if running is not None:
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("sync run rejected sync_task_id=%s running_execution_id=%s", int(sync_task_id), int(running.id))
@@ -576,32 +482,6 @@ def get_running_log_stream(
     """SSE endpoint that tails the run_log of the currently running execution for a task."""
     _ = (request, current)
     return stream_sync_task_log(sync_task_id)
-
-
-def _resolve_retry_failed_paths(db: Session, sync_task_id: int, retry_execution_id: int) -> list[str]:
-    """v2.40.0: 从指定历史执行中提取所有失败文件路径，用于一键仅重试失败文件。"""
-    exe = db.execute(
-        select(SyncExecution).where(
-            SyncExecution.id == int(retry_execution_id),
-            SyncExecution.sync_task_id == int(sync_task_id),
-        )
-    ).scalars().first()
-    if exe is None:
-        raise ApiError(code="SYNC_EXECUTION_NOT_FOUND", message="未找到要重试的历史执行记录", http_status=404)
-    rows = (
-        db.execute(
-            select(SyncExecutionFile.path).where(
-                SyncExecutionFile.sync_execution_id == int(retry_execution_id),
-                SyncExecutionFile.status == "failed",
-            )
-        )
-        .scalars()
-        .all()
-    )
-    paths = [str(p).strip() for p in rows if str(p or "").strip()]
-    if not paths:
-        raise ApiError(code="SYNC_NO_FAILED_FILES", message="该次执行没有失败的文件需要重试", http_status=400)
-    return paths
 
 
 @router.post("/{sync_task_id:int}/run/stream", dependencies=[Depends(require_permissions_scoped(SYNC_RUN))])

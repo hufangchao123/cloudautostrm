@@ -8,7 +8,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
@@ -30,6 +29,7 @@ from app.services.telegram_bot.config import (
     load_telegram_bot_config,
     sanitize_telegram_error,
 )
+from app.services.telegram_bot.logs import list_telegram_operation_logs
 from app.services.telegram_bot.session_store import mark_poll_error, mark_polled
 
 router = APIRouter()
@@ -385,41 +385,7 @@ def get_telegram_logs_api(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """v2.37.13: 获取 Telegram 机器人与群组监控的运行与诊断日志（已脱敏，按时间倒序）。"""
-    rows = list(
-        db.scalars(
-            select(OperationLog)
-            .where(OperationLog.module == "telegram")
-            .order_by(OperationLog.id.desc())
-            .limit(limit)
-        ).all()
-    )
-    items: list[dict[str, Any]] = []
-    for r in rows:
-        dt = r.started_at or r.finished_at
-        created = dt.isoformat() + "Z" if dt else None
-        if created and created.endswith("+00:00Z"):
-            created = created[:-7] + "Z"
-        detail_obj: dict[str, Any] = {}
-        if r.detail_json:
-            try:
-                parsed = json.loads(r.detail_json)
-                if isinstance(parsed, dict):
-                    detail_obj = parsed
-            except Exception as exc:
-                logger.debug("parse telegram log detail_json failed id=%s: %s", r.id, exc)
-        items.append(
-            {
-                "id": int(r.id),
-                "created_at": created,
-                "action": str(r.action or ""),
-                "status": str(r.status or ""),
-                "trigger": str(r.trigger or ""),
-                "summary": sanitize_telegram_error(r.summary),
-                "error_message": sanitize_telegram_error(r.error_message) or None,
-                "detail": detail_obj,
-            }
-        )
-    return {"items": items}
+    return {"items": list_telegram_operation_logs(db, limit=limit)}
 
 
 @router.get("/user-monitor/config", dependencies=[Depends(require_permissions(TASK_READ))])

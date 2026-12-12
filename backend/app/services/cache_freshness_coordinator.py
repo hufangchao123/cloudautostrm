@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import IntEnum
 import logging
 import threading
 import time
@@ -120,7 +121,128 @@ _STATS: dict[str, int] = {
     "dirty_drain_retries": 0,
     "change_events_emitted": 0,
     "monitor_wakeups": 0,
+    "p0_preemptions": 0,
+    "priority_dispatches": 0,
 }
+
+
+class CachePriority(IntEnum):
+    """v2.66.0 单账号 4 级缓存调度优先级（数值越小优先级越高）。"""
+
+    P0_EMERGENCY_302 = 0       # 302 单层急诊写透 / 播放撞错自愈
+    P1_REALTIME_WRITETHROUGH = 1  # 115 生活事件增量 / 站内精准写透
+    P2_DIRTY_DIR_COALESCED = 2    # 脏目录父子合并定向刷
+    P3_STATIC_OR_FULL_SCAN = 3    # 静态探针 / 定时全量扫
+
+
+_SCAN_DOMAIN_LOCK = threading.Lock()
+_ACCOUNT_SCAN_LOCKS: dict[int, threading.Lock] = {}
+_ACCOUNT_SCAN_OWNER: dict[int, tuple[str, int]] = {}
+_P0_PENDING_COUNTS: dict[int, int] = {}
+_P0_COND = threading.Condition(_SCAN_DOMAIN_LOCK)
+
+
+def _get_account_scan_lock(account_id: int) -> threading.Lock:
+    aid = int(account_id)
+    with _SCAN_DOMAIN_LOCK:
+        lk = _ACCOUNT_SCAN_LOCKS.get(aid)
+        if lk is None:
+            lk = threading.Lock()
+            _ACCOUNT_SCAN_LOCKS[aid] = lk
+        return lk
+
+
+def is_p0_yield_requested(account_id: int) -> bool:
+    """检查该账号是否有 P0 302 急诊正在等待插队。"""
+    with _SCAN_DOMAIN_LOCK:
+        return int(_P0_PENDING_COUNTS.get(int(account_id), 0)) > 0
+
+
+def yield_if_p0_waiting(account_id: int, *, max_wait_s: float = 3.0) -> bool:
+    """全量扫 / 长扫在页间主动让步，允许 P0 302 急诊插队完成单层快刷。"""
+    aid = int(account_id)
+    with _P0_COND:
+        if int(_P0_PENDING_COUNTS.get(aid, 0)) <= 0:
+            return False
+        deadline = time.monotonic() + max(0.05, float(max_wait_s))
+        while int(_P0_PENDING_COUNTS.get(aid, 0)) > 0:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            _P0_COND.wait(timeout=min(0.25, rem))
+        return True
+
+
+@contextmanager
+def acquire_account_scan_domain(
+    account_id: int,
+    *,
+    owner: str,
+    priority: CachePriority | int = CachePriority.P1_REALTIME_WRITETHROUGH,
+    blocking: bool = False,
+    timeout_s: float = 0.0,
+) -> Iterator[bool]:
+    """统一 delta_115 与全量扫的账号级互斥锁域，同时支持 P0 急诊插队标记。"""
+    aid = int(account_id)
+    prio = int(priority)
+    lk = _get_account_scan_lock(aid)
+    if blocking and timeout_s > 0:
+        acquired = lk.acquire(timeout=float(timeout_s))
+    else:
+        acquired = lk.acquire(blocking=bool(blocking))
+    if not acquired:
+        yield False
+        return
+    with _SCAN_DOMAIN_LOCK:
+        _ACCOUNT_SCAN_OWNER[aid] = (str(owner or "unknown"), prio)
+        _STATS["priority_dispatches"] += 1
+    try:
+        yield True
+    finally:
+        with _SCAN_DOMAIN_LOCK:
+            _ACCOUNT_SCAN_OWNER.pop(aid, None)
+        lk.release()
+
+
+def schedule_account_cache_op(
+    account_id: int,
+    path: str,
+    fn: Callable[[], Any],
+    *,
+    priority: CachePriority | int = CachePriority.P2_DIRTY_DIR_COALESCED,
+    bypass_cooldown: bool = False,
+    cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+) -> tuple[Any, bool, bool, bool]:
+    """按 4 级优先级调度单账号单路径缓存操作，同 `(account_id, path)` 自动 SingleFlight 复用。"""
+    aid = int(account_id)
+    prio = int(priority)
+    norm = _norm_path(path)
+    is_p0 = prio <= int(CachePriority.P0_EMERGENCY_302)
+    if is_p0:
+        with _P0_COND:
+            _P0_PENDING_COUNTS[aid] = int(_P0_PENDING_COUNTS.get(aid, 0)) + 1
+            _STATS["p0_preemptions"] += 1
+            _STATS["priority_dispatches"] += 1
+    else:
+        with _LOCK:
+            _STATS["priority_dispatches"] += 1
+    try:
+        return _run_single_flight(
+            aid,
+            norm,
+            fn,
+            bypass_cooldown=bool(bypass_cooldown or is_p0),
+            cooldown_seconds=0.0 if is_p0 else float(cooldown_seconds),
+        )
+    finally:
+        if is_p0:
+            with _P0_COND:
+                cur = int(_P0_PENDING_COUNTS.get(aid, 0)) - 1
+                if cur <= 0:
+                    _P0_PENDING_COUNTS.pop(aid, None)
+                else:
+                    _P0_PENDING_COUNTS[aid] = cur
+                _P0_COND.notify_all()
 
 # v2.50.0: 统一变更事件数据结构（所有站内写、115 生活事件、本地 watchdog 均归口此契约）
 @dataclass(slots=True)
@@ -211,6 +333,16 @@ def reset_coordinator_state() -> None:
         _DIRTY_ACCOUNT_META.clear()
         for key in _STATS:
             _STATS[key] = 0
+    with _P0_COND:
+        _P0_PENDING_COUNTS.clear()
+        _ACCOUNT_SCAN_OWNER.clear()
+        _P0_COND.notify_all()
+    try:
+        from app.services.monitor_organize.internal_hook import reset_internal_hook_state
+
+        reset_internal_hook_state()
+    except Exception as exc:
+        logger.debug("reset internal_hook via hub ignored: %s", exc)
 
 
 def _requeue_failed_dirty_paths(account_id: int, failed_paths: list[str], source: str) -> None:
@@ -258,7 +390,8 @@ def _default_dirty_drain(account_id: int, paths: list[str], source: str) -> None
                 relative_dir_paths=None,
                 source=source,
                 recursive_savepath=(p != "/"),
-                allow_static_path_rescan=False,
+                # v2.66.0: 业务显式脏目录自动透传 allow_static_path_rescan=True，彻底修复静态大库脏目录被静默丢弃 Bug
+                allow_static_path_rescan=True,
                 include_static_base=False,
                 wait_if_busy=True,
                 max_wait_seconds=15.0,
@@ -630,9 +763,9 @@ def emit_change_event(event: ChangeEvent) -> dict[str, Any]:
         _invalidate_process_adapter_cache(drive_type=drive_type, account_name=acc_name)
 
     try:
-        from app.services.edge_gateway import schedule_edge_invalidation
+        from app.services import core_client
 
-        schedule_edge_invalidation(
+        core_client.schedule_edge_invalidation(
             event="path_mutated",
             drive_type=drive_type,
             account_id=acc_id,
@@ -793,9 +926,9 @@ def report_cache_miss_and_heal(
         mark_account_write_epoch(normalize_account_key(acc_name), paths=norm)
 
     try:
-        from app.services.edge_gateway import schedule_edge_invalidation
+        from app.services import core_client
 
-        schedule_edge_invalidation(
+        core_client.schedule_edge_invalidation(
             event="path_mutated",
             drive_type=drive_type,
             account_id=acc_id,
@@ -814,10 +947,11 @@ def report_cache_miss_and_heal(
             "result": None,
         }
 
-    res, coalesced, _skipped, timed_out = _run_single_flight(
+    res, coalesced, _skipped, timed_out = schedule_account_cache_op(
         acc_id,
         norm,
         refresh_fn,
+        priority=CachePriority.P0_EMERGENCY_302,
         bypass_cooldown=True,
         cooldown_seconds=0.0,
     )
@@ -891,6 +1025,21 @@ def snapshot_coordinator_stats() -> dict[str, Any]:
     except Exception as exc:
         logger.debug("snapshot sidecar_mirror stats skipped: %s", exc)
 
+    lsdir_dedup_info: dict[str, Any] = {}
+    mutation_bus_info: dict[str, Any] = {}
+    try:
+        from app.services.drive_account_lsdir_cache import get_lsdir_dedup_diagnostics
+
+        lsdir_dedup_info = get_lsdir_dedup_diagnostics()
+    except Exception as exc:
+        logger.debug("snapshot lsdir_dedup stats skipped: %s", exc)
+    try:
+        from app.services.storage_mutation_bus import get_mutation_bus_stats
+
+        mutation_bus_info = get_mutation_bus_stats()
+    except Exception as exc:
+        logger.debug("snapshot mutation_bus stats skipped: %s", exc)
+
     return {
         "pending_dirty_dirs": pending_dirty,
         "pending_dirty_count": sum(len(v) for v in pending_dirty.values()),
@@ -903,6 +1052,10 @@ def snapshot_coordinator_stats() -> dict[str, Any]:
         "adapter_cache_invalidations": int(stats_copy["adapter_cache_invalidations"]),
         "change_events_emitted": int(stats_copy["change_events_emitted"]),
         "monitor_wakeups": int(stats_copy["monitor_wakeups"]),
+        "p0_preemptions": int(stats_copy.get("p0_preemptions", 0)),
+        "priority_dispatches": int(stats_copy.get("priority_dispatches", 0)),
+        "lsdir_dedup": lsdir_dedup_info,
+        "mutation_bus": mutation_bus_info,
         "internal_hook": internal_hook_info,
         "local_watcher": local_watcher_info,
         "sidecar_mirror": sidecar_mirror_info,

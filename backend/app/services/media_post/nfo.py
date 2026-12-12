@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from urllib3.util.retry import Retry
 
 from app.models.monitor_organize_run import MonitorOrganizePlanItem
+from app.services.dl302_strm import truncate_component_utf8
 from app.services.media_post.strm import DEFAULT_STRM_ROOT_DIR, load_strm_config_snapshot
 from app.services.tmdb_cache import get_tmdb_detail_cached
 
@@ -576,8 +577,8 @@ def download_artwork_for_dir(
     """在本地目录补齐 poster.jpg / fanart.jpg（扁平多片传 stem_prefix 写 <stem>-poster.jpg / <stem>-fanart.jpg；可选分集 <stem>-thumb.jpg）。"""
     stats = {"downloaded": 0, "unchanged": 0, "failed": 0}
     prefix = str(stem_prefix or "").strip()
-    poster_name = f"{prefix}-poster.jpg" if prefix else "poster.jpg"
-    fanart_name = f"{prefix}-fanart.jpg" if prefix else "fanart.jpg"
+    poster_name = truncate_component_utf8(f"{prefix}-poster.jpg") if prefix else "poster.jpg"
+    fanart_name = truncate_component_utf8(f"{prefix}-fanart.jpg") if prefix else "fanart.jpg"
     poster_url = _tmdb_image_url(details.get("poster_path"), size="w500")
     if poster_url:
         stats[_download_image(poster_url, dest_dir / poster_name, overwrite=overwrite)] += 1
@@ -597,7 +598,8 @@ def download_artwork_for_dir(
             ep = _episode_details(details, season, episode)
         still_url = _tmdb_image_url((ep or {}).get("still_path"), size="w500")
         if still_url:
-            stats[_download_image(still_url, dest_dir / f"{episode_stem}-thumb.jpg", overwrite=overwrite)] += 1
+            thumb_name = truncate_component_utf8(f"{episode_stem}-thumb.jpg")
+            stats[_download_image(still_url, dest_dir / thumb_name, overwrite=overwrite)] += 1
     return stats
 
 
@@ -799,6 +801,82 @@ def _safe_local_dir(target_dir: Any) -> Path | None:
         return None
 
 
+def _write_nfo_for_single_item(
+    item: Any,
+    *,
+    details: dict[str, Any],
+    media_type: str,
+    tmdb_id: int,
+    is_local: bool,
+    local_dir: Path | None,
+    root: Path | None,
+    rel_dir: str | None,
+    target_dir: Any,
+    target_name: Any,
+    download_images: bool,
+    written_tvshow: set[tuple[str, int]],
+    stats: dict[str, int],
+    log: list[str],
+) -> None:
+    if media_type == "movie":
+        path = (local_dir / "movie.nfo") if is_local and local_dir is not None else _safe_path(root, rel_dir or "", "movie.nfo")  # type: ignore[arg-type]
+        if path is None:
+            stats["skipped"] += 1
+            log.append(f"NFO 跳过：路径越界（{rel_dir or target_dir}）")
+            return
+        result = _write_if_changed(path, render_movie_nfo(item, details))
+        stats[result] += 1
+        if download_images:
+            img_stats = download_artwork_for_dir(path.parent, details)
+            stats["images_downloaded"] += img_stats["downloaded"]
+        return
+
+    if is_local and local_dir is not None:
+        show_dir = local_dir.parent if local_dir.name.lower().startswith("season") else local_dir
+        show_key = (str(show_dir), tmdb_id)
+        tvshow_path: Path | None = show_dir / "tvshow.nfo"
+    else:
+        assert root is not None and rel_dir is not None
+        rel_parts = [p for p in rel_dir.split("/") if p]
+        show_rel_dir = (
+            "/".join(rel_parts[:-1])
+            if len(rel_parts) >= 2 and rel_parts[-1].lower().startswith("season")
+            else rel_dir
+        )
+        show_key = (show_rel_dir, tmdb_id)
+        tvshow_path = _safe_path(root, show_rel_dir, "tvshow.nfo")
+
+    if show_key not in written_tvshow:
+        written_tvshow.add(show_key)
+        if tvshow_path is None:
+            stats["skipped"] += 1
+            log.append(f"NFO 跳过：路径越界（{show_key[0]}）")
+        else:
+            result = _write_if_changed(tvshow_path, render_tvshow_nfo(item, details))
+            stats[result] += 1
+            if download_images:
+                img_stats = download_artwork_for_dir(tvshow_path.parent, details)
+                stats["images_downloaded"] += img_stats["downloaded"]
+
+    episode_name = _stem(target_name)
+    if not episode_name or any(seg == ".." for seg in episode_name.replace("\\", "/").split("/")):
+        stats["skipped"] += 1
+        log.append(f"NFO 跳过：剧集缺少目标文件名（{rel_dir or target_dir}）")
+        return
+    ep_nfo_name = truncate_component_utf8(f"{episode_name}.nfo")
+    path = (
+        (local_dir / ep_nfo_name)
+        if is_local and local_dir is not None
+        else _safe_path(root, rel_dir or "", ep_nfo_name)  # type: ignore[arg-type]
+    )
+    if path is None:
+        stats["skipped"] += 1
+        log.append(f"NFO 跳过：路径越界（{rel_dir or target_dir}/{ep_nfo_name}）")
+        return
+    result = _write_if_changed(path, render_episode_nfo(item, details))
+    stats[result] += 1
+
+
 def write_nfo_for_items(
     db: Session,
     items: Any,
@@ -811,13 +889,7 @@ def write_nfo_for_items(
     is_local: bool = False,
     strm_layout: Any = None,
 ) -> dict[str, Any]:
-    """给整理计划项写 NFO（可选一并下载 poster.jpg / fanart.jpg）。
-
-    - `items` 为空/None 时按 `run.id` 从数据库补查计划明细；
-    - `is_local=True` 时直接把 NFO 与海报写到本地视频同级目录，不再误写进 STRM 目录；
-    - `target_root` 是整理任务的目标根目录（网盘内），用来把绝对路径裁成相对目录；
-    - 返回 `{ok, written, skipped, unchanged, failed, images_downloaded}`。
-    """
+    """给整理计划项写 NFO（可选一并下载 poster.jpg / fanart.jpg）。"""
     stats = {"written": 0, "skipped": 0, "unchanged": 0, "failed": 0, "images_downloaded": 0}
     eff_layout = str(strm_layout or "").strip().lower()
     root: Path | None = None
@@ -827,7 +899,7 @@ def write_nfo_for_items(
             root_text = str(config.get("strm_root_dir") or DEFAULT_STRM_ROOT_DIR).strip() or DEFAULT_STRM_ROOT_DIR
             if not eff_layout:
                 eff_layout = str(config.get("strm_layout") or config.get("path_layout") or "").strip().lower()
-        except Exception:  # 配置读失败也不能让 run 挂
+        except Exception:
             logger.warning("读取 STRM 输出目录失败，回退默认值", exc_info=True)
             root_text = DEFAULT_STRM_ROOT_DIR
         root = Path(root_text)
@@ -921,63 +993,22 @@ def write_nfo_for_items(
             continue
 
         try:
-            if media_type == "movie":
-                path = (local_dir / "movie.nfo") if is_local and local_dir is not None else _safe_path(root, rel_dir or "", "movie.nfo")  # type: ignore[arg-type]
-                if path is None:
-                    stats["skipped"] += 1
-                    log.append(f"NFO 跳过：路径越界（{rel_dir or target_dir}）")
-                    continue
-                result = _write_if_changed(path, render_movie_nfo(item, details))
-                stats[result] += 1
-                if download_images:
-                    img_stats = download_artwork_for_dir(path.parent, details)
-                    stats["images_downloaded"] += img_stats["downloaded"]
-                continue
-
-            # 剧集：tvshow.nfo 与封面图放在剧集根目录（若当前目录是 Season XX 则上移一级），每个「目录 + TMDB」只写一次
-            if is_local and local_dir is not None:
-                show_dir = local_dir.parent if local_dir.name.lower().startswith("season") else local_dir
-                show_key = (str(show_dir), tmdb_id)
-                tvshow_path: Path | None = show_dir / "tvshow.nfo"
-            else:
-                assert root is not None and rel_dir is not None
-                rel_parts = [p for p in rel_dir.split("/") if p]
-                show_rel_dir = (
-                    "/".join(rel_parts[:-1])
-                    if len(rel_parts) >= 2 and rel_parts[-1].lower().startswith("season")
-                    else rel_dir
-                )
-                show_key = (show_rel_dir, tmdb_id)
-                tvshow_path = _safe_path(root, show_rel_dir, "tvshow.nfo")
-
-            if show_key not in written_tvshow:
-                written_tvshow.add(show_key)
-                if tvshow_path is None:
-                    stats["skipped"] += 1
-                    log.append(f"NFO 跳过：路径越界（{show_key[0]}）")
-                else:
-                    result = _write_if_changed(tvshow_path, render_tvshow_nfo(item, details))
-                    stats[result] += 1
-                    if download_images:
-                        img_stats = download_artwork_for_dir(tvshow_path.parent, details)
-                        stats["images_downloaded"] += img_stats["downloaded"]
-
-            episode_name = _stem(target_name)
-            if not episode_name or any(seg == ".." for seg in episode_name.replace("\\", "/").split("/")):
-                stats["skipped"] += 1
-                log.append(f"NFO 跳过：剧集缺少目标文件名（{rel_dir or target_dir}）")
-                continue
-            path = (
-                (local_dir / f"{episode_name}.nfo")
-                if is_local and local_dir is not None
-                else _safe_path(root, rel_dir or "", f"{episode_name}.nfo")  # type: ignore[arg-type]
+            _write_nfo_for_single_item(
+                item,
+                details=details,
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                is_local=is_local,
+                local_dir=local_dir,
+                root=root,
+                rel_dir=rel_dir,
+                target_dir=target_dir,
+                target_name=target_name,
+                download_images=download_images,
+                written_tvshow=written_tvshow,
+                stats=stats,
+                log=log,
             )
-            if path is None:
-                stats["skipped"] += 1
-                log.append(f"NFO 跳过：路径越界（{rel_dir or target_dir}/{episode_name}）")
-                continue
-            result = _write_if_changed(path, render_episode_nfo(item, details))
-            stats[result] += 1
         except Exception as exc:  # 单条目异常不影响其它条目
             stats["failed"] += 1
             logger.warning("NFO 写入异常 item=%s: %s", getattr(item, "id", None), exc, exc_info=True)

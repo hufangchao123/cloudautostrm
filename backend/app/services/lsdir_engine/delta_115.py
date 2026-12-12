@@ -30,6 +30,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
+from app.core.net_safety import has_real_115_web_cookie as _has_real_115_web_cookie
 from app.core.settings import settings
 from app.extensions.adapters.adapter_factory import AdapterFactory
 from app.extensions.runtime.adapter_registry import AdapterRegistry
@@ -54,13 +55,10 @@ _SETOPTION_FAILURE_BACKOFF_SECONDS = 6 * 3600
 
 
 def _get_account_delta_lock(account_id: int) -> threading.Lock:
-    aid = int(account_id)
-    with _ACCOUNT_DELTA_LOCKS_GUARD:
-        lock = _ACCOUNT_DELTA_LOCKS.get(aid)
-        if lock is None:
-            lock = threading.Lock()
-            _ACCOUNT_DELTA_LOCKS[aid] = lock
-        return lock
+    """v2.66.0: 与全量扫统一共用 CacheScheduler 账号扫描锁域，消除 delta_115 与全量扫并发冲突。"""
+    from app.services.cache_freshness_coordinator import _get_account_scan_lock
+
+    return _get_account_scan_lock(int(account_id))
 
 
 def cleanup_115_account_runtime_state(account_id: int) -> None:
@@ -1774,12 +1772,6 @@ def _sync_115_life_behavior_delta_impl(
         max_dirs=max_dirs,
         delete_sync_strm=delete_sync_strm,
     )
-
-
-def _has_real_115_web_cookie(cfg: dict[str, Any], raw_cookie: str | None) -> bool:
-    from app.services.lsdir_engine.life_115_daemon import _has_real_115_web_cookie as _daemon_has_real_115_web_cookie
-
-    return _daemon_has_real_115_web_cookie(cfg, raw_cookie)
 
 
 def get_115_life_status_for_api(account_id: int) -> dict[str, Any]:

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { Activity, AlertTriangle, CheckCircle2, Info, Loader2, Play, RefreshCw, ShieldCheck, XCircle } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useQueryClient } from '@tanstack/vue-query'
+import { Activity, AlertTriangle, ArrowRight, CheckCircle2, Info, Loader2, Play, RefreshCw, ShieldCheck, XCircle, Zap } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
@@ -13,11 +14,25 @@ import {
   type Dl2ExtendedStats,
   type Dl2PlaybackProbeResult,
 } from '@/api/dl2Probe'
+import { fetchSystemOverview } from '@/api/dashboard'
+import { http } from '@/api/http'
 import { useToast } from '@/composables/useToast'
+import { useUiPreferences } from '@/composables/useUiPreferences'
 import { extractErrorMessage } from '@/lib/driveAuth'
 
+const route = useRoute()
 const router = useRouter()
+const queryClient = useQueryClient()
 const { toast } = useToast()
+const { patchPrefs } = useUiPreferences()
+
+const cardAnchorRef = ref<HTMLElement | null>(null)
+const focusHighlighted = ref(false)
+let focusHighlightTimer: ReturnType<typeof setTimeout> | null = null
+
+const sampling = ref(false)
+const sampleEmpty = ref(false)
+const lastSampleSource = ref<string | null>(null)
 
 const inputMode = ref<'url' | 'strm' | 'drive'>('url')
 const targetUrl = ref('')
@@ -98,6 +113,9 @@ async function handleRunProbe() {
     probeResult.value = res
     if (res.ok) {
       toast.success(`播放链路探针通过（总耗时 ${res.elapsed_ms} ms）`)
+      void patchPrefs({ onboarding_probe_passed: true })
+      void queryClient.invalidateQueries({ queryKey: ['overview'] })
+      void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
     } else {
       toast.error('播放链路探针检测到异常，请查看下方分阶段诊断与修复建议')
     }
@@ -109,12 +127,76 @@ async function handleRunProbe() {
   }
 }
 
+async function handleAutoSampleAndProbe() {
+  if (sampling.value || probing.value) return
+  sampling.value = true
+  sampleEmpty.value = false
+  try {
+    const { data } = await http.get<{
+      ok: boolean
+      empty: boolean
+      strm_rel_path: string | null
+      source?: string
+    }>('/dl2/probe/sample-strm')
+    if (data?.empty || !data?.ok || !data?.strm_rel_path) {
+      sampleEmpty.value = true
+      lastSampleSource.value = 'empty'
+      toast.info('当前库内暂无可测速的 .strm 文件，请先追剧入库或执行 STRM 生成')
+      return
+    }
+    lastSampleSource.value = data.source || 'manifest'
+    inputMode.value = 'strm'
+    strmRelPath.value = data.strm_rel_path
+    await handleRunProbe()
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '抽样库内 .strm 文件失败'))
+  } finally {
+    sampling.value = false
+  }
+}
+
+function triggerFocusHighlight() {
+  void nextTick(() => {
+    cardAnchorRef.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    focusHighlighted.value = true
+    if (focusHighlightTimer) clearTimeout(focusHighlightTimer)
+    focusHighlightTimer = setTimeout(() => {
+      focusHighlighted.value = false
+    }, 2000)
+  })
+}
+
+watch(
+  () => route.query.focus,
+  (val) => {
+    if (String(val || '').trim().toLowerCase() === 'probe') {
+      triggerFocusHighlight()
+    }
+  },
+)
+
 onMounted(() => {
   void loadObservability()
+  if (String(route.query.focus || '').trim().toLowerCase() === 'probe') {
+    triggerFocusHighlight()
+  }
+})
+
+onBeforeUnmount(() => {
+  if (focusHighlightTimer) {
+    clearTimeout(focusHighlightTimer)
+    focusHighlightTimer = null
+  }
 })
 </script>
 
 <template>
+  <div
+    ref="cardAnchorRef"
+    data-testid="dl2-playback-probe-card"
+    class="rounded-2xl transition-all duration-300"
+    :class="focusHighlighted ? 'ring-2 ring-[hsl(var(--cinema-gold))] shadow-[0_0_24px_hsl(var(--cinema-gold)/0.28)]' : ''"
+  >
   <SettingCard
     title="302 播放链路一键探针与运行可观测"
     description="模拟播放器发起全链路诊断（STRM 锚点验签 → 目录缓存路由 → 直链解析耗时 → SSRF 安全 Range 上游探活），同步观测命中率、负缓存与反代上游错误。"
@@ -167,6 +249,61 @@ onMounted(() => {
           </div>
           <div class="text-[10px] text-[hsl(var(--muted-foreground))]">
             HEAD 回退 {{ stats.proxy_cache?.head_fallbacks ?? 0 }} 次
+          </div>
+        </div>
+      </div>
+
+      <!-- 一键自动抽样库内影片测速入口（v3.3.2 UX-INV-2） -->
+      <div class="rounded-xl border border-[hsl(var(--cinema-gold)/0.4)] bg-[hsl(var(--cinema-gold)/0.07)] p-3 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="text-xs font-semibold text-[hsl(var(--foreground))]">零配置自动抽样测速</div>
+            <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
+              O(1) 抽样库内 1 条真实 .strm 文件，自动完成 302 验签、直链解析与上游 Range 起播测试。
+            </p>
+          </div>
+          <Button
+            size="sm"
+            class="h-8 shrink-0 text-xs"
+            data-testid="auto-sample-probe-btn"
+            :disabled="sampling || probing || sampleEmpty"
+            @click="handleAutoSampleAndProbe"
+          >
+            <Loader2 v-if="sampling || probing" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+            <Zap v-else class="mr-1.5 h-3.5 w-3.5" />
+            {{ sampling ? '抽样中...' : '自动抽样库内影片一键测速' }}
+          </Button>
+        </div>
+        <div
+          v-if="sampleEmpty"
+          data-testid="sample-strm-empty-state"
+          class="rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-200 space-y-2"
+        >
+          <div>当前媒体库暂无 `.strm` 文件，请先添加追剧或为已有网盘影片生成 STRM 后再试。</div>
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              class="h-7 px-2.5 text-[11px]"
+              @click="router.push('/tasks?action=create')"
+            >
+              去添加第 1 部追剧（零链接自动搜源）
+              <ArrowRight class="ml-1 h-3 w-3" />
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              class="h-7 px-2.5 text-[11px]"
+              @click="router.push('/settings?section=dl302&sub=strm')"
+            >
+              已有网盘影片？去立即生成 STRM
+            </Button>
+            <button
+              type="button"
+              class="text-[11px] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] underline cursor-pointer"
+              @click="sampleEmpty = false"
+            >
+              重新检测
+            </button>
           </div>
         </div>
       </div>
@@ -363,4 +500,5 @@ onMounted(() => {
       </div>
     </div>
   </SettingCard>
+  </div>
 </template>

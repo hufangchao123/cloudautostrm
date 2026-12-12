@@ -15,6 +15,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from app.core.net_safety import has_real_115_web_cookie as _has_real_115_web_cookie
 from app.extensions.runtime.adapter_registry import AdapterRegistry
 from app.models.drive_account import DriveAccount
 
@@ -32,15 +33,6 @@ def parse_realtime_interval_seconds(raw: Any, default: int = DEFAULT_REALTIME_IN
     except (TypeError, ValueError):
         val = default
     return max(MIN_REALTIME_INTERVAL_SECONDS, min(val, MAX_REALTIME_INTERVAL_SECONDS))
-
-
-def _has_real_115_web_cookie(cfg: dict[str, Any] | None, raw_cookie: str | None = None) -> bool:
-    """M-22: 统一检测真实 115 Web Cookie（含 UID/CID/SEID/KID），拒绝将纯 OpenAPI open_access_token 误判为网页 Cookie。"""
-    from app.extensions.adapters.cloud115_adapter import Cloud115Adapter
-
-    cfg_cookie = str((cfg or {}).get("cookie") or "").strip() if isinstance(cfg, dict) else ""
-    fb_cookie = str(raw_cookie or "").strip()
-    return bool(Cloud115Adapter._extract_real_web_cookie(cfg_cookie, fallback_cookie=fb_cookie))
 
 
 def _parse_bool_flag(raw: Any, default: bool = False) -> bool:

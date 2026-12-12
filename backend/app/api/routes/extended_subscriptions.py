@@ -106,6 +106,17 @@ class TmdbSubPatchIn(BaseModel):
     task_defaults: dict[str, Any] | None = None
 
 
+class ExtendedSubItemCreateTaskIn(BaseModel):
+    source: str = Field(min_length=1, max_length=32)
+    subscription_id: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=512)
+    media_type: str = Field(default="tv", max_length=16)
+    tmdb_id: int | None = None
+    shareurl: str | None = Field(default=None, max_length=1024)
+    rss_item_id: int | None = None
+    match_index: int | None = None
+
+
 # ---- Keyword Subscriptions ----
 
 @router.get("/keyword", dependencies=[Depends(require_permissions(TASK_READ))])
@@ -212,5 +223,26 @@ def del_tmdb_sub(sub_id: int, current: CurrentUser = Depends(get_current_user), 
 @router.post("/tmdb/{sub_id:int}/sync", dependencies=[Depends(require_permissions(TASK_WRITE))])
 def post_sync_tmdb_sub(sub_id: int, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     res = svc.sync_tmdb_subscription(db, sub_id, trigger="manual")
+    db.commit()
+    return res
+
+
+@router.post("/extended/create-task", dependencies=[Depends(require_permissions(TASK_WRITE))])
+def post_extended_sub_create_task(
+    payload: ExtendedSubItemCreateTaskIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    res = svc.create_task_for_extended_sub_item(
+        db,
+        source=payload.source,
+        subscription_id=payload.subscription_id,
+        title=payload.title,
+        media_type=payload.media_type,
+        tmdb_id=payload.tmdb_id,
+        shareurl=payload.shareurl,
+        rss_item_id=payload.rss_item_id,
+        match_index=payload.match_index,
+    )
     db.commit()
     return res

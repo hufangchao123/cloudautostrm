@@ -1485,23 +1485,21 @@ def evaluate_episode_quality_decision(
             )
 
     has_existing = bool(existing_in_library) or bool(existing_metas)
+    if has_existing and existing_metas:
+        from app.services.drama_progress_index import filter_same_variant_replace_targets
+        same_variant_metas = filter_same_variant_replace_targets(filename, existing_metas)
+        if not same_variant_metas:
+            has_existing = False
+            existing_metas = ()
+        else:
+            existing_metas = same_variant_metas
     if has_existing:
         if policy.enabled and policy.mode in ("upgrade", "wait_then_upgrade") and existing_metas:
             return _evaluate_upgrade_decision(
-                ep_key=key,
-                quality=q,
-                policy=policy,
-                state=state,
-                now=now,
-                existing_metas=existing_metas,
-                manual_full_upgrade=bool(manual_full_upgrade),
+                ep_key=key, quality=q, policy=policy, state=state, now=now,
+                existing_metas=existing_metas, manual_full_upgrade=bool(manual_full_upgrade),
             )
-        return QualityDecision(
-            action="skip_existing",
-            reason="目标媒体库已存在同集",
-            ep_key=key,
-            quality=q,
-        )
+        return QualityDecision(action="skip_existing", reason="目标媒体库已存在同集", ep_key=key, quality=q)
 
     if force_bypass_quality_wait:
         if mutate_state:

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "cloudautostrm-api",
-    "version": "v2.62.0"
+    "version": "v3.0.0"
   },
   "paths": {
     "/api/auth/login-background": {
@@ -2617,6 +2617,104 @@
         ]
       }
     },
+    "/api/dl302/cas/assets/delete": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Cas Asset Delete",
+        "description": "WP-3B: 预览或单条删除指定 `.cas` 清单与备源台账（可选回收 `/cas/` 秒传副本，绝不触碰主盘原片）。",
+        "operationId": "post_dl302_cas_asset_delete_api_dl302_cas_assets_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DL302CasAssetDeleteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Cas Asset Delete Api Dl302 Cas Assets Delete Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/cas/assets/remove-account": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Cas Remove Account",
+        "description": "WP-3B: 预览或按目标备盘一键剥离全部 `.cas` 中该备盘源与台账（可选回收 `/cas/` 副本，绝不动主盘原片）。",
+        "operationId": "post_dl302_cas_remove_account_api_dl302_cas_assets_remove_account_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DL302CasRemoveAccountIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Cas Remove Account Api Dl302 Cas Assets Remove Account Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/dl302/cas/migrate-legacy": {
       "post": {
         "tags": [
@@ -3221,6 +3319,55 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Post Dl302 Strm Delete Sync Quick Enable Api Dl302 Strm Delete Sync Quick Enable Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/dl302/cas/assets/batch-delete": {
+      "post": {
+        "tags": [
+          "dl302"
+        ],
+        "summary": "Post Dl302 Cas Assets Batch Delete",
+        "description": "多选批量预演或删除指定 `.cas` 清单与备源台账（空数组严格返回 0 条、上限 200 条、绝不碰主盘原片）。",
+        "operationId": "post_dl302_cas_assets_batch_delete_api_dl302_cas_assets_batch_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DL302CasAssetBatchDeleteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Dl302 Cas Assets Batch Delete Api Dl302 Cas Assets Batch Delete Post"
                 }
               }
             }
@@ -4790,6 +4937,16 @@
               "type": "boolean",
               "default": false,
               "title": "Force"
+            }
+          },
+          {
+            "name": "demote_sub_players",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Demote Sub Players"
             }
           }
         ],
@@ -7621,6 +7778,51 @@
               "default": false,
               "title": "Force"
             }
+          },
+          {
+            "name": "tmdb_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tmdb Id"
+            }
+          },
+          {
+            "name": "media_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Media Type"
+            }
+          },
+          {
+            "name": "season",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 50,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Season"
+            }
           }
         ],
         "responses": {
@@ -7783,6 +7985,16 @@
               "minimum": 0,
               "default": 3,
               "title": "Executions Limit"
+            }
+          },
+          {
+            "name": "include_run_log",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Run Log"
             }
           }
         ],
@@ -8075,7 +8287,7 @@
           "tasks"
         ],
         "summary": "Post Task Plan Transfer",
-        "description": "F-087: 订阅/追剧任务只读转存预演（不落盘、不建目录，返回拟转存清单、总大小与判重跳过统计）。",
+        "description": "F-087 / v3.3.1: 订阅/追剧任务只读转存预演（短会话，不落盘、不建目录，支持零链接纯只读候选预演）。",
         "operationId": "post_task_plan_transfer_api_tasks__task_id__plan_transfer_post",
         "security": [
           {
@@ -11688,6 +11900,53 @@
         ]
       }
     },
+    "/api/openlist/test-escape-hatch": {
+      "post": {
+        "tags": [
+          "openlist"
+        ],
+        "summary": "Post Openlist Test Escape Hatch",
+        "description": "v3.3.0 WP-8: 测试 OpenList 逃生舱连通性与全部映射可读性（强制 TASK_WRITE，零 Depends(get_db) 跨外网 I/O）。",
+        "operationId": "post_openlist_test_escape_hatch_api_openlist_test_escape_hatch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenListEscapeHatchTestIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenListEscapeHatchTestOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/tmdb/config": {
       "get": {
         "tags": [
@@ -11736,6 +11995,60 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TMDBConfigOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/tmdb/test": {
+      "post": {
+        "tags": [
+          "tmdb"
+        ],
+        "summary": "Post Test Tmdb Connectivity",
+        "description": "无长事务锁测试 TMDB API Key 连通性（草稿 Key 不落库、不覆写已保存配置）。",
+        "operationId": "post_test_tmdb_connectivity_api_tmdb_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TMDBConnectivityTestIn"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TMDBConnectivityTestOut"
                 }
               }
             }
@@ -12496,6 +12809,78 @@
             }
           }
         }
+      }
+    },
+    "/api/system-settings/ui-preferences": {
+      "get": {
+        "tags": [
+          "system-settings"
+        ],
+        "summary": "Get My Ui Preferences",
+        "description": "v3.3.2 (UX-INV-4): 纯只读读取当前登录用户的 UI 偏好（零 INSERT、零写锁）。",
+        "operationId": "get_my_ui_preferences_api_system_settings_ui_preferences_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserUiPreferencesOut"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "system-settings"
+        ],
+        "summary": "Patch My Ui Preferences",
+        "description": "v3.3.2 (UX-INV-4): 强白名单浅合并更新当前登录用户的 UI 偏好（<= 8 KiB）。",
+        "operationId": "patch_my_ui_preferences_api_system_settings_ui_preferences_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserUiPreferencesPatchIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserUiPreferencesOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/settings/drama-quality-policy": {
@@ -13523,6 +13908,53 @@
             }
           }
         }
+      }
+    },
+    "/api/media-targets/probe-draft": {
+      "post": {
+        "tags": [
+          "media-targets"
+        ],
+        "summary": "Post Probe Draft Target",
+        "description": "草稿态测试连接并拉取远端媒体库（无长锁、严守 SSRF 校验、零落库、零覆写存量凭据）。",
+        "operationId": "post_probe_draft_target_api_media_targets_probe_draft_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MediaTargetDraftProbeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaTargetDraftProbeOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/media-targets/{target_id}/test": {
@@ -16801,6 +17233,54 @@
             }
           }
         }
+      }
+    },
+    "/api/subscriptions/extended/create-task": {
+      "post": {
+        "tags": [
+          "subscriptions"
+        ],
+        "summary": "Post Extended Sub Create Task",
+        "operationId": "post_extended_sub_create_task_api_subscriptions_extended_create_task_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtendedSubItemCreateTaskIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Post Extended Sub Create Task Api Subscriptions Extended Create Task Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
       }
     },
     "/api/library-repair/state": {
@@ -20619,6 +21099,34 @@
               "type": "integer",
               "title": "Run Id"
             }
+          },
+          {
+            "name": "include_items",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Items"
+            }
+          },
+          {
+            "name": "log_tail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 5000,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Log Tail"
+            }
           }
         ],
         "responses": {
@@ -22316,6 +22824,56 @@
         }
       }
     },
+    "/api/media-organize/tmdb/tv/{tmdb_id}/episode-groups": {
+      "get": {
+        "tags": [
+          "monitor-organize"
+        ],
+        "summary": "Get Tmdb Tv Episode Groups",
+        "operationId": "get_tmdb_tv_episode_groups_api_media_organize_tmdb_tv__tmdb_id__episode_groups_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tmdb_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "title": "Tmdb Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Tmdb Tv Episode Groups Api Media Organize Tmdb Tv  Tmdb Id  Episode Groups Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/organize-hub/records": {
       "get": {
         "tags": [
@@ -22466,6 +23024,70 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Api List Organize Records Api Organize Hub Records Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/organize-hub/records/work-items": {
+      "get": {
+        "tags": [
+          "organize-hub"
+        ],
+        "summary": "Api List Work Record Items",
+        "description": "v3.3.1 (INV-52): 拉取单部作品全部整理记录明细（供整部重整不截断于 8 条）。",
+        "operationId": "api_list_work_record_items_api_organize_hub_records_work_items_get",
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "work_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 300,
+              "title": "Work Key"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 500,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Api List Work Record Items Api Organize Hub Records Work Items Get"
                 }
               }
             }
@@ -24203,6 +24825,51 @@
               }
             }
           }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
+    "/api/backup/upload": {
+      "post": {
+        "tags": [
+          "backup"
+        ],
+        "summary": "Upload Backup Zip",
+        "description": "受权上传本地 .zip 备份快照至受管备份目录（长 I/O 零 get_db、线程池校验落盘、流式解压上限、manifest.json 与结构强检）。",
+        "operationId": "upload_backup_zip_api_backup_upload_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_backup_zip_api_backup_upload_post"
+              }
+            }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -27389,7 +28056,6 @@
           "dl2"
         ],
         "summary": "Get Dl2 Stats",
-        "description": "自研 /dl2/ 通道进程内运行指标（含 8 大网盘规格、片头片尾快缓、warm_hit_ratio 与多号选路健康指标）。",
         "operationId": "get_dl2_stats_api_dl2_stats_get",
         "responses": {
           "200": {
@@ -27418,7 +28084,6 @@
           "dl2"
         ],
         "summary": "Get Dl2 Health",
-        "description": "自研 /dl2/ 通道健康探针并预热已配置网盘的适配器实例缓存。",
         "operationId": "get_dl2_health_api_dl2_health_get",
         "responses": {
           "200": {
@@ -27447,7 +28112,6 @@
           "dl2"
         ],
         "summary": "Get Dl2 Reverse Proxy Status",
-        "description": "v2.33.0: 查询可选纯 Python 反代 302 插件运行状态（双进程控制面透传查询 :8001 真实监听态）。",
         "operationId": "get_dl2_reverse_proxy_status_api_dl2_reverse_proxy_status_get",
         "responses": {
           "200": {
@@ -27476,7 +28140,6 @@
           "dl2"
         ],
         "summary": "Post Dl2 Reverse Proxy Reload",
-        "description": "v2.33.0: 热重载可选纯 Python 反代 302 插件监听器（双进程控制面转发 :8001 执行，避免 :8000 抢绑端口）。",
         "operationId": "post_dl2_reverse_proxy_reload_api_dl2_reverse_proxy_reload_post",
         "responses": {
           "200": {
@@ -27505,7 +28168,6 @@
           "dl2"
         ],
         "summary": "Post Dl2 Resolve",
-        "description": "v2.31.1: 标准直链解析 API（默认不暴露账号名，附带 expires_in / expires_at，绝不透出上游 Cookie）。",
         "operationId": "post_dl2_resolve_api_dl2_resolve_post",
         "security": [
           {
@@ -27623,7 +28285,6 @@
           "dl2-edge"
         ],
         "summary": "Post Dl2 Edge Register",
-        "description": "M-03: 去除 Depends(get_db) 预占连接池，在服务层先限流并只读校验配对码，再执行 DNS 与短会话落库。",
         "operationId": "post_dl2_edge_register_api_dl2_edge_register_post",
         "requestBody": {
           "content": {
@@ -27888,7 +28549,6 @@
           "dl2-edge"
         ],
         "summary": "Post Dl2 Edge Batch Toggle",
-        "description": "edge-v1.1: 批量启用或停用选中的边缘网关节点。",
         "operationId": "post_dl2_edge_batch_toggle_api_dl2_edge_nodes_batch_toggle_post",
         "requestBody": {
           "content": {
@@ -28001,7 +28661,6 @@
           "dl2-edge"
         ],
         "summary": "Post Dl2 Edge Test Webhook",
-        "description": "edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。",
         "operationId": "post_dl2_edge_test_webhook_api_dl2_edge_nodes__node_id__test_webhook_post",
         "security": [
           {
@@ -28050,7 +28709,6 @@
           "dl2-edge"
         ],
         "summary": "Post Dl2 Edge Invalidate All",
-        "description": "edge-v1.1 / M-05: 切 scoped 短会话依赖释放连接池，纯标量 actor 跨线程安全写审计。",
         "operationId": "post_dl2_edge_invalidate_all_api_dl2_edge_invalidate_all_post",
         "requestBody": {
           "content": {
@@ -28105,7 +28763,6 @@
           "dl2-edge"
         ],
         "summary": "Post Dl2 Edge Heartbeat",
-        "description": "edge-v1.1 / M-04: 先鉴权头与 16 KiB 体积限制再流式读体。",
         "operationId": "post_dl2_edge_heartbeat_api_dl2_edge_heartbeat_post",
         "responses": {
           "200": {
@@ -28151,7 +28808,6 @@
           "dl2"
         ],
         "summary": "Post Dl2 Playback Probe",
-        "description": "一键执行端到端 302 播放链路探针（STRM/URL/网盘路径 -> 直链解析 -> 安全上游 Range 探活 -> 自诊断建议）。",
         "operationId": "post_dl2_playback_probe_api_dl2_probe_post",
         "requestBody": {
           "content": {
@@ -28194,13 +28850,40 @@
         ]
       }
     },
+    "/api/dl2/probe/sample-strm": {
+      "get": {
+        "tags": [
+          "dl2"
+        ],
+        "summary": "Get Dl2 Probe Sample Strm",
+        "operationId": "get_dl2_probe_sample_strm_api_dl2_probe_sample_strm_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Dl2 Probe Sample Strm Api Dl2 Probe Sample Strm Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ]
+      }
+    },
     "/api/dl2/diagnostics-hints": {
       "get": {
         "tags": [
           "dl2"
         ],
         "summary": "Get Dl2 Diagnostics Hints",
-        "description": "返回当前播放与 302 配置/运行时自诊断建议列表。",
         "operationId": "get_dl2_diagnostics_hints_api_dl2_diagnostics_hints_get",
         "responses": {
           "200": {
@@ -30115,6 +30798,20 @@
         ],
         "title": "Body_post_upload_sync_plugin_api_sync_plugins_upload_post"
       },
+      "Body_upload_backup_zip_api_backup_upload_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_upload_backup_zip_api_backup_upload_post"
+      },
       "CacheClearOut": {
         "properties": {
           "cleared": {
@@ -31300,6 +31997,30 @@
         "type": "object",
         "title": "DL302CASTaskOut"
       },
+      "DL302CasAssetBatchDeleteIn": {
+        "properties": {
+          "store_rel_paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "title": "Store Rel Paths"
+          },
+          "delete_remote_replicas": {
+            "type": "boolean",
+            "title": "Delete Remote Replicas",
+            "default": false
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "DL302CasAssetBatchDeleteIn"
+      },
       "DL302CasAssetCleanupIn": {
         "properties": {
           "dry_run": {
@@ -31315,6 +32036,31 @@
         },
         "type": "object",
         "title": "DL302CasAssetCleanupIn"
+      },
+      "DL302CasAssetDeleteIn": {
+        "properties": {
+          "store_rel_path": {
+            "type": "string",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Store Rel Path"
+          },
+          "delete_remote_replicas": {
+            "type": "boolean",
+            "title": "Delete Remote Replicas",
+            "default": false
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "store_rel_path"
+        ],
+        "title": "DL302CasAssetDeleteIn"
       },
       "DL302CasGenerateIn": {
         "properties": {
@@ -31401,6 +32147,30 @@
         },
         "type": "object",
         "title": "DL302CasLegacyMigrateIn"
+      },
+      "DL302CasRemoveAccountIn": {
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Account Id"
+          },
+          "delete_remote_replicas": {
+            "type": "boolean",
+            "title": "Delete Remote Replicas",
+            "default": false
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "account_id"
+        ],
+        "title": "DL302CasRemoveAccountIn"
       },
       "DL302CasTaskPurgeIn": {
         "properties": {
@@ -31552,7 +32322,7 @@
           "strm_auto_refresh_media": {
             "type": "boolean",
             "title": "Strm Auto Refresh Media",
-            "default": false
+            "default": true
           },
           "strm_source_priority": {
             "type": "string",
@@ -31678,10 +32448,46 @@
             "title": "Quark Streaming Fallback",
             "default": "fallback_raw"
           },
+          "quark_m3u8_policy": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "allow",
+              "fallback_raw"
+            ],
+            "title": "Quark M3U8 Policy",
+            "default": "auto"
+          },
           "dl2_url_token": {
             "type": "string",
             "title": "Dl2 Url Token",
             "default": ""
+          },
+          "dl2_default_master_policy": {
+            "type": "string",
+            "enum": [
+              "master_fallback_only",
+              "master_storage_only",
+              "master_active"
+            ],
+            "title": "Dl2 Default Master Policy",
+            "default": "master_fallback_only"
+          },
+          "dl2_sticky_scope": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "client_ip",
+              "client_ip_path",
+              "device_id"
+            ],
+            "title": "Dl2 Sticky Scope",
+            "default": "auto"
+          },
+          "dl2_jit_timeout_sec": {
+            "type": "integer",
+            "title": "Dl2 Jit Timeout Sec",
+            "default": 10
           },
           "strm_summary": {
             "$ref": "#/components/schemas/DL302StrmSummaryOut"
@@ -32125,6 +32931,22 @@
             ],
             "title": "Quark Streaming Fallback"
           },
+          "quark_m3u8_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "allow",
+                  "fallback_raw"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quark M3U8 Policy"
+          },
           "dl2_url_token": {
             "anyOf": [
               {
@@ -32136,6 +32958,52 @@
               }
             ],
             "title": "Dl2 Url Token"
+          },
+          "dl2_default_master_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "master_fallback_only",
+                  "master_storage_only",
+                  "master_active"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Default Master Policy"
+          },
+          "dl2_sticky_scope": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "client_ip",
+                  "client_ip_path",
+                  "device_id"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Sticky Scope"
+          },
+          "dl2_jit_timeout_sec": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 30.0,
+                "minimum": 3.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl2 Jit Timeout Sec"
           },
           "proxy_targets": {
             "anyOf": [
@@ -34450,6 +35318,91 @@
             ],
             "title": "Account Group"
           },
+          "account_role": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Role"
+          },
+          "master_account_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Master Account Id"
+          },
+          "master_playback_policy": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Master Playback Policy"
+          },
+          "offload_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Offload Mode"
+          },
+          "replica_cache_dir": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replica Cache Dir"
+          },
+          "replica_quota_gb": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1000000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replica Quota Gb"
+          },
+          "storage_space": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 16
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Space"
+          },
           "proxy_url": {
             "anyOf": [
               {
@@ -34641,6 +35594,18 @@
             "minimum": 1.0,
             "title": "Capacity Warning Threshold",
             "default": 85
+          },
+          "promote_master_account_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Promote Master Account Id"
           }
         },
         "type": "object",
@@ -35187,6 +36152,47 @@
             "type": "boolean",
             "title": "Dl2 Quota Exhausted",
             "default": false
+          },
+          "account_role": {
+            "type": "string",
+            "title": "Account Role",
+            "default": "standalone"
+          },
+          "master_account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Master Account Id"
+          },
+          "master_playback_policy": {
+            "type": "string",
+            "title": "Master Playback Policy",
+            "default": "master_fallback_only"
+          },
+          "offload_mode": {
+            "type": "string",
+            "title": "Offload Mode",
+            "default": "auto"
+          },
+          "replica_cache_dir": {
+            "type": "string",
+            "title": "Replica Cache Dir",
+            "default": "/_cloudautostrm_play_cache"
+          },
+          "replica_quota_gb": {
+            "type": "integer",
+            "title": "Replica Quota Gb",
+            "default": 200
+          },
+          "storage_space": {
+            "type": "string",
+            "title": "Storage Space",
+            "default": "personal"
           },
           "created_at": {
             "type": "string",
@@ -37460,6 +38466,23 @@
             ],
             "title": "Library Ids"
           },
+          "path_mappings": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Mappings"
+          },
           "debounce_seconds": {
             "anyOf": [
               {
@@ -37597,6 +38620,85 @@
         ],
         "title": "EpisodeModeOut"
       },
+      "ExtendedSubItemCreateTaskIn": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Source"
+          },
+          "subscription_id": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Subscription Id"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "media_type": {
+            "type": "string",
+            "maxLength": 16,
+            "title": "Media Type",
+            "default": "tv"
+          },
+          "tmdb_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdb Id"
+          },
+          "shareurl": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shareurl"
+          },
+          "rss_item_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rss Item Id"
+          },
+          "match_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Match Index"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source",
+          "subscription_id",
+          "title"
+        ],
+        "title": "ExtendedSubItemCreateTaskIn"
+      },
       "FileDeleteExecuteIn": {
         "properties": {
           "source_key": {
@@ -37624,6 +38726,11 @@
             "type": "boolean",
             "title": "Pause Related Tasks",
             "default": true
+          },
+          "allow_permanent_delete": {
+            "type": "boolean",
+            "title": "Allow Permanent Delete",
+            "default": false
           }
         },
         "type": "object",
@@ -37829,6 +38936,18 @@
               }
             ],
             "title": "Season"
+          },
+          "episode_group_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode Group Id"
           },
           "episode_offset": {
             "type": "integer",
@@ -41451,6 +42570,175 @@
         ],
         "title": "MediaTargetCreateIn"
       },
+      "MediaTargetDraftProbeIn": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "emby",
+              "plex",
+              "fnv"
+            ],
+            "title": "Kind"
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Url"
+          },
+          "token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "secret": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secret"
+          },
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          },
+          "path_prefix": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path Prefix"
+          },
+          "extra_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Config"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "url"
+        ],
+        "title": "MediaTargetDraftProbeIn"
+      },
+      "MediaTargetDraftProbeOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "libraries": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteLibraryItemOut"
+            },
+            "type": "array",
+            "title": "Libraries"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "kind"
+        ],
+        "title": "MediaTargetDraftProbeOut"
+      },
       "MediaTargetOut": {
         "properties": {
           "id": {
@@ -43632,6 +44920,13 @@
             "type": "boolean",
             "title": "Has Token",
             "default": false
+          },
+          "fallback_mappings": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Fallback Mappings"
           }
         },
         "type": "object",
@@ -43660,10 +44955,129 @@
               }
             ],
             "title": "Token"
+          },
+          "fallback_mappings": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Mappings"
           }
         },
         "type": "object",
         "title": "OpenListConfigUpdateIn"
+      },
+      "OpenListEscapeHatchTestIn": {
+        "properties": {
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token"
+          },
+          "fallback_mappings": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Mappings"
+          }
+        },
+        "type": "object",
+        "title": "OpenListEscapeHatchTestIn"
+      },
+      "OpenListEscapeHatchTestOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "root_ok": {
+            "type": "boolean",
+            "title": "Root Ok"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "mappings": {
+            "items": {
+              "$ref": "#/components/schemas/OpenListMappingTestResultOut"
+            },
+            "type": "array",
+            "title": "Mappings"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "root_ok",
+          "message"
+        ],
+        "title": "OpenListEscapeHatchTestOut"
+      },
+      "OpenListMappingTestResultOut": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key"
+          },
+          "mount_path": {
+            "type": "string",
+            "title": "Mount Path"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "entry_count": {
+            "type": "integer",
+            "title": "Entry Count",
+            "default": 0
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "mount_path",
+          "ok"
+        ],
+        "title": "OpenListMappingTestResultOut"
       },
       "OperationLogAckIn": {
         "properties": {
@@ -44094,7 +45508,7 @@
               "apply"
             ],
             "title": "Mode",
-            "default": "dry_run"
+            "default": "apply"
           },
           "conflict_policy": {
             "type": "string",
@@ -44106,7 +45520,7 @@
               "upgrade"
             ],
             "title": "Conflict Policy",
-            "default": "skip"
+            "default": "redundant"
           },
           "action_type": {
             "type": "string",
@@ -47209,6 +48623,11 @@
             "type": "array",
             "title": "Bypass Cidrs"
           },
+          "block_download_endpoints": {
+            "type": "boolean",
+            "title": "Block Download Endpoints",
+            "default": false
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled",
@@ -47278,6 +48697,11 @@
             },
             "type": "array",
             "title": "Bypass Cidrs"
+          },
+          "block_download_endpoints": {
+            "type": "boolean",
+            "title": "Block Download Endpoints",
+            "default": false
           },
           "enabled": {
             "type": "boolean",
@@ -47559,6 +48983,11 @@
             "type": "boolean",
             "title": "Pause Related Tasks",
             "default": true
+          },
+          "allow_permanent_delete": {
+            "type": "boolean",
+            "title": "Allow Permanent Delete",
+            "default": false
           }
         },
         "type": "object",
@@ -47618,6 +49047,30 @@
             "type": "boolean",
             "title": "Dry Run",
             "default": true
+          },
+          "item_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item Ids"
+          },
+          "allow_permanent_delete": {
+            "type": "boolean",
+            "title": "Allow Permanent Delete",
+            "default": false
+          },
+          "cleanup_missing_ghosts": {
+            "type": "boolean",
+            "title": "Cleanup Missing Ghosts",
+            "default": false
           }
         },
         "type": "object",
@@ -49553,6 +51006,18 @@
               }
             ],
             "title": "Pdir Fid"
+          },
+          "dir_path": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dir Path"
           },
           "max_items": {
             "type": "integer",
@@ -53696,6 +55161,50 @@
         "type": "object",
         "title": "TMDBConfigUpdateIn"
       },
+      "TMDBConnectivityTestIn": {
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          }
+        },
+        "type": "object",
+        "title": "TMDBConnectivityTestIn"
+      },
+      "TMDBConnectivityTestOut": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": false
+          },
+          "latency_ms": {
+            "type": "integer",
+            "title": "Latency Ms",
+            "default": 0
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "default": "saved"
+          }
+        },
+        "type": "object",
+        "title": "TMDBConnectivityTestOut"
+      },
       "TMDBDetailOut": {
         "properties": {
           "media_type": {
@@ -54389,6 +55898,28 @@
             ],
             "title": "Tmdb Is Ended"
           },
+          "tmdb_poster_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdb Poster Path"
+          },
+          "tmdb_next_air_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdb Next Air Date"
+          },
           "subscription_completed": {
             "type": "boolean",
             "title": "Subscription Completed",
@@ -54948,6 +56479,47 @@
             },
             "type": "array",
             "title": "Offline Targets",
+            "default": []
+          },
+          "rank_score": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rank Score"
+          },
+          "quality_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quality Label"
+          },
+          "episode_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode Hint"
+          },
+          "merged_sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Merged Sources",
             "default": []
           }
         },
@@ -56432,6 +58004,175 @@
           "is_active"
         ],
         "title": "UserStatusUpdateIn"
+      },
+      "UserUiPreferencesOut": {
+        "properties": {
+          "home_layout": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Home Layout"
+          },
+          "guide_dismissed": {
+            "type": "boolean",
+            "title": "Guide Dismissed",
+            "default": false
+          },
+          "guide_player_copied": {
+            "type": "boolean",
+            "title": "Guide Player Copied",
+            "default": false
+          },
+          "onboarding_probe_passed": {
+            "type": "boolean",
+            "title": "Onboarding Probe Passed",
+            "default": false
+          },
+          "notify_banner_dismissed": {
+            "type": "boolean",
+            "title": "Notify Banner Dismissed",
+            "default": false
+          },
+          "dl302_scene_guide_collapsed": {
+            "type": "boolean",
+            "title": "Dl302 Scene Guide Collapsed",
+            "default": false
+          },
+          "drive_view_mode": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Drive View Mode",
+            "default": "cards"
+          },
+          "task_view_prefs": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Task View Prefs"
+          },
+          "organize_view_prefs": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Organize View Prefs"
+          }
+        },
+        "type": "object",
+        "title": "UserUiPreferencesOut"
+      },
+      "UserUiPreferencesPatchIn": {
+        "properties": {
+          "home_layout": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Home Layout"
+          },
+          "guide_dismissed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Guide Dismissed"
+          },
+          "guide_player_copied": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Guide Player Copied"
+          },
+          "onboarding_probe_passed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Onboarding Probe Passed"
+          },
+          "notify_banner_dismissed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notify Banner Dismissed"
+          },
+          "dl302_scene_guide_collapsed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dl302 Scene Guide Collapsed"
+          },
+          "drive_view_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Drive View Mode"
+          },
+          "task_view_prefs": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task View Prefs"
+          },
+          "organize_view_prefs": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Organize View Prefs"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "UserUiPreferencesPatchIn"
       },
       "ValidationError": {
         "properties": {

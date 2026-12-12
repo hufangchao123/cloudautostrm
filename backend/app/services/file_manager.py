@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
 from app.core.net_safety import validate_local_organize_path
+from app.core.path_utils import escape_like as _escape_like
 from app.extensions.runtime.drive_op import (
     DriveErrorKind,
     PRIORITY_INTERACTIVE,
@@ -136,10 +137,6 @@ def classify_cache_zone(db: Session, acc: DriveAccount, dir_path: str) -> tuple[
     if _matches_any(cold_roots) or _matches_any(_DEFAULT_COLD_PREFIXES):
         return "cold", int(prof.browse_cold_ttl_sec or _COLD_ZONE_SOFT_TTL_SEC)
     return "normal", int(prof.browse_normal_ttl_sec or _NORMAL_ZONE_SOFT_TTL_SEC)
-
-
-def _escape_like(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _to_utc_iso(dt: datetime | None) -> str | None:
@@ -374,7 +371,7 @@ def _lookup_cached_dir_fid(
     """O(1) 唯一索引查询当前目录缓存 fid（路径型网盘如百度直接返回 norm_path，免逐级寻址）。"""
     prof = get_drive_scan_profile(drive_type)
     if norm_path == "/":
-        return "0"
+        return str(prof.root_fid or "0")
     if prof.dir_id_mode == "path":
         return norm_path
     fid = db.execute(
@@ -548,7 +545,7 @@ def _refresh_single_cloud_dir(db: Session, acc: DriveAccount, dir_path: str) -> 
     # 1. 优先用缓存 fid（O(1) DB 查询，0 次逐级寻址 API）；百度按路径直寻
     cached_fid = _lookup_cached_dir_fid(db, acc_id, norm, acc_drive_type)
     used_cached_fid = bool(cached_fid and norm != "/" and prof.dir_id_mode != "path")
-    dir_fid = cached_fid or ("0" if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm))
+    dir_fid = cached_fid or (str(prof.root_fid or "0") if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm))
     if not dir_fid:
         invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=[norm])
         db.commit()
@@ -1005,7 +1002,7 @@ def browse_storage_dir_short_session(
     def _sync_refresh_detached() -> dict[str, Any]:
         health_k = str(getattr(adapter, "_rate_limit_key", "") or health_key)
         used_cached = bool(cached_fid and norm != "/" and prof.dir_id_mode != "path")
-        dir_fid = cached_fid or ("0" if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm))
+        dir_fid = cached_fid or (str(prof.root_fid or "0") if norm == "/" else applier.resolve_fid_with_fallback(adapter, norm))
         if not dir_fid:
             with SessionLocal() as wdb:
                 invalidate_lsdir_cache_for_paths(wdb, account_id=acc_id, paths=[norm])
@@ -1443,7 +1440,8 @@ def _write_through_mkdir_cache(
         .scalars()
         .first()
     )
-    parent_fid = "0" if parent_path == "/" else (str(parent_row.fid) if parent_row is not None else "")
+    root_fid_s = str(get_drive_scan_profile(drive_type).root_fid or "0")
+    parent_fid = root_fid_s if parent_path == "/" else (str(parent_row.fid) if parent_row is not None else "")
     existing = (
         db.execute(
             select(DriveAccountLsdirCache).where(
@@ -1482,13 +1480,15 @@ def _write_through_rename_cache(
     old_path: str,
     new_path: str,
     new_name: str,
+    drive_type: str = "",
+    new_fid: str = "",
 ) -> None:
-    """Write-Through：重命名文件或目录后原地迁移该节点及其全部子孙路径缓存。"""
+    """Write-Through：重命名文件或目录后原地迁移该节点及其全部子孙路径缓存（含路径型网盘子孙 fid/parent_fid 写穿）。"""
     now = utc_naive_now()
     old_prefix = old_path.rstrip("/") + "/"
     new_prefix = new_path.rstrip("/") + "/"
+    is_path_mode = get_drive_scan_profile(drive_type).dir_id_mode == "path"
     escaped_old = _escape_like(old_prefix)
-    # 先清理目标路径上可能存在的陈旧冲突行，防 UniqueConstraint 冲突
     escaped_new = _escape_like(new_prefix)
     db.execute(
         delete(DriveAccountLsdirCache).where(
@@ -1513,9 +1513,27 @@ def _write_through_rename_cache(
         if fp == old_path:
             r.full_path = new_path
             r.name = new_name
+            if new_fid:
+                r.fid = new_fid
+            elif is_path_mode:
+                r.fid = new_path
             r.scanned_at = now
         elif fp.startswith(old_prefix):
-            r.full_path = new_prefix + fp[len(old_prefix) :]
+            updated_fp = new_prefix + fp[len(old_prefix) :]
+            r.full_path = updated_fp
+            if is_path_mode:
+                cur_fid = str(r.fid or "")
+                if cur_fid == old_path:
+                    r.fid = new_path
+                elif cur_fid.startswith(old_prefix):
+                    r.fid = new_prefix + cur_fid[len(old_prefix) :]
+                else:
+                    r.fid = updated_fp
+                cur_pfid = str(r.parent_fid or "")
+                if cur_pfid == old_path:
+                    r.parent_fid = new_path
+                elif cur_pfid.startswith(old_prefix):
+                    r.parent_fid = new_prefix + cur_pfid[len(old_prefix) :]
             r.scanned_at = now
 
 
@@ -1564,16 +1582,24 @@ def mkdir_in_storage(db: Session, *, source_key: str, parent_path: str, name: st
             dir_fid=str(dir_fid),
         )
         db.flush()
-    from app.services.cache_freshness_coordinator import notify_mutation
-
-    notify_mutation(
-        acc,
-        [norm_parent, new_path],
-        write_through_done=True,
-        invalidate_adapter_cache=True,
-        source="file_manager:mkdir",
-    )
+    from app.services.storage_mutation_bus import emit_simple_mutation
+    emit_simple_mutation(source="file_manager:mkdir", ops=["create"], paths=[norm_parent, new_path], account_id=acc_id, account_name=acc_name, drive_type=acc_drive_type, write_through_done=True, rebuild_strm=False, refresh_media=False)
     return {"ok": True, "path": new_path, "fid": str(dir_fid)}
+
+
+def _assert_cloud_rename_ok(rename_resp: Any) -> str:
+    """严格校验云盘重命名响应：失败立即抛错，禁止写穿污染目录缓存。"""
+    if rename_resp is False:
+        raise bad_request("VALIDATION_ERROR", "云盘重命名失败：网盘返回失败")
+    if isinstance(rename_resp, dict):
+        code = rename_resp.get("code")
+        if rename_resp.get("ok") is False or code not in (None, 0, "0"):
+            msg = str(rename_resp.get("message") or rename_resp.get("msg") or f"code={code}").strip()
+            raise bad_request("VALIDATION_ERROR", f"云盘重命名失败：{msg}")
+        rdata = rename_resp.get("data")
+        if isinstance(rdata, dict):
+            return str(rdata.get("fid") or rdata.get("file_id") or rdata.get("path") or "").strip()
+    return ""
 
 
 def rename_in_storage(
@@ -1609,6 +1635,8 @@ def rename_in_storage(
             raise bad_request("VALIDATION_ERROR", f"目标名称已存在，禁止覆盖：{clean_name}")
         with acquire_account_write("local", paths=[str(raw_target), str(dst)], owner="file_manager:rename", wait_seconds=5.0):
             raw_target.rename(dst)
+        from app.services.storage_mutation_bus import emit_simple_mutation
+        emit_simple_mutation(source="file_manager:local_rename", ops=["rename"], paths=[str(raw_target), str(dst)], storage_kind="local", rebuild_strm=False, refresh_media=True)
         return {"ok": True, "path": str(dst)}
 
     acc = db.get(DriveAccount, int(src["account_id"]))
@@ -1635,13 +1663,16 @@ def rename_in_storage(
 
             report_cache_miss_and_heal(db, acc, parent)
             raise not_found("FILE_MANAGER_PATH_NOT_FOUND", "云端文件已不存在，已自动清理过期缓存")
-        adapter.rename(eff_fid, clean_name)
+        rename_resp = adapter.rename(eff_fid, clean_name)
+        new_fid = _assert_cloud_rename_ok(rename_resp)
         _write_through_rename_cache(
             db,
             account_id=acc_id,
             old_path=norm,
             new_path=new_path,
             new_name=clean_name,
+            drive_type=acc_drive_type,
+            new_fid=new_fid,
         )
         from app.services import core_client
 
@@ -1657,15 +1688,8 @@ def rename_in_storage(
         if not defer_media_sync:
             sync_after_storage_mutation(db, **pending_sync)
         db.flush()
-    from app.services.cache_freshness_coordinator import notify_mutation
-
-    notify_mutation(
-        acc,
-        [parent, norm, new_path],
-        write_through_done=True,
-        invalidate_adapter_cache=True,
-        source="file_manager:rename",
-    )
+    from app.services.storage_mutation_bus import emit_simple_mutation
+    emit_simple_mutation(source="file_manager:cloud_rename", ops=["rename"], paths=[parent, norm, new_path], account_id=acc_id, account_name=acc_name, drive_type=acc_drive_type, write_through_done=True, rebuild_strm=False, refresh_media=False)
     core_client.run_after_commit(
         db,
         lambda aid=acc_id, old_p=norm, new_p=new_path: core_client.notify_cas_source_lifecycle_change(
@@ -1675,7 +1699,7 @@ def rename_in_storage(
             new_rel_path=new_p,
         ),
     )
-    out: dict[str, Any] = {"ok": True, "path": new_path}
+    out: dict[str, Any] = {"ok": True, "path": new_path, "fid": new_fid or eff_fid}
     if defer_media_sync:
         out["_media_sync_payload"] = pending_sync
     return out
@@ -1698,8 +1722,9 @@ def preview_storage_delete(
     items: list[dict[str, Any]],
     mode: str = "record_and_media",
 ) -> dict[str, Any]:
-    """文件管理多选删除影响面预览（复用三档彻底清理语义）。"""
-    from app.services.organize_records import find_matching_strm_files, find_related_drama_tasks
+    """文件管理多选删除影响面预览（含受保护目录/10 盘能力矩阵/递归体积/O(1) STRM 预览）。"""
+    from app.services import delete_protection
+    from app.services.organize_records import find_related_drama_tasks
 
     src = _resolve_source(db, source_key)
     if not items:
@@ -1708,11 +1733,13 @@ def preview_storage_delete(
     pseudo_rows: list[dict[str, Any]] = []
     cloud_targets: list[dict[str, Any]] = []
     local_targets: list[str] = []
+    all_paths: list[str] = []
     for it in items:
         p = str(it.get("path") or "").strip()
         name = str(it.get("name") or (p.rsplit("/", 1)[-1] if "/" in p else p)).strip()
         if not p:
             continue
+        all_paths.append(p)
         pseudo_rows.append(
             {
                 "title": Path(name).stem,
@@ -1732,14 +1759,41 @@ def preview_storage_delete(
         else:
             local_targets.append(p)
 
-    strm_hits = find_matching_strm_files(db, pseudo_rows) if mode == "thorough" else []
+    protected_conflicts = (
+        delete_protection.find_protected_delete_conflicts(
+            db,
+            storage_kind=str(src["storage_kind"]),
+            account_id=src.get("account_id"),
+            account_name=str(src.get("account_name") or ""),
+            paths=all_paths,
+        )
+        if mode != "record_only"
+        else []
+    )
+    recursive = delete_protection.summarize_recursive_delete_impact(
+        db, storage_kind=str(src["storage_kind"]), account_id=src.get("account_id"), items=items
+    )
+    safety = (
+        delete_protection.resolve_delete_safety_meta([str(src.get("drive_type") or "")])
+        if (src["storage_kind"] == "cloud" and mode != "record_only")
+        else delete_protection.resolve_delete_safety_meta([])
+    )
+    strm_preview = (
+        delete_protection.preview_strm_impact(
+            db, storage_kind=str(src["storage_kind"]), account_id=src.get("account_id"), items=items
+        )
+        if mode in ("record_and_media", "thorough")
+        else {"strm_files": [], "strm_file_count": 0}
+    )
     related_tasks = find_related_drama_tasks(db, pseudo_rows) if mode == "thorough" else []
+    exceeds_batch = (mode != "record_only") and (len(items) > delete_protection.MAX_DELETE_BATCH)
     warnings: list[str] = []
     if mode == "record_and_media":
-        warnings.append("将删除所选云盘/本地文件或目录，并立即清理对应缓存防止幽灵项残留。")
+        warnings.append("将删除所选云盘/本地文件或目录，同步清理对应本地 STRM 并刷新缓存防止幽灵项残留。")
     elif mode == "thorough":
         warnings.append("彻底清理防复活：将同步删除所选媒体文件、对应本地 .strm/.nfo，并可一键暂停关联追剧任务。")
-
+    if safety["will_soft_delete"]:
+        warnings.append("当前网盘删除将自动移入云盘 /_回收 目录保留 30 天（可随时还原）。")
     return {
         "mode": mode,
         "record_count": len(items),
@@ -1747,12 +1801,18 @@ def preview_storage_delete(
         "cloud_file_count": len(cloud_targets),
         "local_files": local_targets[:50],
         "local_file_count": len(local_targets),
-        "strm_files": [str(p) for p in strm_hits[:50]],
-        "strm_file_count": len(strm_hits),
+        "strm_files": list(strm_preview.get("strm_files") or [])[:50],
+        "strm_file_count": int(strm_preview.get("strm_file_count") or 0),
         "related_tasks": [
             {"id": int(t.id), "taskname": str(t.taskname), "enabled": bool(t.enabled), "savepath": str(t.savepath or "")}
             for t in related_tasks
         ],
+        "blocked_by_protection": bool(protected_conflicts),
+        "protected_conflicts": protected_conflicts,
+        "exceeds_batch_limit": exceeds_batch,
+        "max_batch": delete_protection.MAX_DELETE_BATCH,
+        **recursive,
+        **safety,
         "warnings": warnings,
     }
 
@@ -1764,70 +1824,59 @@ def execute_storage_delete(
     items: list[dict[str, Any]],
     mode: str = "record_and_media",
     pause_related_tasks: bool = True,
+    allow_permanent_delete: bool = False,
     deleted_by: str = "",
     defer_media_sync: bool = False,
 ) -> dict[str, Any]:
-    """执行文件管理多选删除（支持云盘回收站/本地删除 + 立即清缓存 + 可选连根清 STRM 与暂停追剧）。"""
+    """执行文件管理多选删除（支持受保护目录拦截、10 盘安全确认、云盘/本地删除 + 0 秒 STRM 同步）。"""
     import shutil
-    from app.services import drive_trash, operation_logs
-    from app.services.organize_records import find_matching_strm_files, find_related_drama_tasks
+    from app.services import delete_protection, operation_logs
+    from app.services.organize_records import cleanup_owned_strm_for_local_rows, find_related_drama_tasks
 
     if mode not in ("record_only", "record_and_media", "thorough"):
         raise bad_request("VALIDATION_ERROR", f"不支持的删除档位：{mode}")
     src = _resolve_source(db, source_key)
     if not items:
         raise bad_request("VALIDATION_ERROR", "请至少选择 1 个文件或目录")
+    if mode != "record_only":
+        if len(items) > delete_protection.MAX_DELETE_BATCH:
+            raise bad_request("DRIVE_TRASH_LIMIT_EXCEEDED", f"单次最多允许删除 {delete_protection.MAX_DELETE_BATCH} 项（当前 {len(items)} 项），请分批操作")
+        delete_protection.assert_no_protected_delete_conflicts(
+            db,
+            storage_kind=str(src["storage_kind"]),
+            account_id=src.get("account_id"),
+            account_name=str(src.get("account_name") or ""),
+            paths=[str(it.get("path") or "").strip() for it in items if str(it.get("path") or "").strip()],
+        )
 
-    deleted_cloud = 0
-    deleted_local = 0
-    deleted_strm = 0
-    removed_sidecars = 0
+    deleted_cloud, deleted_local, deleted_strm, removed_sidecars, cache_evicted = 0, 0, 0, 0, 0
     removed_dirs: list[str] = []
-    instant_strm_applied = False
-    instant_needs_full_rebuild = False
-    media_refresh_triggered = False
-    cache_evicted = 0
+    instant_strm_applied, instant_needs_full_rebuild, media_refresh_triggered = False, False, False
     paused_tasks: list[str] = []
     errors: list[str] = []
-
+    succeeded_local_rows: list[dict[str, Any]] = []
     pseudo_rows = [
-        {
-            "title": Path(str(it.get("name") or "")).stem,
-            "target_name": str(it.get("name") or ""),
-            "origin_name": str(it.get("name") or ""),
-            "target_path": str(it.get("path") or ""),
-            "origin_path": str(it.get("path") or ""),
-            "is_dir": bool(it.get("is_dir")),
-            "account_id": src.get("account_id"),
-            "tmdb_id": None,
-            "source_kind": "file",
-            "task_id": None,
-        }
+        {"title": Path(str(it.get("name") or "")).stem, "target_name": str(it.get("name") or ""), "origin_name": str(it.get("name") or ""), "target_path": str(it.get("path") or ""), "origin_path": str(it.get("path") or ""), "is_dir": bool(it.get("is_dir")), "account_id": src.get("account_id"), "tmdb_id": None, "source_kind": "file", "task_id": None}
         for it in items
     ]
 
     if mode in ("record_and_media", "thorough"):
         lock_acc_key = "local" if src["storage_kind"] == "local" else normalize_account_key(str(src.get("account_name") or ""))
         lock_paths = [str(it.get("path") or "").strip() for it in items if str(it.get("path") or "").strip()] or ["/"]
-        with acquire_account_write(
-            lock_acc_key,
-            paths=lock_paths,
-            owner=f"file_manager:delete_{mode}",
-            wait_seconds=5.0,
-        ):
+        with acquire_account_write(lock_acc_key, paths=lock_paths, owner=f"file_manager:delete_{mode}", wait_seconds=5.0):
             if src["storage_kind"] == "local":
                 root = Path(src["root_path"]).resolve()
-                for it in items:
+                for idx_it, it in enumerate(items):
                     p_raw = str(it.get("path") or "").strip()
                     if not p_raw:
                         continue
                     try:
                         raw_target = Path(p_raw)
-                        # 先校验父目录在授权根内；软链仅 unlink 软链本身，绝不穿透 rmtree 目标目录
                         raw_target.parent.resolve().relative_to(root)
                         if raw_target.is_symlink():
                             raw_target.unlink()
                             deleted_local += 1
+                            succeeded_local_rows.append(pseudo_rows[idx_it])
                             continue
                         target = raw_target.resolve()
                         target.relative_to(root)
@@ -1836,145 +1885,44 @@ def execute_storage_delete(
                         if target.is_dir():
                             shutil.rmtree(target)
                             deleted_local += 1
+                            succeeded_local_rows.append(pseudo_rows[idx_it])
                         elif target.exists():
                             target.unlink()
                             deleted_local += 1
+                            succeeded_local_rows.append(pseudo_rows[idx_it])
                     except Exception as exc:
                         errors.append(f"删除本地项失败 {p_raw}: {exc}")
             else:
-                acc_id = int(src["account_id"])
-                fids = [str(it.get("fid") or "") for it in items if str(it.get("fid") or "").strip()]
-                paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
-                trashed_now = 0
-                trash_res: dict[str, Any] = {}
-                try:
-                    trash_res = drive_trash.trash_drive_files(
-                        db,
-                        account_id=acc_id,
-                        fids=fids or None,
-                        paths=paths or None,
-                        dry_run=False,
-                        confirm=True,
-                        permanent=False,
-                        deleted_by=deleted_by,
-                        reason=f"文件管理删除({mode})",
-                        sync_strm_delete=False,
-                    ) or {}
-                    trashed_now = int(trash_res.get("trashed_count") or 0)
-                    deleted_cloud += trashed_now
-                    if not bool(trash_res.get("ok", True)) or (paths and trashed_now == 0):
-                        raw_errs = trash_res.get("errors") or []
-                        err_hint = "; ".join(str(x) for x in raw_errs[:3]) if raw_errs else "云端未命中或移入回收站返回 0"
-                        errors.append(f"删除云盘项未成功：{err_hint}")
-                except Exception as exc:
-                    errors.append(f"删除云盘项失败：{exc}")
-                # M-20: 仅按 drive_trash 实际删除成功的 targets 子集清缓存与删本地 .strm，禁止波及未删成功项
-                raw_targets = trash_res.get("targets") if isinstance(trash_res, dict) else None
-                succeeded_items: list[dict[str, Any]] = []
-                if trashed_now > 0:
-                    if isinstance(raw_targets, list) and raw_targets:
-                        ok_fids = {
-                            str(t.get("fid") or "").strip()
-                            for t in raw_targets
-                            if isinstance(t, dict) and str(t.get("fid") or "").strip()
-                        }
-                        ok_paths = {
-                            _norm_cloud_path(str(t.get("path") or ""))
-                            for t in raw_targets
-                            if isinstance(t, dict) and str(t.get("path") or "").strip()
-                        }
-                        succeeded_items = [
-                            it
-                            for it in items
-                            if (str(it.get("fid") or "").strip() and str(it.get("fid") or "").strip() in ok_fids)
-                            or (str(it.get("path") or "").strip() and _norm_cloud_path(str(it.get("path") or "")) in ok_paths)
-                        ]
-                        if not succeeded_items:
-                            succeeded_items = [
-                                {
-                                    "path": _norm_cloud_path(str(t.get("path") or "")),
-                                    "is_dir": bool(t.get("is_dir")),
-                                    "fid": str(t.get("fid") or ""),
-                                }
-                                for t in raw_targets
-                                if isinstance(t, dict) and str(t.get("path") or "").strip()
-                            ]
-                    elif trashed_now >= len(items):
-                        succeeded_items = list(items)
-                succeeded_paths = [
-                    _norm_cloud_path(str(it.get("path") or ""))
-                    for it in succeeded_items
-                    if str(it.get("path") or "").strip()
-                ]
-                if succeeded_paths:
-                    from app.services import core_client
-
-                    cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=succeeded_paths)
-                    core_client.mark_media_replicas_orphaned(db, account_id=acc_id, rel_paths=succeeded_paths)
-                acc_row = db.get(DriveAccount, acc_id) if succeeded_paths else None
-                if succeeded_paths and acc_row is not None:
-                    # v2.55.0: 全网盘站内删除 0 秒 O(1) 联动清理本地 .strm、伴随元数据、单版本空作品文件夹并局部刷新 Emby
-                    from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
-
-                    inc_items = [
-                        {
-                            "path": _norm_cloud_path(str(it.get("path") or "")),
-                            "is_dir": bool(it.get("is_dir")),
-                            "fid": str(it.get("fid") or ""),
-                        }
-                        for it in succeeded_items
-                        if str(it.get("path") or "").strip()
-                    ]
-                    inc_res = apply_instant_cloud_delete_strm_sync(
-                        db,
-                        account=acc_row,
-                        deleted_items=inc_items,
-                        trigger=f"file_manager.delete_{mode}",
-                    )
-                    instant_strm_applied = bool(inc_res.get("applied"))
-                    instant_needs_full_rebuild = bool(inc_res.get("needs_full_rebuild"))
-                    deleted_strm += int(inc_res.get("removed") or 0)
-                    removed_sidecars += int(inc_res.get("removed_sidecars") or 0)
-                    removed_dirs.extend(list(inc_res.get("removed_dirs") or []))
-                    media_refresh_triggered = media_refresh_triggered or bool(inc_res.get("media_refresh_triggered"))
-                if succeeded_paths and acc_row is not None:
-                    from app.services import core_client
-                    from app.services.cache_freshness_coordinator import notify_mutation
-
-                    parent_dirs = [p.rsplit("/", 1)[0] or "/" for p in succeeded_paths]
-                    notify_mutation(
-                            acc_row,
-                            parent_dirs,
-                            write_through_done=bool(trashed_now > 0 and not errors),
-                            invalidate_adapter_cache=True,
-                            source=f"file_manager:delete_{mode}",
-                        )
-                    _cas_del_paths = list(succeeded_paths)
-                    core_client.run_after_commit(
-                        db,
-                        lambda aid=acc_id, paths_copy=_cas_del_paths: core_client.notify_cas_source_lifecycle_change(
-                            event="delete",
-                            account_id=aid,
-                            rel_paths=paths_copy,
-                        ),
-                    )
+                cres = delete_protection.execute_cloud_delete_and_sync(
+                    db,
+                    account_id=int(src["account_id"]),
+                    items=items,
+                    mode=mode,
+                    deleted_by=deleted_by,
+                    reason=f"文件管理删除({mode})",
+                    allow_permanent_delete=allow_permanent_delete,
+                    trigger_prefix="file_manager",
+                )
+                deleted_cloud += int(cres["trashed_count"])
+                cache_evicted += int(cres["cache_evicted"])
+                deleted_strm += int(cres["deleted_strm"])
+                removed_sidecars += int(cres["removed_sidecars"])
+                removed_dirs.extend(cres["removed_dirs"])
+                instant_strm_applied = bool(cres["instant_strm_applied"])
+                instant_needs_full_rebuild = bool(cres["instant_needs_full_rebuild"])
+                media_refresh_triggered = media_refresh_triggered or bool(cres["media_refresh_triggered"])
+                errors.extend(cres["errors"])
     elif src["storage_kind"] == "cloud" and src.get("account_id"):
-        # record_only 在文件管理里等价于仅清过期缓存
         paths = [_norm_cloud_path(str(it.get("path") or "")) for it in items if str(it.get("path") or "").strip()]
         cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=int(src["account_id"]), paths=paths)
 
     if mode == "thorough":
-        for sp in find_matching_strm_files(db, pseudo_rows):
-            try:
-                if sp.is_file():
-                    sp.unlink()
-                    deleted_strm += 1
-                for suf in (".nfo", "-thumb.jpg", "-mediainfo.json"):
-                    side = sp.with_name(sp.stem + suf)
-                    if side.is_file():
-                        side.unlink()
-            except OSError as exc:
-                errors.append(f"清理 STRM 失败 {sp}: {exc}")
+        # 云盘目标已由 execute_cloud_delete_and_sync 按成功子集执行 O(1) apply_instant_cloud_delete_strm_sync
+        # （含侧车、account_id 隔离与 flat 跨盘共存保活），严禁二次 rglob 误删他盘 .strm；仅本地成功项做受保护同源清理。
+        if src["storage_kind"] == "local" and succeeded_local_rows:
+            loc_strm_cnt, loc_strm_errs = cleanup_owned_strm_for_local_rows(db, succeeded_local_rows)
+            deleted_strm += loc_strm_cnt
+            errors.extend(loc_strm_errs)
         if pause_related_tasks:
             for task in find_related_drama_tasks(db, pseudo_rows):
                 if task.enabled:
@@ -1982,20 +1930,16 @@ def execute_storage_delete(
                     paused_tasks.append(str(task.taskname))
 
     operation_logs.write_operation_log(
-        db,
-        module="file_manager",
-        action=f"delete_{mode}",
-        status="partial" if errors else "success",
-        trigger="manual",
-        target_type=src["storage_kind"],
-        target_id=str(source_key),
-        target_name=f"{len(items)} 项",
+        db, module="file_manager", action=f"delete_{mode}", status="partial" if errors else "success",
+        trigger="manual", target_type=src["storage_kind"], target_id=str(source_key), target_name=f"{len(items)} 项",
         summary=f"文件管理删除({mode})：云盘 {deleted_cloud}、本地 {deleted_local}、STRM {deleted_strm}、清缓存 {cache_evicted}、暂停追剧 {len(paused_tasks)}",
         detail={"errors": errors, "paused_tasks": paused_tasks},
     )
     db.flush()
     pending_sync: dict[str, Any] | None = None
     if deleted_cloud > 0 or deleted_local > 0 or deleted_strm > 0:
+        from app.services.storage_mutation_bus import emit_simple_mutation
+        emit_simple_mutation(source="file_manager:delete", ops=["delete"], paths=[str(it.get("path") or "") for it in items[:64]], account_id=int(src["account_id"]) if src.get("account_id") else 0, storage_kind=str(src.get("storage_kind") or "local"), write_through_done=True, rebuild_strm=False, refresh_media=False)
         need_rebuild_hook = (src.get("storage_kind") == "cloud") and (not instant_strm_applied or instant_needs_full_rebuild)
         need_media_hook = not media_refresh_triggered
         if need_rebuild_hook or need_media_hook:
@@ -2010,18 +1954,11 @@ def execute_storage_delete(
             if not defer_media_sync:
                 sync_after_storage_mutation(db, **pending_sync)
     out: dict[str, Any] = {
-        "ok": len(errors) == 0,
-        "mode": mode,
-        "deleted_records": 0,
-        "deleted_cloud": deleted_cloud,
-        "deleted_local": deleted_local,
-        "deleted_strm": deleted_strm,
-        "removed_sidecars": removed_sidecars,
-        "removed_dirs": removed_dirs,
-        "media_refresh_triggered": media_refresh_triggered,
-        "cache_evicted": cache_evicted,
-        "paused_tasks": paused_tasks,
-        "errors": errors,
+        "ok": len(errors) == 0, "mode": mode, "deleted_records": 0,
+        "deleted_cloud": deleted_cloud, "deleted_local": deleted_local, "deleted_strm": deleted_strm,
+        "removed_sidecars": removed_sidecars, "removed_dirs": removed_dirs,
+        "media_refresh_triggered": media_refresh_triggered, "cache_evicted": cache_evicted,
+        "paused_tasks": paused_tasks, "errors": errors,
     }
     if defer_media_sync and pending_sync is not None:
         out["_media_sync_payload"] = pending_sync

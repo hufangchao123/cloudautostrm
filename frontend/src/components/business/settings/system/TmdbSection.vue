@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ArrowUpRight, Clapperboard, Loader2, Save } from 'lucide-vue-next'
+import { AlertCircle, ArrowUpRight, CheckCircle2, Clapperboard, Eye, EyeOff, Loader2, PlugZap, Save } from 'lucide-vue-next'
+import { testTMDBConnectivity } from '@/api/tmdb'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -32,6 +33,40 @@ const form = reactive({
   posterLanguage: 'zh-CN',
   enableGuessitFallbackRename: true,
 })
+
+const showApiKey = ref(false)
+const testing = ref(false)
+const testResult = ref<{ ok: boolean; message: string; latencyMs: number } | null>(null)
+
+async function handleTestConnectivity() {
+  if (testing.value) return
+  const draft = form.apiKeyInput.trim()
+  if (!draft && !tmdbData.value?.has_api_key) {
+    testResult.value = { ok: false, message: '请先输入 TMDB v3 API Key（32 位字符）', latencyMs: 0 }
+    return
+  }
+  testing.value = true
+  testResult.value = null
+  try {
+    const res = await testTMDBConnectivity(draft ? { api_key: draft } : {})
+    testResult.value = {
+      ok: Boolean(res.ok),
+      message: res.message || (res.ok ? '连接正常' : '连接失败'),
+      latencyMs: Number(res.latency_ms || 0),
+    }
+    if (res.ok) {
+      toast.success(`TMDB 连通性测试通过（${res.latency_ms}ms）`)
+    } else {
+      toast.error(res.message || 'TMDB 连通性测试失败')
+    }
+  } catch (err: any) {
+    const msg = err?.response?.data?.message || err?.message || 'TMDB 连通性测试失败'
+    testResult.value = { ok: false, message: msg, latencyMs: 0 }
+    toast.error(msg)
+  } finally {
+    testing.value = false
+  }
+}
 
 const displayTvTemplate = computed(
   () => tmdbData.value?.guessit_tmdb_tv_rename_template || BUILTIN_SIMPLE.tv,
@@ -88,13 +123,50 @@ function save() {
 
       <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
         <div class="space-y-4 xl:col-span-5">
-          <div data-tour="tmdb-api-key">
-            <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">API Key</label>
-            <Input
-              v-model="form.apiKeyInput"
-              type="password"
-              :placeholder="tmdbData?.has_api_key ? '已设置（留空不修改）' : '输入 TMDB API Key'"
-            />
+          <div data-tour="tmdb-api-key" class="space-y-1.5">
+            <label class="block text-sm font-medium text-[hsl(var(--foreground))]">API Key（v3，32 位字符）</label>
+            <div class="relative">
+              <Input
+                v-model="form.apiKeyInput"
+                :type="showApiKey ? 'text' : 'password'"
+                class="pr-10 font-mono text-xs"
+                :placeholder="tmdbData?.has_api_key ? '已设置（留空不修改，直接测试将使用已保存密钥）' : '输入 32 位 TMDB v3 API Key'"
+              />
+              <button
+                type="button"
+                class="absolute right-3 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--foreground))] cursor-pointer"
+                :aria-label="showApiKey ? '隐藏 API Key' : '显示 API Key'"
+                @click="showApiKey = !showApiKey"
+              >
+                <EyeOff v-if="showApiKey" class="h-4 w-4" />
+                <Eye v-else class="h-4 w-4" />
+              </button>
+            </div>
+            <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+              格式提示：请填写 TMDB 后台「设置 → API」中的 <strong>v3 API 密钥（32 位字母数字）</strong>，请勿粘贴以 <code>eyJ</code> 开头的超长 v4 读取令牌。
+            </p>
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                :disabled="!canWrite || testing || (!form.apiKeyInput.trim() && !tmdbData?.has_api_key)"
+                @click="handleTestConnectivity"
+              >
+                <Loader2 v-if="testing" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                <PlugZap v-else class="mr-1.5 h-3.5 w-3.5" />
+                {{ testing ? '测试中...' : '测试 TMDB 连通性' }}
+              </Button>
+              <span
+                v-if="testResult"
+                class="inline-flex items-center gap-1 text-xs font-medium"
+                :class="testResult.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'"
+              >
+                <CheckCircle2 v-if="testResult.ok" class="h-3.5 w-3.5 shrink-0" />
+                <AlertCircle v-else class="h-3.5 w-3.5 shrink-0" />
+                <span>{{ testResult.message }}{{ testResult.ok && testResult.latencyMs ? `（${testResult.latencyMs}ms）` : '' }}</span>
+              </span>
+            </div>
           </div>
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">

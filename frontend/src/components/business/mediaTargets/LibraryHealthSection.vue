@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   Activity,
+  ArrowUpRight,
   CheckCircle2,
   Download,
   Eye,
@@ -31,6 +33,7 @@ import { formatTime } from '@/lib/monitorOrganize'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { formatBytes } from '@/lib/capacity'
 
+const router = useRouter()
 const { toast } = useToast()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
@@ -207,6 +210,72 @@ const currentSamples = computed(() => {
   if (!latest) return []
   return latest.samples?.[activeCategory.value] || []
 })
+
+function extractParentDir(filePath: string): string {
+  const clean = String(filePath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!clean) return '/'
+  const idx = clean.lastIndexOf('/')
+  if (idx <= 0) return '/'
+  return clean.slice(0, idx)
+}
+
+function getCategoryFixAction(cat: keyof LibraryHealthCounts): { label: string; go: () => void } | null {
+  const root = effectiveScanRoot()
+  if (cat === 'no_poster') {
+    return {
+      label: '前往刮削补全海报 →',
+      go: () => {
+        const query: Record<string, string> = { section: 'media_library', sub: 'scrape' }
+        if (root && root !== '/') query.dir_prefix = root
+        void router.push({ path: '/settings', query })
+      },
+    }
+  }
+  if (cat === 'duplicate') {
+    return {
+      label: '前往重复影片去重 →',
+      go: () => void router.push({ path: '/settings', query: { section: 'media_library', sub: 'dedup' } }),
+    }
+  }
+  if (cat === 'bad_naming') {
+    return {
+      label: '前往文件管理处理 →',
+      go: () => {
+        const query: Record<string, string> = {}
+        if (root && root !== '/') query.path = root
+        void router.push({ path: '/organize/files', query })
+      },
+    }
+  }
+  return null
+}
+
+function extractLeafName(filePath: string): string {
+  const clean = String(filePath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!clean) return ''
+  const idx = clean.lastIndexOf('/')
+  return idx >= 0 ? clean.slice(idx + 1) : clean
+}
+
+function goFixSampleRow(item: { path: string; account_name?: string | null }) {
+  if (activeCategory.value === 'no_poster') {
+    const workName = extractLeafName(item.path)
+    const query: Record<string, string> = { section: 'media_library', sub: 'scrape' }
+    if (workName) query.q = workName
+    void router.push({ path: '/settings', query })
+    return
+  }
+  if (activeCategory.value === 'duplicate') {
+    void router.push({ path: '/settings', query: { section: 'media_library', sub: 'dedup' } })
+    return
+  }
+  const parentDir = extractParentDir(item.path)
+  const query: Record<string, string> = { path: parentDir }
+  if (item.account_name) query.account = item.account_name
+  void router.push({ path: '/organize/files', query })
+}
+
+const activeCategoryFixAction = computed(() => getCategoryFixAction(activeCategory.value))
 
 onMounted(() => {
   void loadLatest()
@@ -443,10 +512,19 @@ onMounted(() => {
 
       <!-- 明细表 -->
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 space-y-3">
-        <div class="flex items-center justify-between text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span class="font-semibold">
             {{ CATEGORY_META.find((c) => c.key === activeCategory)?.label }} 明细样本（展示前 {{ currentSamples.length }} 条，完整明细可导出 CSV）
           </span>
+          <Button
+            v-if="activeCategoryFixAction && currentSamples.length > 0"
+            size="sm"
+            variant="outline"
+            class="h-7 rounded-full px-2.5 text-[11px]"
+            @click="activeCategoryFixAction.go()"
+          >
+            {{ activeCategoryFixAction.label }}
+          </Button>
         </div>
 
         <div v-if="!currentSamples.length" class="flex items-center justify-center gap-1.5 py-8 text-xs text-emerald-600 dark:text-emerald-400">
@@ -454,13 +532,14 @@ onMounted(() => {
           当前类别健康良好，无异常项
         </div>
         <div v-else class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
-          <table class="w-full text-left text-xs">
+          <table class="w-full min-w-[640px] text-left text-xs">
             <thead class="bg-[hsl(var(--muted))]/50 text-[11px] text-[hsl(var(--muted-foreground))]">
               <tr>
                 <th class="px-3 py-2">路径</th>
                 <th class="px-3 py-2 whitespace-nowrap">账号</th>
                 <th class="px-3 py-2 whitespace-nowrap">大小</th>
                 <th class="px-3 py-2">判据说明</th>
+                <th class="px-3 py-2 text-right whitespace-nowrap">快捷修复</th>
               </tr>
             </thead>
             <tbody>
@@ -479,6 +558,16 @@ onMounted(() => {
                   >仅提示</span>
                   {{ item.detail || item.reason || '—' }}
                   <span v-if="item.estimated" class="ml-1 rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">粗判</span>
+                </td>
+                <td class="px-3 py-2 text-right whitespace-nowrap">
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-0.5 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                    @click="goFixSampleRow(item)"
+                  >
+                    {{ activeCategory === 'no_poster' ? '去刮削' : activeCategory === 'duplicate' ? '去去重' : '打开目录' }}
+                    <ArrowUpRight class="h-3 w-3" />
+                  </button>
                 </td>
               </tr>
             </tbody>

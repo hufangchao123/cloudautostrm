@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import { useRouter } from 'vue-router'
 import {
   Search,
@@ -29,6 +30,7 @@ import DramaTaskLauncher from '@/components/business/drama/DramaTaskLauncher.vue
 import { useMediaDiscoverQuery, useDoubanListQuery } from '@/hooks/queries/media'
 import { ackOperationLogs } from '@/api/opsCenter'
 import { useToast } from '@/composables/useToast'
+import { useUiPreferences } from '@/composables/useUiPreferences'
 import { useDramaTaskLauncher } from '@/composables/useDramaTaskLauncher'
 import { useHomeDashboardData } from '@/composables/useHomeDashboardData'
 import {
@@ -46,6 +48,7 @@ import type { DoubanCategory, DoubanListItem } from '@/types/media'
 const router = useRouter()
 const auth = useAuthStore()
 const { toast } = useToast()
+const { prefs: uiPrefs, patchPrefs: patchUiPrefs } = useUiPreferences()
 const launcher = useDramaTaskLauncher()
 const dash = useHomeDashboardData()
 const canReadTask = computed(() => auth.permissions.includes(TASK_READ))
@@ -71,7 +74,6 @@ function handleOplogsAckedEvent() {
 
 onMounted(() => {
   dash.ensureLoaded()
-  void dash.loadSystemOverview(false)
   document.addEventListener('click', handleOutsideClick)
   window.addEventListener('cloudautostrm:oplogs-acked', handleOplogsAckedEvent)
 })
@@ -301,9 +303,12 @@ const healthAlerts = computed<HealthPill[]>(() => {
   }
 
   const accItems = Array.isArray(ov?.accounts?.items) ? ov.accounts.items : []
-  const badAccounts = accItems.filter(
-    (a: any) => Boolean(a?.enabled) && String(a?.runtime_status || '').toLowerCase() !== 'active',
-  )
+  const badAccounts = accItems.filter((a: any) => {
+    if (!a?.enabled) return false
+    const rt = String(a?.runtime_status || '').trim().toLowerCase()
+    // 剥离未探测态（空/unknown），仅真实异常或离线亮红灯
+    return Boolean(rt) && rt !== 'active' && rt !== 'unknown'
+  })
   if (badAccounts.length > 0) {
     const names = badAccounts.slice(0, 2).map((a: any) => a.name).join('、')
     list.push({
@@ -311,7 +316,29 @@ const healthAlerts = computed<HealthPill[]>(() => {
       tone: 'rose',
       label: `${badAccounts.length} 个启用网盘异常`,
       detail: names + (badAccounts.length > 2 ? ' 等' : ''),
-      to: '/drives',
+      to: '/drives?filter=abnormal',
+    })
+  }
+
+  const bannedTasksCount = Number(ov?.tasks_banned_count || 0)
+  if (bannedTasksCount > 0) {
+    list.push({
+      key: 'tasks_banned',
+      tone: 'rose',
+      label: `${bannedTasksCount} 个追剧链接失效`,
+      detail: '点击筛出失效任务一键换链',
+      to: '/tasks?filter=broken',
+    })
+  }
+
+  const needsConfirmCount = Number(ov?.organize_needs_confirm_count ?? ov?.organize?.needs_confirm_count ?? 0)
+  if (needsConfirmCount > 0) {
+    list.push({
+      key: 'organize_needs_confirm',
+      tone: 'amber',
+      label: `${needsConfirmCount} 条整理待人工确认`,
+      detail: '点击进入整理记录一键校对',
+      to: '/organize/records?status=needs_confirm',
     })
   }
 
@@ -361,10 +388,13 @@ const healthBannerDismissed = computed(
   () => Boolean(dismissedHealthSig.value) && dismissedHealthSig.value === healthAlertsSig.value,
 )
 
-// T19.1: 未配置通知渠道横幅（支持关闭持久化 localStorage['notifyBannerDismissed']='1'）
-const notifyBannerDismissed = ref(
-  typeof window !== 'undefined' && window.localStorage.getItem('notifyBannerDismissed') === '1',
-)
+// T19.1 / v3.3.2 UX-INV-4: 未配置通知渠道横幅（持久化同步至 user_ui_preferences）
+const notifyBannerDismissed = computed({
+  get: () => Boolean(uiPrefs.notify_banner_dismissed),
+  set: (v: boolean) => {
+    void patchUiPrefs({ notify_banner_dismissed: v })
+  },
+})
 const showNotifyUnconfiguredBanner = computed(() => {
   if (notifyBannerDismissed.value) return false
   const ov = dash.systemOverview.value as any
@@ -377,23 +407,22 @@ const showNotifyUnconfiguredBanner = computed(() => {
 
 function dismissNotifyBanner() {
   notifyBannerDismissed.value = true
-  try {
-    window.localStorage.setItem('notifyBannerDismissed', '1')
-  } catch {
-    // ignore storage errors
-  }
 }
 
-// ── Batch UX-2: 4 步开播引导卡（复用现有总览与 TMDB 状态，4 步全绿自动收起，支持 × 永久关闭） ──
-const GUIDE_PLAYER_COPIED_KEY = 'cloudautostrm:home_guide_player_copied'
+// ── Batch UX-2 / v3.3.2: 5 步开播引导卡（同步至后端 user_ui_preferences + localStorage 0ms 乐观态） ──
 const GUIDE_MANUAL_EXPANDED_KEY = 'cloudautostrm:home_guide_manual_expanded'
-const GUIDE_DISMISSED_KEY = 'cloudautostrm:home_guide_dismissed'
-const guidePlayerCopied = ref(
-  typeof window !== 'undefined' && window.localStorage.getItem(GUIDE_PLAYER_COPIED_KEY) === '1',
-)
-const guideDismissed = ref(
-  typeof window !== 'undefined' && window.localStorage.getItem(GUIDE_DISMISSED_KEY) === '1',
-)
+const guidePlayerCopied = computed({
+  get: () => Boolean(uiPrefs.guide_player_copied),
+  set: (v: boolean) => {
+    void patchUiPrefs({ guide_player_copied: v })
+  },
+})
+const guideDismissed = computed({
+  get: () => Boolean(uiPrefs.guide_dismissed),
+  set: (v: boolean) => {
+    void patchUiPrefs({ guide_dismissed: v })
+  },
+})
 const guideManualExpanded = ref<boolean | null>(
   typeof window !== 'undefined'
     ? window.localStorage.getItem(GUIDE_MANUAL_EXPANDED_KEY) === '1'
@@ -416,9 +445,10 @@ const quickStartSteps = computed(() => {
   const strmFiles = Number(ob.strm_files ?? ov?.strm?.total_files ?? 0)
   const step3Done = strmFiles > 0
   const mediaTargetsCount = Number(ob.media_targets_count ?? 0)
-  const step4Done = Boolean(guidePlayerCopied.value || mediaTargetsCount > 0)
+  const webdavReady = Boolean(ob.webdav_ready)
+  const step4Done = Boolean(guidePlayerCopied.value || mediaTargetsCount > 0 || webdavReady)
   const dl2Played = Number(ov?.dl2?.hits || 0) + Number(ov?.dl2?.misses || 0) > 0
-  const step5Done = Boolean(step3Done && dl2Played)
+  const step5Done = Boolean(step3Done && (dl2Played || Boolean(uiPrefs.onboarding_probe_passed)))
   const loopbackWarn = Boolean(ob.strm_prefix_loopback)
   return [
     {
@@ -457,21 +487,23 @@ const quickStartSteps = computed(() => {
       desc: step4Done
         ? mediaTargetsCount > 0
           ? `已关联 ${mediaTargetsCount} 个外部媒体库，或随时复制入口`
-          : '已复制播放入口，可随时在 Emby / Infuse 使用'
-        : 'Emby 挂 /strm，Infuse / VidHub 连 /dav/',
+          : webdavReady
+            ? 'WebDAV (/dav/) 已启用并就绪，可直接连 Infuse / VidHub'
+            : '已复制播放入口，可随时在 Emby / Infuse 使用'
+        : '按播放器分流：Emby / 飞牛挂 /strm，Infuse / VidHub 连 /dav/',
       done: step4Done,
       to: '/settings?section=dl302&sub=webdav',
       actionLabel: 'WebDAV 设置',
     },
     {
       num: 5,
-      title: '一键验证 302 起播',
+      title: '一键测速验证 302',
       desc: step5Done
-        ? '已产生实时 302 播放记录，可随时复测链路'
-        : '一键检测 302 播放链路是否畅通',
+        ? '302 播放链路已验证畅通，可随时一键复测'
+        : '自动抽样库内影片一键验证 302 直链起播',
       done: step5Done,
-      to: '/settings?section=dl302',
-      actionLabel: '去测 302 链路',
+      to: '/settings?section=dl302&sub=routes&focus=probe',
+      actionLabel: '一键测速',
     },
   ]
 })
@@ -495,19 +527,13 @@ function toggleQuickStartExpanded() {
 
 function dismissQuickStartGuide() {
   guideDismissed.value = true
-  try {
-    window.localStorage.setItem(GUIDE_DISMISSED_KEY, '1')
-  } catch {
-    // ignore
-  }
-  toast.success('已关闭首页开播引导（可在右下角「自定义首页」随时恢复）')
+  toast.success('已关闭首页开播引导（可在页头或右下角「自定义首页」随时恢复）')
 }
 
 function restoreQuickStartGuide() {
   guideDismissed.value = false
   guideManualExpanded.value = true
   try {
-    window.localStorage.removeItem(GUIDE_DISMISSED_KEY)
     window.localStorage.setItem(GUIDE_MANUAL_EXPANDED_KEY, '1')
   } catch {
     // ignore
@@ -517,18 +543,11 @@ function restoreQuickStartGuide() {
 async function copyQuickStartPlayerEndpoint(kind: 'dav' | 'strm') {
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
   const text = kind === 'dav' ? `${origin}/dav/` : '/strm'
-  try {
-    await navigator.clipboard.writeText(text)
-    guidePlayerCopied.value = true
-    window.localStorage.setItem(GUIDE_PLAYER_COPIED_KEY, '1')
+  const ok = await copyToClipboard(text)
+  guidePlayerCopied.value = true
+  if (ok) {
     toast.success(kind === 'dav' ? `已复制 WebDAV 地址：${text}` : '已复制容器媒体库挂载路径：/strm')
-  } catch {
-    guidePlayerCopied.value = true
-    try {
-      window.localStorage.setItem(GUIDE_PLAYER_COPIED_KEY, '1')
-    } catch {
-      // ignore
-    }
+  } else {
     toast.info(`请手动复制：${text}`)
   }
 }
@@ -967,7 +986,7 @@ const allWidgetIds = computed(() => layout.order)
         </div>
       </div>
 
-      <!-- Batch UX-2: 可折叠 4 步开播引导卡（4 步全绿自动收起，支持 × 永久关闭） -->
+      <!-- Batch UX-2: 可折叠 4 步开播引导卡（4 步全绿自动收起，支持 × 关闭） -->
       <div
         v-if="dash.systemOverview.value && !guideDismissed"
         class="rounded-2xl border border-[var(--apple-hairline)] bg-[var(--apple-surface)] shadow-[var(--apple-shadow-card)] overflow-hidden transition-all"
@@ -1056,29 +1075,49 @@ const allWidgetIds = computed(() => layout.order)
 
             <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
               <template v-if="step.num === 4">
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
-                  @click="copyQuickStartPlayerEndpoint('dav')"
-                >
-                  <Copy class="h-3 w-3" />
-                  复制 /dav/
-                </button>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
-                  @click="copyQuickStartPlayerEndpoint('strm')"
-                >
-                  <Copy class="h-3 w-3" />
-                  复制 /strm
-                </button>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
-                  @click="router.push(step.to)"
-                >
-                  {{ step.actionLabel }}
-                </button>
+                <div class="w-full space-y-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2 py-1 text-[10.5px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
+                      @click="router.push('/settings?section=media_library')"
+                    >
+                      关联 Emby / 飞牛
+                    </button>
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2 py-1 text-[10.5px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
+                      @click="copyQuickStartPlayerEndpoint('strm')"
+                    >
+                      <Copy class="h-3 w-3" />
+                      复制 /strm 路径
+                    </button>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2 py-1 text-[10.5px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
+                      @click="router.push('/settings?section=dl302&sub=webdav')"
+                    >
+                      配置 WebDAV (/dav/)
+                    </button>
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 rounded-lg border border-[var(--apple-hairline)] bg-[var(--apple-surface)] px-2 py-1 text-[10.5px] font-medium text-[hsl(var(--foreground))] hover:border-[var(--apple-gold-ring)] cursor-pointer"
+                      @click="copyQuickStartPlayerEndpoint('dav')"
+                    >
+                      <Copy class="h-3 w-3" />
+                      复制 /dav/ 地址
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-0.5 pt-0.5 text-[10px] font-medium text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--primary))] cursor-pointer"
+                    @click="router.push('/settings?section=dl302&sub=proxy')"
+                  >
+                    外网直连 Emby 免吃家庭上行带宽？开启 8097 透明反代 →
+                  </button>
+                </div>
               </template>
               <button
                 v-else
@@ -1169,10 +1208,23 @@ const allWidgetIds = computed(() => layout.order)
 
             <div class="relative z-[2] grid items-center gap-6 lg:grid-cols-[minmax(0,1.28fr)_auto]">
               <div class="min-w-0">
-                <div class="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-bold tracking-[0.11em] text-[var(--apple-gold)]">
-                  <span class="h-2 w-2 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_0_4px_rgba(16,185,129,0.16)]" />
-                  <span class="hidden min-[390px]:inline">CLOUDAUTOSTRM · MEDIA STUDIO ·</span>
-                  <span class="whitespace-nowrap">自动化引擎运行中</span>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-bold tracking-[0.11em] text-[var(--apple-gold)]">
+                    <span class="h-2 w-2 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_0_4px_rgba(16,185,129,0.16)]" />
+                    <span class="hidden min-[390px]:inline">CLOUDAUTOSTRM · MEDIA STUDIO ·</span>
+                    <span class="whitespace-nowrap">自动化引擎运行中</span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="home-header-customize-btn"
+                    aria-label="自定义首页排版"
+                    title="自定义首页排版"
+                    class="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--apple-hairline)] bg-[var(--apple-recessed)] px-2.5 py-1 text-[11px] font-medium text-[hsl(var(--muted-foreground))] transition hover:border-[var(--apple-gold-ring)] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                    @click.stop="customizerOpen = !customizerOpen"
+                  >
+                    <SlidersHorizontal class="h-3 w-3" />
+                    <span class="hidden sm:inline">自定义排版</span>
+                  </button>
                 </div>
 
                 <div class="mt-2 flex flex-wrap items-center gap-4">
@@ -1755,8 +1807,11 @@ const allWidgetIds = computed(() => layout.order)
         </div>
       </Transition>
 
-      <!-- Floating Bottom-Right Icon-Only Frosted Circle FAB (Preset A) -->
-      <div class="group/fab relative inline-flex items-center">
+      <!-- Floating Bottom-Right Icon-Only Frosted Circle FAB (Preset A; <768px 仅非编辑/面板关闭态隐藏防锁死) -->
+      <div
+        class="group/fab relative items-center"
+        :class="!editMode.active && !customizerOpen ? 'hidden md:inline-flex' : 'inline-flex'"
+      >
         <span
           class="pointer-events-none absolute right-[calc(100%+10px)] hidden whitespace-nowrap rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--card)/0.96)] px-2.5 py-1 text-[11.5px] font-semibold tracking-[-0.01em] text-[hsl(var(--foreground))] opacity-0 shadow-lg backdrop-blur transition-all duration-150 translate-x-1 group-hover/fab:translate-x-0 group-hover/fab:opacity-100 sm:block"
         >

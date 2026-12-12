@@ -16,6 +16,7 @@ import Dl302ReverseProxyPanel from './dl302/Dl302ReverseProxyPanel.vue'
 import Dl302EdgeGatewayPanel from './dl302/Dl302EdgeGatewayPanel.vue'
 import Dl302StrmOpsPanel from './dl302/Dl302StrmOpsPanel.vue'
 import { DL302_CTX_KEY, useDl302State, type Dl302Mode } from './dl302/useDl302State'
+import { registerSettingsDirtyChecker } from '@/composables/useSettingsDirtyGuard'
 
 const props = withDefaults(
   defineProps<{
@@ -26,6 +27,10 @@ const props = withDefaults(
 
 const ctx = useDl302State(props)
 provide(DL302_CTX_KEY, ctx)
+registerSettingsDirtyChecker(
+  () => ctx.hasUnsavedChanges.value,
+  () => ctx.discardUnsavedChanges(),
+)
 
 const {
   loading,
@@ -113,10 +118,6 @@ const policyRailItems = computed<SettingsSubRailItem[]>(() =>
           {{ sub.label }}
         </button>
       </div>
-      <Button v-if="props.mode === 'analytics'" variant="outline" size="sm" :disabled="loading" @click="loadPage">
-        <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
-        刷新
-      </Button>
     </div>
 
     <!-- 进阶工具二级切换（仅 full 模式） -->

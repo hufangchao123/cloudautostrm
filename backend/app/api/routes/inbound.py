@@ -11,26 +11,28 @@ Emby「Webhooks」插件配置里填：
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.services.emby_webhook import handle_emby_event
+from app.services.emby_webhook import handle_emby_event_scoped
 from app.services.wecom_agent import handle_wecom_callback_post, verify_wecom_callback_url
 
 router = APIRouter()
 
 
 @router.post("/emby/{token}")
-async def emby_inbound(token: str, request: Request, db: Session = Depends(get_db)):
+async def emby_inbound(token: str, request: Request):
     try:
         payload = await request.json()
     except Exception:
         payload = {}
     if not isinstance(payload, dict):
         payload = {"Event": "", "Item": {}}
-    result = handle_emby_event(db, payload, token=token)
+    result = await asyncio.to_thread(handle_emby_event_scoped, payload, token=token)
     if result.get("action") == "rejected":
         return JSONResponse(status_code=403, content=result)
     return result

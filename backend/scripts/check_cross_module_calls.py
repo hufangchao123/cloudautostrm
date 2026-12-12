@@ -26,6 +26,9 @@ class FuncSig:
     pos_max: int | None  # None when *args present
     kw_names: frozenset[str]
     has_var_kw: bool
+    pos_names: tuple[str, ...] = ()
+    req_pos_names: tuple[str, ...] = ()
+    req_kwonly: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -49,6 +52,18 @@ def _file_to_module_name(app_dir: Path, py_file: Path) -> str:
     return ".".join(parts)
 
 
+_SKIP_SIG_DECORATORS = frozenset({"overload", "property", "setter", "deleter"})
+
+
+def _has_skip_sig_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        name = target.attr if isinstance(target, ast.Attribute) else (target.id if isinstance(target, ast.Name) else "")
+        if name in _SKIP_SIG_DECORATORS:
+            return True
+    return False
+
+
 def _extract_func_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> FuncSig:
     args = node.args
     pos_args = list(args.posonlyargs) + list(args.args)
@@ -56,7 +71,28 @@ def _extract_func_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> FuncSig:
     kw_names = frozenset(a.arg for a in list(args.args) + kwonly_args)
     pos_max = None if args.vararg is not None else len(pos_args)
     has_var_kw = args.kwarg is not None
-    return FuncSig(pos_max=pos_max, kw_names=kw_names, has_var_kw=has_var_kw)
+    all_pos_names = tuple(a.arg for a in pos_args)
+    req_pos_count = max(0, len(pos_args) - len(args.defaults))
+    raw_req_pos = all_pos_names[:req_pos_count]
+    if raw_req_pos and raw_req_pos[0] in ("self", "cls"):
+        pos_names = all_pos_names[1:]
+        req_pos_names = raw_req_pos[1:]
+    else:
+        pos_names = all_pos_names
+        req_pos_names = raw_req_pos
+    req_kwonly = frozenset(
+        kw.arg
+        for kw, dflt in zip(kwonly_args, args.kw_defaults)
+        if dflt is None
+    )
+    return FuncSig(
+        pos_max=pos_max,
+        kw_names=kw_names,
+        has_var_kw=has_var_kw,
+        pos_names=pos_names,
+        req_pos_names=req_pos_names,
+        req_kwonly=req_kwonly,
+    )
 
 
 def _resolve_relative_module(cur_mod: str, is_pkg: bool, level: int, module: str | None) -> str:
@@ -115,7 +151,8 @@ def _build_index(app_dir: Path) -> tuple[dict[str, ModuleIndex], dict[str, ast.M
                     # Only record direct signature when undecorated or decorated with simple wrappers
                     # that preserve signature; skip @contextmanager/@wraps-unknown decorators safely?
                     # Most FastAPI/service decorators preserve kwargs, while @lru_cache/@functools.wraps do too.
-                    funcs[st.name] = _extract_func_sig(st)
+                    if not _has_skip_sig_decorator(st):
+                        funcs[st.name] = _extract_func_sig(st)
                 elif isinstance(st, ast.ClassDef):
                     symbols.add(st.name)
                 elif isinstance(st, ast.Assign):
@@ -343,6 +380,8 @@ def check_cross_module_calls(app_dir: Path = APP_DIR) -> tuple[dict[str, int], l
                     if target_sig is not None:
                         # Check positional overflow (only when no *starred args)
                         has_starred = any(isinstance(a, ast.Starred) for a in cur.args)
+                        has_kw_starred = any(kw.arg is None for kw in cur.keywords)
+                        passed_kws = {kw.arg for kw in cur.keywords if kw.arg is not None}
                         if not has_starred and target_sig.pos_max is not None and len(cur.args) > target_sig.pos_max:
                             issues.append(
                                 f"{rel_path}:{cur.lineno} {call_label}() 位置参数过多: "
@@ -357,6 +396,21 @@ def check_cross_module_calls(app_dir: Path = APP_DIR) -> tuple[dict[str, int], l
                                     issues.append(
                                         f"{rel_path}:{cur.lineno} {call_label}() 传入未知关键字参数 '{kw.arg}'"
                                     )
+                        # Check missing required keyword-only args (only when no **kwargs unpack)
+                        if not has_kw_starred and target_sig.req_kwonly:
+                            missing_kwonly = sorted(target_sig.req_kwonly - passed_kws)
+                            if missing_kwonly:
+                                issues.append(
+                                    f"{rel_path}:{cur.lineno} {call_label}() 缺少必传 keyword-only 参数: {missing_kwonly}"
+                                )
+                        # Check missing required positional/regular args (only when no *args and no **kwargs unpack)
+                        if not has_starred and not has_kw_starred and target_sig.req_pos_names:
+                            covered = set(target_sig.pos_names[: len(cur.args)]) | (passed_kws & target_sig.kw_names)
+                            missing_pos = [n for n in target_sig.req_pos_names if n not in covered]
+                            if missing_pos:
+                                issues.append(
+                                    f"{rel_path}:{cur.lineno} {call_label}() 缺少必传参数: {missing_pos}"
+                                )
 
                 for child in ast.iter_child_nodes(cur):
                     _walk_expr(child)

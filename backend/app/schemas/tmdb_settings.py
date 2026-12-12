@@ -19,3 +19,14 @@ class TMDBConfigUpdateIn(BaseModel):
     disable_guessit_tmdb_fallback_rename: bool | None = None
     guessit_tmdb_tv_rename_template: str | None = Field(default=None, max_length=512)
     guessit_tmdb_movie_rename_template: str | None = Field(default=None, max_length=512)
+
+
+class TMDBConnectivityTestIn(BaseModel):
+    api_key: str | None = Field(default=None, max_length=512)
+
+
+class TMDBConnectivityTestOut(BaseModel):
+    ok: bool = False
+    latency_ms: int = 0
+    message: str = ""
+    source: str = "saved"

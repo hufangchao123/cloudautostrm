@@ -96,7 +96,7 @@ const steps: TourStep[] = [
     target: 'nav-organize-records',
     navGroup: 'group-organize',
     to: '/organize/records',
-    tip: '整理完成后，后处理管线会自动防抖聚合刷新定向缓存、补齐 STRM 并局部刷新 Emby。',
+    tip: '整理完成后，后处理管线会自动合并等待并刷新定向缓存、补齐 STRM 并局部刷新 Emby。',
   },
   {
     key: 'drives',

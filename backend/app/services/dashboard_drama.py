@@ -4,7 +4,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.task import Task
@@ -50,42 +50,18 @@ def _daterange(start: date, end: date) -> list[date]:
     return days
 
 
-def build_drama_overview(db: Session, *, days: int = 30) -> dict:
-    try:
-        window_days = int(days)
-    except (TypeError, ValueError):
-        window_days = 30
-    window_days = max(1, min(365, window_days))
-    
-    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-    since = now_utc - timedelta(days=window_days)
-    month_start = datetime(now_utc.year, now_utc.month, 1)
-
-    scheduler = get_or_create_task_scheduler_setting(db)
-    tasks = (
-        db.execute(select(Task).where(Task.task_type == "drama").order_by(Task.id.asc()))
-        .scalars()
-        .all()
-    )
-
-    enabled_task_count = 0
-    tmdb_bound_count = 0
-    banned_count = 0
-    unknown_schedule_count = 0
-
-    for task in tasks:
-        if task.enabled:
-            enabled_task_count += 1
-        if task.tmdb_id is not None:
-            tmdb_bound_count += 1
-        if str(getattr(task, "shareurl_ban", "") or "").strip():
-            banned_count += 1
-
-        if task.enabled and task.tmdb_id is None:
-            extra = _safe_json_object(getattr(task, "extra_json", None))
-            runweek = _normalize_weekdays(extra.get("runweek"))
-            if not runweek:
-                unknown_schedule_count += 1
+def _query_drama_execution_aggregates(
+    db: Session,
+    *,
+    since: datetime,
+    month_start: datetime,
+    start_day: date,
+    end_day: date,
+) -> tuple[dict[str, int | float], dict[str, dict[str, object]], list[dict]]:
+    trend_map: dict[str, dict[str, object]] = {
+        d.isoformat(): {"total": 0, "success": 0, "failed": 0, "skipped": 0, "dur_sum": 0.0, "dur_cnt": 0}
+        for d in _daterange(start_day, end_day)
+    }
 
     execution_total = 0
     execution_success = 0
@@ -95,28 +71,14 @@ def build_drama_overview(db: Session, *, days: int = 30) -> dict:
     duration_count = 0
     monthly_success_count = 0
 
-    start_day = since.date()
-    end_day = now_utc.date()
-        
-    trend_map: dict[str, dict[str, object]] = {
-        d.isoformat(): {"total": 0, "success": 0, "failed": 0, "skipped": 0, "dur_sum": 0.0, "dur_cnt": 0}
-        for d in _daterange(start_day, end_day)
-    }
-
-    recent_failures: list[dict] = []
-
-    executions = (
-        db.execute(
-            select(TaskExecution, Task.taskname)
-            .join(Task, Task.id == TaskExecution.task_id)
-            .where(Task.task_type == "drama", TaskExecution.started_at >= since)
-            .order_by(TaskExecution.started_at.desc())
-        )
-        .all()
+    # 仅投影聚合所需的 3 个标量列，完全跳过 run_log / tree_summary / adapter_snapshot 等大字段及 ORM 实例化
+    exec_stmt = (
+        select(TaskExecution.status, TaskExecution.started_at, TaskExecution.finished_at)
+        .join(Task, Task.id == TaskExecution.task_id)
+        .where(Task.task_type == "drama", TaskExecution.started_at >= since)
     )
-
-    for execution, taskname in executions:
-        status = str(execution.status or "").strip().lower()
+    for raw_status, started_at, finished_at in db.execute(exec_stmt):
+        status = str(raw_status or "").strip().lower()
         execution_total += 1
         if status == "success":
             execution_success += 1
@@ -125,7 +87,6 @@ def build_drama_overview(db: Session, *, days: int = 30) -> dict:
         else:
             execution_failed += 1
 
-        started_at = execution.started_at
         day_key = started_at.date().isoformat()
         bucket = trend_map.get(day_key)
         if bucket is not None:
@@ -137,10 +98,9 @@ def build_drama_overview(db: Session, *, days: int = 30) -> dict:
             else:
                 bucket["failed"] = int(bucket["failed"]) + 1
 
-        finished_at = execution.finished_at if execution.finished_at else None
         if finished_at is not None:
             delta = (finished_at - started_at).total_seconds()
-            if delta >= 0 and delta < 3600 * 24 * 2:
+            if 0 <= delta < 172800:
                 duration_sum += float(delta)
                 duration_count += 1
                 if bucket is not None:
@@ -150,17 +110,102 @@ def build_drama_overview(db: Session, *, days: int = 30) -> dict:
         if status == "success" and started_at >= month_start:
             monthly_success_count += 1
 
-        if len(recent_failures) < 12 and status == "failed":
-            recent_failures.append(
-                {
-                    "task_id": int(execution.task_id),
-                    "taskname": str(taskname or "").strip() or f"任务 #{execution.task_id}",
-                    "status": status,
-                    "started_at": started_at,
-                    "stage": str(execution.stage or "").strip() or None,
-                    "message": str(execution.message or "").strip() or None,
-                }
-            )
+    fail_rows = db.execute(
+        select(
+            TaskExecution.task_id,
+            Task.taskname,
+            TaskExecution.status,
+            TaskExecution.started_at,
+            TaskExecution.stage,
+            TaskExecution.message,
+        )
+        .join(Task, Task.id == TaskExecution.task_id)
+        .where(
+            Task.task_type == "drama",
+            TaskExecution.started_at >= since,
+            func.lower(func.trim(TaskExecution.status)) == "failed",
+        )
+        .order_by(TaskExecution.started_at.desc(), TaskExecution.id.desc())
+        .limit(12)
+    ).all()
+
+    recent_failures = [
+        {
+            "task_id": int(task_id),
+            "taskname": str(taskname or "").strip() or f"任务 #{task_id}",
+            "status": str(raw_status or "").strip().lower(),
+            "started_at": started_at,
+            "stage": str(stage or "").strip() or None,
+            "message": str(message or "").strip() or None,
+        }
+        for task_id, taskname, raw_status, started_at, stage, message in fail_rows
+    ]
+
+    totals: dict[str, int | float] = {
+        "execution_total": execution_total,
+        "execution_success": execution_success,
+        "execution_failed": execution_failed,
+        "execution_skipped": execution_skipped,
+        "duration_sum": duration_sum,
+        "duration_count": duration_count,
+        "monthly_success_count": monthly_success_count,
+    }
+    return totals, trend_map, recent_failures
+
+
+def build_drama_overview(db: Session, *, days: int = 30) -> dict:
+    try:
+        window_days = int(days)
+    except (TypeError, ValueError):
+        window_days = 30
+    window_days = max(1, min(365, window_days))
+
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    since = now_utc - timedelta(days=window_days)
+    month_start = datetime(now_utc.year, now_utc.month, 1)
+
+    scheduler = get_or_create_task_scheduler_setting(db)
+    task_rows = db.execute(
+        select(Task.enabled, Task.tmdb_id, Task.shareurl_ban, Task.extra_json)
+        .where(Task.task_type == "drama")
+        .order_by(Task.id.asc())
+    ).all()
+
+    enabled_task_count = 0
+    tmdb_bound_count = 0
+    banned_count = 0
+    unknown_schedule_count = 0
+
+    for enabled, tmdb_id, shareurl_ban, extra_json in task_rows:
+        if enabled:
+            enabled_task_count += 1
+        if tmdb_id is not None:
+            tmdb_bound_count += 1
+        if str(shareurl_ban or "").strip():
+            banned_count += 1
+
+        if enabled and tmdb_id is None:
+            extra = _safe_json_object(extra_json)
+            runweek = _normalize_weekdays(extra.get("runweek"))
+            if not runweek:
+                unknown_schedule_count += 1
+
+    start_day = since.date()
+    end_day = now_utc.date()
+    totals, trend_map, recent_failures = _query_drama_execution_aggregates(
+        db,
+        since=since,
+        month_start=month_start,
+        start_day=start_day,
+        end_day=end_day,
+    )
+    execution_total = int(totals["execution_total"])
+    execution_success = int(totals["execution_success"])
+    execution_failed = int(totals["execution_failed"])
+    execution_skipped = int(totals["execution_skipped"])
+    duration_sum = float(totals["duration_sum"])
+    duration_count = int(totals["duration_count"])
+    monthly_success_count = int(totals["monthly_success_count"])
 
     trend: list[dict] = []
     for d in _daterange(start_day, end_day):
@@ -190,7 +235,7 @@ def build_drama_overview(db: Session, *, days: int = 30) -> dict:
             "timezone": str(scheduler.timezone),
         },
         "summary": {
-            "task_count": len(tasks),
+            "task_count": len(task_rows),
             "enabled_task_count": enabled_task_count,
             "tmdb_bound_count": tmdb_bound_count,
             "banned_count": banned_count,

@@ -293,9 +293,7 @@ def _replace_drama_links(db: Session, *, sync_task_uid: str, drama_task_uids: li
 
 
 def _cancel_running_executions(db: Session, sync_task_id: int) -> list[str]:
-    """R2-162：删任务前先把运行中的执行取消，否则 dl302 的复制任务会失控继续跑。"""
-    from app.thirdparty import dl302_grpc_client
-
+    """R2-162：删任务前先把运行中的执行记录标记为取消。"""
     cancelled: list[str] = []
     rows = (
         db.execute(
@@ -308,6 +306,7 @@ def _cancel_running_executions(db: Session, sync_task_id: int) -> list[str]:
         .scalars()
         .all()
     )
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     for execution in rows:
         stats: dict[str, Any] = {}
         try:
@@ -318,13 +317,9 @@ def _cancel_running_executions(db: Session, sync_task_id: int) -> list[str]:
         execution.status = "cancelled"
         execution.stage = "cancelled"
         execution.message = "任务被删除，执行已取消"
-        execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        execution.finished_at = now
         if task_id:
-            try:
-                dl302_grpc_client.cancel_copy_task(task_id=task_id)
-                cancelled.append(task_id)
-            except Exception as exc:  # dl302 不在线也不阻止删除
-                logger.warning("删除同步任务时取消 dl302 复制失败 task=%s: %s", task_id, exc)
+            cancelled.append(task_id)
     if rows:
         db.flush()
     return cancelled

@@ -188,7 +188,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
         no_login: bool = False,
     ):
         super().__init__(cookie, index, config=config, no_login=no_login)
-        self._session: requests.Session = requests.Session()
+        self._session: requests.Session = self._apply_proxy_to_session(requests.Session())
         self._session.headers.update(XUNLEI_HEADERS)
         self._save_task_contexts: dict[str, dict[str, Any]] = {}
 
@@ -236,7 +236,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
 
             from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
 
-            with token_refresh_lock_context("xunlei", getattr(self, "_account_name", None)) as latest_cfg:
+            acc_name = str(getattr(self, "account_name", "") or self._account_name or "").strip() or None
+            with token_refresh_lock_context("xunlei", acc_name) as latest_cfg:
                 if isinstance(latest_cfg, dict):
                     db_refresh = str(latest_cfg.get("refresh_token") or "").strip()
                     db_access = str(latest_cfg.get("access_token") or "").strip()
@@ -266,7 +267,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                         "User-Agent": XUNLEI_UA,
                     }
 
-                    resp = requests.post(url, json=data, headers=headers, timeout=30)
+                    resp = self._request_with_account_proxy("POST", url, json=data, headers=headers, timeout=30)
                     result = resp.json()
 
                     if "access_token" not in result:
@@ -325,7 +326,7 @@ class XunleiAdapter(BaseCloudDriveAdapter):
                 "User-Agent": XUNLEI_UA,
             }
 
-            resp = requests.post(url, json=data, headers=headers, timeout=30)
+            resp = self._request_with_account_proxy("POST", url, json=data, headers=headers, timeout=30)
             result = resp.json()
 
             if "captcha_token" not in result:
@@ -375,7 +376,8 @@ class XunleiAdapter(BaseCloudDriveAdapter):
         if not _global_config_saver:
             return
         try:
-            _global_config_saver(self.export_runtime_config(), self._account_name)
+            acc_name = str(getattr(self, "account_name", "") or self._account_name or "").strip()
+            _global_config_saver(self.export_runtime_config(), acc_name)
             self._token_updated_at = time.time()
         except Exception as e:
             logger.warning(f"[Xunlei] 持久化 token 失败: {e}")

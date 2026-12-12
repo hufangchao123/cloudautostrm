@@ -143,6 +143,10 @@ def walk_videos_with_mtime_prune(
         if child_dir_names & {"bdmv", "video_ts"}:
             logger.info("检测到蓝光/DVD 原盘结构目录（BDMV/VIDEO_TS），整棵跳过防拆毁 dir=%s", rel_dir or "/")
             continue
+        child_file_names = {get_name(c).strip().lower() for c in children if not is_dir(c) and get_name(c).strip()}
+        if child_file_names & {".ignore", ".nomedia"}:
+            logger.info("检测到跳过标记文件（.ignore/.nomedia），整棵目录跳过 dir=%s", rel_dir or "/")
+            continue
         # B-09: 精确标记当前扫描过的目录是否为无子目录的叶子目录
         if next_leaf_dirs_out is not None and rel_dir and not child_dir_names:
             next_leaf_dirs_out.add(rel_dir)
@@ -511,14 +515,128 @@ def try_scan_115_life_event(
     )
 
 
+def try_scan_cloud_dirty_dirs(
+    *,
+    source: MonitorSource,
+    adapter: Any,
+    root_fid: str,
+    dirty_rel_dirs: set[str] | None,
+    existing: dict[str, MonitorFileRecord],
+    state: dict[str, Any],
+    exts: tuple[str, ...],
+    exclude_keywords: tuple[str, ...],
+    offline_mode: bool,
+    max_dirs: int,
+    max_files: int,
+    extract_dir_fid_fn: Any,
+    list_children_fn: Any,
+    is_video_name_fn: Any,
+    is_offline_bt_junk_fn: Any,
+    get_size_fn: Any,
+    join_rel_fn: Any,
+    scanned_file_cls: Any,
+    bluray_dirs: frozenset[str],
+    offline_ignore_dirs: frozenset[str],
+) -> StrategyScanResult | None:
+    """v3.3.0 WP-6: 云盘分支真实消费 `dirty_rel_dirs` 定向子树快扫（无法定位 fid 时 Fail-Closed 回退）。"""
+    if not dirty_rel_dirs or needs_full_reconcile(state):
+        return None
+    norm_dirty = {str(d or "").replace("\\", "/").strip("/") for d in dirty_rel_dirs}
+    if "" in norm_dirty:
+        return None
+    unsettled_rels = _unsettled_parent_rels(source, existing)
+    if "" in unsettled_rels:
+        return None
+    target_rels = norm_dirty | unsettled_rels
+    if not target_rels:
+        return None
+
+    known_fid_to_rel: dict[str, str] = dict(state.get("dir_fid_to_rel") or {})
+    known_fid_to_rel[str(root_fid)] = ""
+    rel_to_fid: dict[str, str] = {str(v).strip("/"): str(k) for k, v in known_fid_to_rel.items() if str(k).strip()}
+    norm_source_dir = _norm_posix(source.dir_path)
+
+    hit_targets: dict[str, str] = {}
+    for trel in sorted(target_rels):
+        tfid = rel_to_fid.get(trel)
+        if not tfid and callable(extract_dir_fid_fn):
+            full_target_dir = f"/{trel}" if norm_source_dir == "/" else f"{norm_source_dir}/{trel}"
+            tfid = extract_dir_fid_fn(adapter, full_target_dir)
+        if not tfid:
+            return None  # Fail-Closed：任一脏目录无法定位 fid 时回退常规策略，绝不漏扫
+        hit_targets[str(tfid)] = trel
+        known_fid_to_rel[str(tfid)] = trel
+
+    if bool(source.recursive) and len(hit_targets) > 1:
+        ordered = sorted(hit_targets.items(), key=lambda kv: (len(kv[1]), kv[1]))
+        dedup_hits: dict[str, str] = {}
+        kept: list[str] = []
+        for tfid, trel in ordered:
+            if any(trel == anc or trel.startswith(anc + "/") for anc in kept):
+                continue
+            dedup_hits[tfid] = trel
+            kept.append(trel)
+        hit_targets = dedup_hits
+
+    scanned_files: list[Any] = []
+    seen_file_fids: set[str] = set()
+    total_dirs = 0
+    errors: list[str] = []
+    touched_rels: set[str] = set()
+    updated_fid_map = dict(known_fid_to_rel)
+
+    for target_fid, target_rel in hit_targets.items():
+        sub_files, sub_dirs, sub_errs, _p, _pp, _m, sub_fmap = walk_videos_with_mtime_prune(
+            adapter, target_fid, recursive=bool(source.recursive), exts=exts,
+            exclude_keywords=exclude_keywords, offline_mode=offline_mode,
+            max_dirs=max(1, max_dirs - total_dirs), max_files=max(1, max_files - len(scanned_files)),
+            enable_prune=False, prev_dir_mtimes={}, unsettled_rels=set(),
+            list_children_fn=list_children_fn, is_video_name_fn=is_video_name_fn,
+            is_offline_bt_junk_fn=is_offline_bt_junk_fn, get_size_fn=get_size_fn,
+            join_rel_fn=join_rel_fn, scanned_file_cls=scanned_file_cls,
+            bluray_dirs=bluray_dirs, offline_ignore_dirs=offline_ignore_dirs,
+        )
+        total_dirs += sub_dirs
+        errors.extend(sub_errs)
+        touched_rels.add(target_rel)
+        for sf in sub_files:
+            sf_fid = str(getattr(sf, "fid", "") or "").strip()
+            if sf_fid and sf_fid in seen_file_fids:
+                continue
+            if sf_fid:
+                seen_file_fids.add(sf_fid)
+            sf.rel_path = join_rel_fn(target_rel, sf.rel_path) if target_rel else sf.rel_path
+            sf.parent_rel = join_rel_fn(target_rel, sf.parent_rel) if (target_rel and sf.parent_rel) else (target_rel or sf.parent_rel)
+            scanned_files.append(sf)
+            touched_rels.add(sf.parent_rel)
+        for cfid_k, crel_v in sub_fmap.items():
+            full_crel = join_rel_fn(target_rel, crel_v) if (target_rel and crel_v) else (target_rel or crel_v)
+            updated_fid_map[cfid_k] = full_crel
+            touched_rels.add(full_crel)
+
+    return StrategyScanResult(
+        files=scanned_files,
+        dirs_scanned=total_dirs,
+        errors=errors,
+        strategy_used="dirty_dir_targeted",
+        strategy_detail=f"站内直推定向快扫 {len(hit_targets)} 个变动子目录（{total_dirs} 目录）",
+        pruned_dirs=0,
+        fast_skipped=False,
+        partial=True,
+        scoped_evict_rel_dirs=touched_rels,
+        next_state_patch={"dir_fid_to_rel": updated_fid_map},
+    )
+
+
 def try_scan_aliyun_openapi_shortcut(
     *,
     source: MonitorSource,
     adapter: Any,
     existing: dict[str, MonitorFileRecord],
     state: dict[str, Any],
+    root_fid: str = "",
 ) -> StrategyScanResult | None:
-    """阿里云盘 OpenAPI `openFile/search` 无变更快速短路（v2.50.0 B-05/M-22：加 90s 索引延迟重叠窗与 Fail-Closed 异常捕获）。"""
+    """阿里云盘 OpenAPI `openFile/search` 按 `parent_file_id` 定向查与无变更短路（90s 索引延迟重叠窗）。"""
     if not hasattr(adapter, "search_recent_files"):
         return None
     since_iso = str(state.get("aliyun_last_updated_iso") or "").strip()
@@ -526,7 +644,6 @@ def try_scan_aliyun_openapi_shortcut(
         return None
     if _unsettled_parent_rels(source, existing):
         return None
-    # M-22: 回溯 90s 重叠窗覆盖阿里搜索索引延迟
     query_iso = since_iso
     try:
         dt_parsed = datetime.fromisoformat(since_iso.replace("Z", "+00:00"))
@@ -535,8 +652,12 @@ def try_scan_aliyun_openapi_shortcut(
         query_iso = (dt_parsed - timedelta(seconds=90)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     except ValueError:
         query_iso = since_iso
+    pfid = str(root_fid or "").strip() if not bool(source.recursive) else None
     try:
-        res = adapter.search_recent_files(query_iso, limit=20)
+        try:
+            res = adapter.search_recent_files(query_iso, limit=20, parent_file_id=pfid)
+        except TypeError:
+            res = adapter.search_recent_files(query_iso, limit=20)
     except Exception as exc:
         logger.warning("aliyun openapi search shortcut failed source_id=%s err=%s, falling back", source.id, exc)
         return None
@@ -573,27 +694,50 @@ def try_scan_baidu_fast_listall(
     scanned_file_cls: Any,
     bluray_dirs: frozenset[str],
     offline_ignore_dirs: frozenset[str],
+    state: dict[str, Any] | None = None,
+    existing: dict[str, MonitorFileRecord] | None = None,
+    is_manual_full: bool = False,
 ) -> StrategyScanResult | None:
-    """百度网盘非根目录 `listall` 按时间倒序递归拉取；超上限或异常 Fail-Closed 返回 None 回退 BFS。"""
+    """百度网盘非根目录 `listall` 按时间倒序递归拉取（支持时间水位早停，每 6h 全量对账拉全树）。"""
     if not hasattr(adapter, "list_subtree_listall"):
         return None
     norm_root = _norm_posix(source.dir_path)
     if norm_root == "/":
         return None
+    st_dict = state or {}
+    last_wm = int(st_dict.get("baidu_last_mtime_ts") or 0)
+    unsettled = _unsettled_parent_rels(source, existing or {})
+    stop_wm: int | None = None
+    if last_wm > 0 and not is_manual_full and not needs_full_reconcile(st_dict) and not unsettled:
+        stop_wm = max(0, last_wm - 60)
     try:
-        res = adapter.list_subtree_listall(norm_root, max_pages=30, limit=1000, order="time", desc=1)
+        try:
+            res = adapter.list_subtree_listall(
+                norm_root, max_pages=30, limit=1000, order="time", desc=1, min_mtime_stop=stop_wm
+            )
+        except TypeError:
+            res = adapter.list_subtree_listall(norm_root, max_pages=30, limit=1000, order="time", desc=1)
     except Exception as exc:
         logger.warning("baidu fast_listall monitor scan failed path=%s err=%s, falling back", norm_root, exc)
         return None
     if not isinstance(res, dict) or int(res.get("code", 1)) != 0 or bool(res.get("truncated")):
         return None
 
+    early_stopped = bool(res.get("early_stopped"))
     raw_items = list(((res.get("data") or {}).get("list")) or [])
-    # 先收集 BDMV / VIDEO_TS 原盘目录前缀，确保整棵原盘目录跳过
+    max_seen_mtime = last_wm
     disc_prefixes: set[str] = set()
     dir_count = 1
     for item in raw_items:
-        if not isinstance(item, dict) or not is_dir(item):
+        if not isinstance(item, dict):
+            continue
+        try:
+            mt = int(item.get("updated_at") or item.get("server_mtime") or 0)
+            if mt > max_seen_mtime:
+                max_seen_mtime = mt
+        except (TypeError, ValueError):
+            logger.debug("baidu listall mtime parse skipped for item")
+        if not is_dir(item):
             continue
         dir_count += 1
         raw_path = _norm_posix(str(item.get("path") or item.get("full_path") or item.get("fid") or ""))
@@ -639,27 +783,30 @@ def try_scan_baidu_fast_listall(
             continue
         files.append(
             scanned_file_cls(
-                fid=fid,
-                name=name,
-                rel_path=rel_path,
-                parent_rel=parent_rel,
-                size=size,
-                updated_at=str(get_updated_at(item) or ""),
+                fid=fid, name=name, rel_path=rel_path, parent_rel=parent_rel,
+                size=size, updated_at=str(get_updated_at(item) or ""),
             )
         )
         if len(files) >= max_files:
             errors.append(f"文件数量超过上限 {max_files}，本次扫描提前结束")
             break
 
+    next_wm = max_seen_mtime if max_seen_mtime > 0 else int(time.time())
     return StrategyScanResult(
         files=files,
         dirs_scanned=dir_count,
         errors=errors,
         strategy_used="fast_listall",
-        strategy_detail=f"百度 listall 极速拉取 {len(raw_items)} 条目（命中 {len(files)} 个视频）",
+        strategy_detail=(
+            f"百度 listall 水位早停拉取 {len(raw_items)} 条目（命中 {len(files)} 个视频）"
+            if early_stopped
+            else f"百度 listall 极速拉取 {len(raw_items)} 条目（命中 {len(files)} 个视频）"
+        ),
         pruned_dirs=0,
         fast_skipped=False,
-        partial=False,
+        partial=early_stopped,
+        scoped_evict_rel_dirs=set() if early_stopped else None,
+        next_state_patch={"baidu_last_mtime_ts": next_wm},
     )
 
 

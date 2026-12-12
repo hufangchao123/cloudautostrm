@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import {
   AlertTriangle,
   Check,
@@ -279,25 +281,14 @@ const dialogTitle = computed(() => {
 
 async function copyText(value: string, key: string, label: string) {
   if (!value) return
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      await navigator.clipboard.writeText(value)
-    } else {
-      const textarea = document.createElement('textarea')
-      textarea.value = value
-      textarea.style.position = 'fixed'
-      textarea.style.opacity = '0'
-      document.body.appendChild(textarea)
-      textarea.select()
-      document.execCommand('copy')
-      document.body.removeChild(textarea)
-    }
+  const ok = await copyToClipboard(value)
+  if (ok) {
     copiedKey.value = key
     toast.success(`已复制${label}`)
     setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null
     }, 1800)
-  } catch {
+  } else {
     toast.error('复制失败，请手动选中复制')
   }
 }
@@ -486,47 +477,18 @@ async function handleConfirmDelete() {
     submitting.value = false
   }
 }
-
-function handleOverlayClick() {
-  if (submitting.value) return
-  emit('close')
-}
-
-function handleDialogKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open && !submitting.value) {
-    ev.preventDefault()
-    emit('close')
-  }
-}
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
-      window.addEventListener('keydown', handleDialogKeydown)
-    } else {
-      window.removeEventListener('keydown', handleDialogKeydown)
-    }
-  },
-  { immediate: true },
-)
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleDialogKeydown)
-})
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="fade">
-      <div
-        v-if="props.open"
-        role="dialog"
-        aria-modal="true"
-        class="modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5"
-        @mousedown.self="handleOverlayClick"
-      >
-        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(props.open)"
+      hide-header
+      width="max-w-[600px]"
+      z-class="z-[80]"
+      :close-on-backdrop="false"
+      :close-on-esc="!submitting"
+      @close="emit('close')"
+    >
           <!-- Header -->
           <div class="modal-header relative z-10 flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="flex min-w-0 items-center gap-2.5">
@@ -565,7 +527,7 @@ onBeforeUnmount(() => {
             <!-- 1. Pairing Mode -->
             <template v-if="currentMode === 'pairing'">
               <div class="modal-inset rounded-2xl p-3.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                生成 10 分钟有效的一次性配对串（Base64），供第三方边缘网关调用 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono text-[11px]">POST /api/dl2/edge/register</code> 自动换取永久 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono text-[11px]">node_id</code> 与 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono text-[11px]">node_secret</code>，免手工拷贝密钥。
+                生成 10 分钟有效的一次性配对串（Base64），供第三方边缘网关调用 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono text-[11px]">POST /api/dl2/edge/register</code> 自动换取长期 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono text-[11px]">node_id</code> 与 <code class="rounded bg-[hsl(var(--muted))] px-1 font-mono text-[11px]">node_secret</code>，免手工拷贝密钥。
               </div>
 
               <div class="space-y-2">
@@ -586,7 +548,7 @@ onBeforeUnmount(() => {
                       <span class="pill pill--success">最小权限</span>
                     </div>
                     <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                      仅下发 CDN 直链与 TTL；需 Cookie 的流式盘自动通过 <code class="font-mono">/dl2/</code> 回源，绝不暴露网盘凭据。
+                      仅下发 CDN 直链与缓存有效期；需 Cookie 的流式盘自动通过 <code class="font-mono">/dl2/</code> 回源，绝不暴露网盘凭据。
                     </p>
                   </button>
 
@@ -809,7 +771,7 @@ onBeforeUnmount(() => {
                       <span class="pill pill--success">默认</span>
                     </div>
                     <p class="mt-1 text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
-                      仅返回直链与 TTL，流式网盘统一通过 <code class="font-mono">/dl2/</code> 回源代理。
+                      仅返回直链与缓存有效期，流式网盘统一通过 <code class="font-mono">/dl2/</code> 回源代理。
                     </p>
                   </button>
 
@@ -1114,7 +1076,7 @@ onBeforeUnmount(() => {
               <div class="flex items-start gap-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs leading-relaxed text-rose-700 dark:border-rose-400/35 dark:bg-rose-500/15 dark:text-rose-200">
                 <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0" />
                 <div class="space-y-1">
-                  <div class="font-semibold">确认吊销并永久删除节点「{{ props.node.name }}」？</div>
+                  <div class="font-semibold">确认吊销并彻底删除节点「{{ props.node.name }}」？</div>
                   <p class="text-[11px] opacity-95">
                     删除后该节点的 HMAC 凭据将立即吊销，所有来自 <code class="font-mono">{{ props.node.node_id }}</code> 的解析请求都会返回 401，且主站将停止向其推送缓存失效 Webhook。
                   </p>
@@ -1173,8 +1135,5 @@ onBeforeUnmount(() => {
               </Button>
             </template>
           </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+        </BaseModal>
 </template>

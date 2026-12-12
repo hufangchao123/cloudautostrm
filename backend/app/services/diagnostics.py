@@ -343,8 +343,30 @@ def apply_playback_diagnostic_sync(*, enabled: bool | None = None, clear_logs: b
     }
 
 
-def get_diagnostic_status(db: Session) -> dict[str, Any]:
-    persisted = _read_persisted_enabled(db)
+def get_diagnostic_status(
+    db: Session | None = None,
+    *,
+    persisted_override: bool | None = None,
+    active_overrides_override: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    from app.services.lsdir_engine.profiles import snapshot_active_protocol_overrides
+
+    if persisted_override is not None:
+        persisted = bool(persisted_override)
+        active_overrides = (
+            dict(active_overrides_override)
+            if active_overrides_override is not None
+            else snapshot_active_protocol_overrides(None)
+        )
+    elif db is not None:
+        persisted = _read_persisted_enabled(db)
+        active_overrides = snapshot_active_protocol_overrides(db)
+    else:
+        from app.db.session import session_scope
+
+        with session_scope(auto_commit=False) as short_db:
+            persisted = _read_persisted_enabled(short_db)
+            active_overrides = snapshot_active_protocol_overrides(short_db)
     # 若持久化为开启但运行态尚未挂接（例如单元测试或热重载），自动对齐
     if persisted and not _DIAGNOSTIC_ENABLED:
         _apply_runtime_diagnostic_mode(True)
@@ -375,8 +397,11 @@ def get_diagnostic_status(db: Session) -> dict[str, Any]:
         "outbound_probes": outbound_probe_coordinator.stats(),
         "static_library_probe": _snapshot_static_probe_safe(),
         "drive_runtime": _snapshot_drive_runtime_safe(),
+        "active_overrides": active_overrides,
         "edge_gateway": edge_snap,
         "dl2_playback": dl2_playback,
+        "dataplane": (dl2_playback.get("dataplane") if isinstance(dl2_playback, dict) else {}) or {},
+        "multi_account_offload": _snapshot_multi_account_offload_safe(db),
     }
 
 
@@ -387,17 +412,11 @@ def _snapshot_dl2_playback_safe() -> dict[str, Any]:
 
 
 def _snapshot_edge_gateway_safe(dl2_playback: Any) -> dict[str, Any]:
+    from app.services import core_client
+
     remote_edge = dl2_playback.get("edge_gateway") if isinstance(dl2_playback, dict) else None
-    try:
-        from app.services.edge_gateway import merge_edge_gateway_telemetry, snapshot_edge_gateway_telemetry
-    except ImportError:
-        if isinstance(remote_edge, dict) and remote_edge:
-            return dict(remote_edge)
-        return {"available": False, "state": "absent"}
-    edge_snap = snapshot_edge_gateway_telemetry()
-    if isinstance(dl2_playback, dict) and dl2_playback.get("source") == "playback_process":
-        edge_snap = merge_edge_gateway_telemetry(edge_snap, remote_edge)
-    return edge_snap
+    merge_remote = isinstance(dl2_playback, dict) and dl2_playback.get("source") == "playback_process"
+    return core_client.snapshot_edge_gateway_telemetry_safe(remote_edge, merge_remote=merge_remote)
 
 
 def _snapshot_drive_runtime_safe() -> dict[str, Any]:
@@ -425,6 +444,22 @@ def _snapshot_static_probe_safe() -> dict[str, Any]:
     from app.services.static_library_probe import snapshot_static_library_probe_runtime
 
     return snapshot_static_library_probe_runtime()
+
+
+def _snapshot_multi_account_offload_safe(db: Session | None) -> dict[str, Any]:
+    """v3.1.0: 经 core_client 聚合主/子号分流拓扑与 JIT/分享池脱敏指标（开源壳零直接导入 Core）。"""
+    from app.services import core_client
+
+    try:
+        if db is not None:
+            return core_client.get_multi_account_topology_stats(db)
+        from app.db.session import session_scope
+
+        with session_scope(auto_commit=False) as short_db:
+            return core_client.get_multi_account_topology_stats(short_db)
+    except Exception as exc:
+        logger.debug("snapshot multi_account_offload skipped: %s", exc)
+        return {"available": False, "state": "error", "master_count": 0, "sub_player_count": 0, "total_active_replicas": 0, "total_replica_bytes": 0, "pools": [], "jit": {}, "share_pool": {}}
 
 
 def set_diagnostic_mode(db: Session, *, enabled: bool) -> dict[str, Any]:

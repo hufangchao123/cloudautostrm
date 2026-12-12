@@ -1220,6 +1220,96 @@ def normalize_sidecar_exts(raw: str | None) -> tuple[str, ...]:
     return tuple(exts) or DEFAULT_SIDECAR_EXTS
 
 
+_SIDECAR_LANG_TOKEN_MAP: dict[str, str] = {
+    "chs": "zh-CN",
+    "sc": "zh-CN",
+    "gb": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh-hans": "zh-CN",
+    "zh_cn": "zh-CN",
+    "zh_hans": "zh-CN",
+    "简体": "zh-CN",
+    "简体中文": "zh-CN",
+    "简中": "zh-CN",
+    "简字": "zh-CN",
+    "cht": "zh-TW",
+    "tc": "zh-TW",
+    "big5": "zh-TW",
+    "zh-tw": "zh-TW",
+    "zh-hant": "zh-TW",
+    "zh_tw": "zh-TW",
+    "zh_hant": "zh-TW",
+    "繁体": "zh-TW",
+    "繁体中文": "zh-TW",
+    "繁中": "zh-TW",
+    "繁字": "zh-TW",
+    "zh": "zh",
+    "chi": "zh",
+    "zho": "zh",
+    "中字": "zh",
+    "中文": "zh",
+    "中文字幕": "zh",
+    "eng": "en",
+    "en": "en",
+    "en-us": "en",
+    "en-gb": "en",
+    "英文": "en",
+    "英语": "en",
+    "jpn": "ja",
+    "ja": "ja",
+    "jp": "ja",
+    "日文": "ja",
+    "日语": "ja",
+    "kor": "ko",
+    "ko": "ko",
+    "韩文": "ko",
+    "韩语": "ko",
+    "中英": "zh.en",
+    "中英双字": "zh.en",
+    "中英字幕": "zh.en",
+    "简英": "zh-CN.en",
+    "简英双字": "zh-CN.en",
+    "繁英": "zh-TW.en",
+    "繁英双字": "zh-TW.en",
+    "简日": "zh-CN.ja",
+    "繁日": "zh-TW.ja",
+    "双语": "bilingual",
+    "forced": "forced",
+    "default": "default",
+    "sdh": "sdh",
+    "hi": "sdh",
+    "cc": "cc",
+    "特效": "effects",
+}
+
+
+def _normalize_sidecar_lang_suffix(raw_suffix: str) -> str | None:
+    """将复杂字幕尾标（如 `[CHS]`、`【中英双字】`、`TC&EN`、`zh-cn forced`）规范化为防碰撞语言段。"""
+    cleaned = str(raw_suffix or "").strip()
+    if not cleaned:
+        return None
+    # 解包外层成对括号（支持多段括号如 `[CHS][ENG]` 或 `(zh-Hans)`）
+    unwrapped = re.sub(r"[\[\]【】()（）]+", ".", cleaned)
+    # 拆分为独立语言/标志段（保留 &/+ 分隔的双语结构，绝不坍缩 TC&EN 与 TC 重名）
+    raw_parts = [p.strip() for p in re.split(r"[\s._,+&＆/]+", unwrapped) if p.strip()]
+    if not raw_parts:
+        return None
+    norm_parts: list[str] = []
+    for part in raw_parts:
+        low = part.lower()
+        mapped = _SIDECAR_LANG_TOKEN_MAP.get(low)
+        if mapped is None:
+            # 容许标准 BCP-47 短码如 `zh-hk` / `pt-br` / `fr` / `de` / `es`
+            if re.fullmatch(r"(?:fr|de|es|ru|it|pt|vi|th|ar|id|ms|zh-hk|zh-sg|pt-br|es-419)", low):
+                mapped = low
+            else:
+                return None
+        for seg in mapped.split("."):
+            if seg and seg not in norm_parts:
+                norm_parts.append(seg)
+    return ".".join(norm_parts) if norm_parts else None
+
+
 def match_sidecar_target_name(
     video_origin_name: str,
     video_target_name: str,
@@ -1229,9 +1319,7 @@ def match_sidecar_target_name(
 ) -> str | None:
     """判断 candidate_name 是否是 video_origin_name 的伴随文件；命中则返回对应的新文件名。
 
-    支持：
-    - 同 stem：`Movie.2024.srt` → `Movie (2024).srt`
-    - 带语言/版本后缀：`Movie.2024.zh-hans.ass` → `Movie (2024).zh-hans.ass`
+    支持同 stem、点号/横线/下划线/空格/括号语言标签及复合双语防重名，严防 `S01E01` 误吞 `S01E010`。
     """
     cand = str(candidate_name or "").strip()
     if not cand or cand == video_origin_name:
@@ -1248,18 +1336,32 @@ def match_sidecar_target_name(
     cand_stem, cand_ext = os.path.splitext(cand)
     if cand_stem.lower() == origin_stem.lower():
         return f"{target_stem}{cand_ext}"
-    if cand_stem.lower().startswith(origin_stem.lower() + "."):
-        suffix = cand_stem[len(origin_stem):]  # 保留原始大小写的 .zh-Hans/.chs&eng/.forced/.default 等语言后缀
-        return f"{target_stem}{suffix}{cand_ext}"
-    for sep in ("_", "-"):
-        if cand_stem.lower().startswith(origin_stem.lower() + sep):
-            raw_sfx = cand_stem[len(origin_stem) + 1:].strip()
-            if raw_sfx and re.match(
-                r"^(?:chs|cht|zh|eng|en|jpn|ja|kor|ko|sc|tc|forced|default|sdh|简体|繁体|中英|双语)",
-                raw_sfx,
-                re.I,
-            ):
-                return f"{target_stem}.{raw_sfx}{cand_ext}"
+    if not cand_stem.lower().startswith(origin_stem.lower()):
+        return None
+
+    remainder = cand_stem[len(origin_stem):]
+    if not remainder:
+        return f"{target_stem}{cand_ext}"
+    # 严格防串集边界：origin_stem 后紧跟数字或字母（如 Show.S01E01.mkv vs Show.S01E010.ass）一律拒绝
+    first_ch = remainder[0]
+    if first_ch.isalnum():
+        return None
+
+    if first_ch == ".":
+        raw_after = remainder[1:].strip()
+        if not raw_after:
+            return None
+        # 若为复合/双语/括号语言标签，走防碰撞规范化；否则兼容既有 `.zh-Hans` / `.forced` 原样保留
+        norm_tag = _normalize_sidecar_lang_suffix(raw_after)
+        if norm_tag is not None:
+            return f"{target_stem}.{norm_tag}{cand_ext}"
+        return f"{target_stem}{remainder}{cand_ext}"
+
+    if first_ch in ("_", "-", " ", "[", "【", "(", "（"):
+        raw_after = remainder[1:].strip() if first_ch in ("_", "-", " ") else remainder.strip()
+        norm_tag = _normalize_sidecar_lang_suffix(raw_after)
+        if norm_tag:
+            return f"{target_stem}.{norm_tag}{cand_ext}"
     return None
 
 

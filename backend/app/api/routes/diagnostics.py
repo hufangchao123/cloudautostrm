@@ -11,7 +11,13 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_scoped,
+    require_permissions,
+    require_permissions_scoped,
+)
 from app.core.net_safety import get_client_ip
 from app.core.permissions import AUDIT_READ, USER_WRITE
 from app.db.session import get_db
@@ -25,12 +31,33 @@ class DiagnosticModeIn(BaseModel):
     enabled: bool
 
 
-@router.get("/status", dependencies=[Depends(require_permissions(AUDIT_READ))])
+@router.get("/status", dependencies=[Depends(require_permissions_scoped(AUDIT_READ))])
 def get_diagnostics_status(
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    request: Request,
+    current: CurrentUser = Depends(get_current_user_scoped),
 ) -> dict[str, Any]:
-    return service.get_diagnostic_status(db)
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    db_override = overrides.get(get_db)
+    if callable(db_override):
+        from app.services.lsdir_engine.profiles import snapshot_active_protocol_overrides
+
+        raw = db_override()
+        if hasattr(raw, "__next__"):
+            override_db = next(raw)
+            try:
+                persisted = service._read_persisted_enabled(override_db)
+                active_overrides = snapshot_active_protocol_overrides(override_db)
+            finally:
+                raw.close()
+        else:
+            persisted = service._read_persisted_enabled(raw)
+            active_overrides = snapshot_active_protocol_overrides(raw)
+        return service.get_diagnostic_status(
+            db=None,
+            persisted_override=persisted,
+            active_overrides_override=active_overrides,
+        )
+    return service.get_diagnostic_status(db=None)
 
 
 @router.put("/mode", dependencies=[Depends(require_permissions(USER_WRITE))])

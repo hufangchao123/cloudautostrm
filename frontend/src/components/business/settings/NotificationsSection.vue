@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed, watch, onMounted, reactive } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -57,6 +59,7 @@ const testMutation = useTestNotificationMutation()
 // ─── Local State ───────────────────────────────────────────────────
 const configData = ref<Record<string, any>>({})
 const editingChannel = ref<string | null>(null)
+const editingChannelEnableOnSave = ref(true)
 const testingChannel = ref<string | null>(null)
 const revealedFields = ref<Record<string, boolean>>({})
 const notifyTemplates = ref<NotifyTemplatesConfig | null>(null)
@@ -115,7 +118,7 @@ const wecomCallbackStatusLabel = computed(() => {
   return map[st] || { text: st || '未知状态', cls: 'text-[hsl(var(--muted-foreground))]' }
 })
 
-function addUserToWecomWhitelist(userId: string) {
+async function addUserToWecomWhitelist(userId: string) {
   const clean = String(userId || '').trim()
   if (!clean) return
   const existing = wecomAgentForm.allowed_users_text
@@ -126,7 +129,10 @@ function addUserToWecomWhitelist(userId: string) {
     existing.push(clean)
   }
   wecomAgentForm.allowed_users_text = existing.join(', ')
-  toast.success(`已将 ${clean} 加入白名单输入框，请点底部「保存全部配置」生效`)
+  const ok = await handleSaveWecomUnified({ keepOpen: true, silentSuccessToast: true })
+  if (ok) {
+    toast.success(`已将 ${clean} 加入白名单并自动保存生效`)
+  }
 }
 
 async function loadWecomAgentConfig() {
@@ -134,7 +140,11 @@ async function loadWecomAgentConfig() {
   try {
     const d = await fetchWecomAgentConfig()
     wecomAgentData.value = d
-    wecomAgentForm.notify_enabled = isChannelEnabled('wecom_app')
+    const hasSavedWecom = Boolean(
+      hasValue(configData.value.QYWX_AM) || (d && d.corp_id && d.agent_id && d.has_corp_secret),
+    )
+    // 首次未配置时弹窗内默认勾选启用单向推送，避免保存后忘记开启
+    wecomAgentForm.notify_enabled = hasSavedWecom ? isChannelEnabled('wecom_app') : true
     wecomAgentForm.enabled = Boolean(d.enabled)
     wecomAgentForm.corp_id = d.corp_id || ''
     wecomAgentForm.agent_id = d.agent_id || ''
@@ -155,17 +165,28 @@ async function loadWecomAgentConfig() {
 
 async function copyWecomCallbackUrl(mode: 'full' | 'path') {
   const text = mode === 'path' ? wecomCallbackPath.value : wecomCallbackExampleUrl.value
-  try {
-    await navigator.clipboard.writeText(text)
+  const ok = await copyToClipboard(text)
+  if (ok) {
     toast.success(mode === 'path' ? `已复制回调路径：${text}` : `已复制回调地址：${text}`)
-  } catch {
+  } else {
     toast.error('复制失败，请手动选中复制')
   }
 }
 
-async function handleSaveWecomUnified() {
+async function handleSaveWecomUnified(options?: { keepOpen?: boolean; silentSuccessToast?: boolean }): Promise<boolean> {
   wecomAgentSaving.value = true
   try {
+    const hasCompleteCreds = Boolean(
+      wecomAgentForm.corp_id.trim() &&
+      wecomAgentForm.agent_id.trim() &&
+      (wecomAgentForm.corp_secret.trim() || wecomAgentData.value?.has_corp_secret),
+    )
+    const wasConfigured = Boolean(
+      hasValue(configData.value.QYWX_AM) ||
+      (wecomAgentData.value && wecomAgentData.value.corp_id && wecomAgentData.value.agent_id && wecomAgentData.value.has_corp_secret),
+    )
+    const effectiveNotifyEnabled = !wasConfigured && hasCompleteCreds ? true : wecomAgentForm.notify_enabled
+    wecomAgentForm.notify_enabled = effectiveNotifyEnabled
     const payload: Parameters<typeof updateWecomAgentConfig>[0] = {
       enabled: wecomAgentForm.enabled,
       corp_id: wecomAgentForm.corp_id.trim(),
@@ -176,7 +197,7 @@ async function handleSaveWecomUnified() {
       default_touser: wecomAgentForm.default_touser.trim(),
       auto_save_links: wecomAgentForm.auto_save_links,
       sync_notify: true,
-      notify_enabled: wecomAgentForm.notify_enabled,
+      notify_enabled: effectiveNotifyEnabled,
     }
     if (wecomAgentForm.corp_secret.trim()) payload.corp_secret = wecomAgentForm.corp_secret.trim()
     if (wecomAgentForm.token.trim()) payload.token = wecomAgentForm.token.trim()
@@ -187,17 +208,29 @@ async function handleSaveWecomUnified() {
     wecomAgentForm.token = ''
     wecomAgentForm.encoding_aes_key = ''
     await refetchNotif()
-    if (wecomWhitelistEmptyWarn.value) {
-      toast.info('已保存，但双向 AI 白名单为空且未允许全员，发消息会被拦截')
-    } else {
-      toast.success('企业微信应用配置已保存（推送与双向 AI 已同步）')
+    if (!options?.silentSuccessToast) {
+      if (wecomWhitelistEmptyWarn.value) {
+        toast.info('已保存，但双向 AI 白名单为空且未允许全员，发消息会被拦截')
+      } else {
+        toast.success('企业微信应用配置已保存（推送与双向 AI 已同步）')
+      }
     }
-    closeChannelEditor()
+    if (!options?.keepOpen) {
+      closeChannelEditor()
+    }
+    return true
   } catch (e: any) {
     toast.error(e?.response?.data?.message || '保存企业微信应用配置失败')
+    return false
   } finally {
     wecomAgentSaving.value = false
   }
+}
+
+async function handleSaveAndTestWecomUnified() {
+  const ok = await handleSaveWecomUnified({ keepOpen: true, silentSuccessToast: true })
+  if (!ok) return
+  await handleTestWecomAgent()
 }
 
 async function handleTestWecomAgent() {
@@ -580,6 +613,9 @@ function toggleChannel(channelId: string) {
 function openChannelEditor(channelId: string) {
   revealedFields.value = {}
   editingChannel.value = channelId
+  const def = channels.find((c) => c.id === channelId)
+  // 首次配置弹窗内默认开启，已配置过的沿用当前开关状态
+  editingChannelEnableOnSave.value = def && !isChannelConfigured(def) ? true : isChannelEnabled(channelId)
   if (channelId === 'wecom_app') {
     void loadWecomAgentConfig()
     void loadWecomMenu()
@@ -636,9 +672,33 @@ async function saveConfig(): Promise<boolean> {
   }
 }
 
+function applyEditingChannelEnableState() {
+  const def = editingChannelDef.value
+  if (!def || def.id === 'wecom_app') return
+  const map = { ...(configData.value.__channel_enabled || {}) }
+  if (isChannelConfigured(def)) {
+    map[def.id] = Boolean(editingChannelEnableOnSave.value)
+  }
+  configData.value = { ...configData.value, __channel_enabled: map }
+}
+
 async function saveChannelEditor() {
+  applyEditingChannelEnableState()
   const ok = await saveConfig()
   if (ok) closeChannelEditor()
+}
+
+async function saveAndTestChannelEditor() {
+  const def = editingChannelDef.value
+  if (!def) return
+  if (!isChannelConfigured(def)) {
+    toast.error('请先填写完整必填凭据后再测试发送')
+    return
+  }
+  applyEditingChannelEnableState()
+  const ok = await saveConfig()
+  if (!ok) return
+  await testChannel(def.id)
 }
 
 async function testChannel(channelId: string) {
@@ -646,7 +706,7 @@ async function testChannel(channelId: string) {
   try {
     const result = await testMutation.mutateAsync({
       title: '测试通知',
-      content: '这是一条来自 CloudSaver 的测试消息。',
+      content: '这是一条来自 cloudautostrm 的测试消息。',
       channels: [channelId],
     })
     const channelResult = result.results.find((r) => r.channel === channelId)
@@ -929,19 +989,14 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
     </template>
 
     <!-- Channel Config Modal（企业微信应用为收发合一统一面板，其它渠道通用字段渲染） -->
-    <Teleport to="body">
-      <Transition name="fade">
-        <div
-          v-if="editingChannelDef"
-          role="dialog"
-          aria-modal="true"
-          class="fixed inset-0 z-[88] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-          @click.self="closeChannelEditor"
-        >
-          <div
-            class="modal-surface flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
-            :class="editingChannelDef.id === 'wecom_app' ? 'max-w-2xl' : 'max-w-lg'"
-          >
+    <BaseModal
+      :open="Boolean(editingChannelDef)"
+      hide-header
+      :width="editingChannelDef?.id === 'wecom_app' ? 'max-w-2xl' : 'max-w-lg'"
+      z-class="z-[88]"
+      @close="closeChannelEditor"
+    >
+      <template v-if="editingChannelDef">
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div class="flex items-center gap-2.5">
@@ -1099,9 +1154,10 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
                       size="sm"
                       variant="outline"
                       class="h-6 px-2 text-[11px]"
+                      :disabled="wecomAgentSaving"
                       @click="addUserToWecomWhitelist(wecomAgentData.last_callback.from_user)"
                     >
-                      一键将 {{ wecomAgentData.last_callback.from_user }} 加入白名单
+                      + 加入白名单并自动保存（{{ wecomAgentData.last_callback.from_user }}）
                     </Button>
                   </template>
                   <p v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">
@@ -1259,6 +1315,13 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
                   <Eye v-else class="h-4 w-4" />
                 </button>
               </div>
+                <p v-if="field.placeholder && field.type === 'switch'" class="text-[11px] text-[hsl(var(--muted-foreground))]">{{ field.placeholder }}</p>
+            </div>
+            <div class="rounded-lg border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2.5">
+              <label class="inline-flex items-center gap-2 text-xs font-medium text-[hsl(var(--foreground))] cursor-pointer">
+                <input v-model="editingChannelEnableOnSave" type="checkbox" class="rounded accent-[hsl(var(--primary))]" />
+                <span>保存后自动启用「{{ editingChannelDef.title }}」推送渠道</span>
+              </label>
             </div>
           </div>
 
@@ -1268,21 +1331,31 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
               v-if="editingChannelDef.id === 'wecom_app'"
               size="sm"
               variant="outline"
-              :disabled="!canWriteTask || wecomAgentTesting"
-              @click="handleTestWecomAgent"
+              :disabled="!canWriteTask || wecomAgentSaving || wecomAgentTesting"
+              @click="handleSaveAndTestWecomUnified"
             >
-              <Loader2 v-if="wecomAgentTesting" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              <Loader2 v-if="wecomAgentSaving || wecomAgentTesting" class="mr-1 h-3.5 w-3.5 animate-spin" />
               <Send v-else class="mr-1 h-3.5 w-3.5" />
-              测试发送
+              保存并发送测试
             </Button>
-            <div v-else />
+            <Button
+              v-else
+              size="sm"
+              variant="outline"
+              :disabled="!canWriteNotify || updateMutation.isPending.value || testingChannel === editingChannelDef.id || !isChannelConfigured(editingChannelDef)"
+              @click="saveAndTestChannelEditor"
+            >
+              <Loader2 v-if="testingChannel === editingChannelDef.id" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              <Send v-else class="mr-1 h-3.5 w-3.5" />
+              保存并发送测试
+            </Button>
             <div class="flex items-center gap-2">
               <Button variant="outline" size="sm" @click="closeChannelEditor">取消</Button>
               <Button
                 v-if="editingChannelDef.id === 'wecom_app'"
                 size="sm"
                 :disabled="!canWriteTask || wecomAgentSaving"
-                @click="handleSaveWecomUnified"
+                @click="handleSaveWecomUnified()"
               >
                 <Loader2 v-if="wecomAgentSaving" class="mr-1 h-3.5 w-3.5 animate-spin" />
                 <Check v-else class="mr-1 h-3.5 w-3.5" />
@@ -1295,10 +1368,8 @@ const activeSubTab = ref<'channels' | 'templates'>('channels')
               </Button>
             </div>
           </div>
-        </div>
-      </div>
-      </Transition>
-    </Teleport>
+      </template>
+    </BaseModal>
 
     <template v-if="props.mode !== 'channels' && activeSubTab === 'templates'">
     <!-- F-042 通知事件矩阵、模板与静默聚合 -->

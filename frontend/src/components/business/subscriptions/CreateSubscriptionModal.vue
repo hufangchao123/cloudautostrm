@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { BarChart3, Flame, FolderOpen, Loader2, Magnet, Plus, Radio, Rss, X } from 'lucide-vue-next'
 import { http } from '@/api/http'
 import { createDoubanSub, pullMoviePilotSubs } from '@/api/extensionsHub'
@@ -68,7 +69,7 @@ const doubanForm = reactive({
   sub_category: '',
   top_n: 20,
   min_rating: 0,
-  auto_create_task: false,
+  auto_create_task: true,
 })
 
 const keywordForm = reactive({
@@ -77,7 +78,7 @@ const keywordForm = reactive({
   excludeText: '',
   qualityText: '4K,2160p',
   drive_type: '',
-  auto_create_task: false,
+  auto_create_task: true,
 })
 
 const rssForm = reactive({
@@ -85,7 +86,7 @@ const rssForm = reactive({
   feed_url: '',
   include_regex: '',
   exclude_regex: '',
-  auto_create_task: false,
+  auto_create_task: true,
 })
 
 const tmdbForm = reactive({
@@ -95,7 +96,7 @@ const tmdbForm = reactive({
   target_id: '',
   min_vote: 7.5,
   top_n: 10,
-  auto_create_task: false,
+  auto_create_task: true,
 })
 
 const magnetForm = reactive({
@@ -278,11 +279,17 @@ async function handleSubmit() {
         toast.error(`请填写 ${tmdbForm.kind === 'list' ? 'List ID' : 'Person ID'}`)
         return
       }
+      const tmdbParams: Record<string, any> = {}
+      if (tmdbForm.kind === 'list') {
+        tmdbParams.list_id = tmdbForm.target_id.trim()
+      } else if (tmdbForm.kind === 'person') {
+        tmdbParams.person_id = Number(tmdbForm.target_id.trim()) || tmdbForm.target_id.trim()
+      }
       await createTmdbSub({
         name: tmdbForm.name.trim(),
         kind: tmdbForm.kind,
         media_type: tmdbForm.media_type,
-        target_id: tmdbForm.target_id.trim() || undefined,
+        params: tmdbParams,
         min_vote: tmdbForm.min_vote,
         top_n: tmdbForm.top_n,
         auto_create_task: tmdbForm.auto_create_task,
@@ -339,25 +346,16 @@ async function handleSubmit() {
   }
 }
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open && !dirPicker.open) {
-    emit('close')
-  }
-}
-
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      window.addEventListener('keydown', handleKeydown)
       if (props.initialSource && props.initialSource !== 'all') {
         selectedSource.value = props.initialSource
       }
       if (selectedSource.value === 'magnet') {
         void ensureMagnetMeta()
       }
-    } else {
-      window.removeEventListener('keydown', handleKeydown)
     }
   },
   { immediate: true },
@@ -368,23 +366,17 @@ watch(selectedSource, (next) => {
     void ensureMagnetMeta()
   }
 })
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown)
-})
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-      role="dialog"
-      aria-modal="true"
-      aria-label="新建订阅"
-      @click.self="emit('close')"
-    >
-      <div class="modal-surface flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+  <BaseModal
+    :open="open"
+    hide-header
+    width="max-w-2xl"
+    z-class="z-50"
+    aria-label="新建订阅"
+    @close="emit('close')"
+  >
         <!-- 顶栏 -->
         <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
           <div class="flex min-w-0 items-center gap-3">
@@ -664,10 +656,9 @@ onBeforeUnmount(() => {
             {{ selectedSource === 'moviepilot' ? '立即拉取订阅' : '创建订阅' }}
           </Button>
         </div>
-      </div>
-    </div>
+  </BaseModal>
 
-    <Cloud115DirPickerDialog
+  <Cloud115DirPickerDialog
       :open="dirPicker.open"
       :account-id="dirPicker.accountId"
       :account-name="dirPicker.accountName"
@@ -676,5 +667,4 @@ onBeforeUnmount(() => {
       @update:open="(v: boolean) => { dirPicker.open = v }"
       @select="(p: string) => { magnetForm.savepath = p }"
     />
-  </Teleport>
 </template>

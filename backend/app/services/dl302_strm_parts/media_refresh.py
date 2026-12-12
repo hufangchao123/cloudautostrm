@@ -39,6 +39,11 @@ def shutdown_media_refresh_executor(*, wait: bool = False) -> None:
     _MEDIA_REFRESH_SHUTDOWN.set()
 
 
+def reset_media_refresh_shutdown() -> None:
+    """复位媒体库局部刷新停机哨兵（供应用重启及跨测试隔离使用）。"""
+    _MEDIA_REFRESH_SHUTDOWN.clear()
+
+
 def _norm_posix(path: str) -> str:
     raw = str(path or "").replace("\\", "/").strip()
     if not raw:

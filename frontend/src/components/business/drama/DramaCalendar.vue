@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed, reactive, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQueryClient } from '@tanstack/vue-query'
@@ -916,13 +917,15 @@ const totalShows = computed(() => schedules.value.length)
     </div>
 
     <!-- Quick-Action Popover Modal for Clicked Calendar Show -->
-    <Teleport to="body">
-      <div
-        v-if="activeEntry"
-        class="fixed inset-0 z-[120] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="closeEntry"
-      >
-        <div class="modal-surface w-full max-w-[420px] rounded-[24px] p-5 sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(activeEntry)"
+      hide-header
+      width="max-w-[420px]"
+      z-class="z-[120]"
+      content-class="p-5"
+      @close="closeEntry"
+    >
+      <template v-if="activeEntry">
           <div class="flex items-start gap-3.5">
             <div class="relative h-[86px] w-[60px] shrink-0 overflow-hidden rounded-[10px] bg-[hsl(var(--muted))] shadow-sm">
               <img
@@ -1035,9 +1038,8 @@ const totalShows = computed(() => schedules.value.length)
               {{ runningActiveTask ? '执行中...' : '立即执行一次' }}
             </button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </template>
+    </BaseModal>
   </section>
 </template>
 

@@ -46,16 +46,12 @@ from app.services.dl302_strm import (
 )
 from app.services.dl302_strm_parts.delete_sync import apply_instant_cloud_delete_strm_sync
 from app.services.drive_account_lsdir_cache import _escape_like, _normalize_parent_path
+from app.services.media_parser.types import VIDEO_EXTS as _CANONICAL_VIDEO_EXTS
 from app.services.organize_records import invalidate_lsdir_cache_for_paths
 
 logger = logging.getLogger(__name__)
 
-_VIDEO_EXTS: frozenset[str] = frozenset(
-    {
-        ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
-        ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v", ".strm",
-    }
-)
+_VIDEO_EXTS: frozenset[str] = _CANONICAL_VIDEO_EXTS | frozenset({".strm"})
 # 只扫描真实云盘媒体文件（不含 .strm）
 _CLOUD_MEDIA_EXTS: frozenset[str] = _VIDEO_EXTS - {".strm"}
 _DISC_INTERNAL_SEGMENTS: frozenset[str] = frozenset({"bdmv", "video_ts", "certificate"})

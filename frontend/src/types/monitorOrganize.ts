@@ -57,19 +57,19 @@ export type MonitorModeOptionMeta = {
   plainHint: string
 }
 
-/** v2.48.2: 全站统一的监控策略大白话说明（含适用网盘，供新建/编辑弹窗共用） */
+/** v2.48.2 / v3.3.0 WP-6: 全站统一的监控策略大白话说明（含全部 7 枚举兼容回显） */
 export const MONITOR_MODE_META: MonitorModeOptionMeta[] = [
   {
     value: 'auto',
-    label: '自动按网盘择优（推荐 · 省心首选）',
+    label: '智能增量（推荐）',
     suitable: '全部网盘 & 本地目录',
-    plainHint: '自动按当前选的网盘匹配最快、最防风控的监控方式，一般直接选这个就行。',
+    plainHint: '自动按当前网盘匹配最快、最省接口的增量监控策略（含站内直推定向快扫与 6 小时防漏对账）。',
   },
   {
     value: 'life_event',
     label: '115 生活事件（仅 115 普通目录）',
     suitable: '仅 115 网盘普通上传/转存目录（需开启「最近操作」）',
-    plainHint: '只查 115「最近操作」动态，无变动时 0 次翻目录。注意：115 离线下载不会生成生活事件，监控 /云下载 或离线目录请选「自动」或「倒序轮询」。',
+    plainHint: '只查 115「最近操作」动态，无变动时 0 次翻目录。注意：115 离线下载不会生成生活事件，含离线的目录请勾选「此目录含 115 离线下载」。',
   },
   {
     value: 'local_watch',
@@ -87,21 +87,26 @@ export const MONITOR_MODE_META: MonitorModeOptionMeta[] = [
     value: 'fast_listall',
     label: '百度极速整树拉取（仅百度非根目录）',
     suitable: '仅百度网盘（非根目录）',
-    plainHint: '用百度专属 listall 接口按时间倒序一次拉完整棵子目录，不用一层层翻文件夹。',
+    plainHint: '用百度专属 listall 接口按时间水位增量拉取子目录，无需层层翻文件夹。',
   },
   {
     value: 'recent_poll',
-    label: '倒序轮询 + 站内直推（夸克 / UC / 123 / 迅雷 / 光鸭 / 115 离线）',
+    label: '站内直推 + 定时兜底（夸克 / UC / 123 / 迅雷 / 光鸭 / 115 离线）',
     suitable: '夸克 / UC / 123 / 迅雷 / 光鸭 / 115 离线目录',
-    plainHint: '本系统转存/离线完会自动直推即时扫描，平时按轮询周期轻扫目录兜底外部上传与 115 离线落盘文件。',
+    plainHint: '本系统转存/离线完会自动直推定向快扫，平时按轮询周期轻扫目录兜底外部上传与 115 离线落盘文件。',
   },
   {
     value: 'full_poll',
-    label: '标准全树轮询（全网盘通用兼容兜底）',
+    label: '标准全树轮询（兼容排查）',
     suitable: '所有网盘 & 本地目录通用',
-    plainHint: '每次定时老老实实把全部子目录全翻一遍；最稳不漏文件但请求最多，仅异常排查兜底使用。',
+    plainHint: '每次定时把全部子目录完整扫描一遍；最稳不漏文件但请求最多，仅异常排查兜底使用。',
   },
 ]
+
+/** v3.3.0 WP-6: 极简 2 项下拉选项（兼容存量 7 枚举回显） */
+export const MONITOR_MODE_SIMPLE_OPTIONS: MonitorModeOptionMeta[] = MONITOR_MODE_META.filter(
+  (m) => m.value === 'auto' || m.value === 'full_poll',
+)
 
 export function isCloud115OfflineDir(dirPath?: string | null): boolean {
   const norm = '/' + String(dirPath || '').trim().replace(/^\/+|\/+$/g, '')
@@ -775,6 +780,21 @@ export type AIModelsFetchResult = {
 
 export type GlobalIdentifyWordRuleType = 'ignore' | 'replace' | 'regex_replace' | 'tmdb_bind' | 'ep_offset'
 
+export type TmdbEpisodeGroupItem = {
+  id: string
+  name: string
+  type: number
+  episode_count: number
+  group_count: number
+  description?: string
+}
+
+export type TmdbEpisodeGroupsOut = {
+  tmdb_id: number
+  configured?: boolean
+  groups: TmdbEpisodeGroupItem[]
+}
+
 export type GlobalIdentifyWordRule = {
   id: string
   enabled: boolean
@@ -784,6 +804,7 @@ export type GlobalIdentifyWordRule = {
   tmdb_id: number | null
   media_type: 'auto' | 'tv' | 'movie'
   season: number | null
+  episode_group_id?: string | null
   episode_offset: number
   note: string
 }

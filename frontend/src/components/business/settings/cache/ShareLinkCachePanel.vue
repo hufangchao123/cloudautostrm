@@ -239,7 +239,7 @@ onMounted(() => {
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">🔗 分享链接缓存</h3>
-        <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">分享预览批量缓存与永久异常 shareurl 管理。</p>
+        <p class="mt-0.5 text-sm text-[hsl(var(--muted-foreground))]">分享预览批量缓存与长期异常分享链接管理。</p>
       </div>
       <Button
         variant="outline"
@@ -256,7 +256,7 @@ onMounted(() => {
     <div class="flex">
       <div class="inline-flex gap-1 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/40 p-1">
         <button
-          v-for="tab in [{ key: 'cache', label: '预览缓存' }, { key: 'invalid', label: '永久异常' }]"
+          v-for="tab in [{ key: 'cache', label: '预览缓存' }, { key: 'invalid', label: '长期异常' }]"
           :key="tab.key"
           class="rounded-lg px-3.5 py-1.5 text-sm font-medium transition-all"
           :class="activeTab === tab.key
@@ -363,7 +363,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- ========== 永久异常 ========== -->
+    <!-- ========== 长期异常 ========== -->
     <div v-show="activeTab === 'invalid'" class="space-y-4">
       <p class="text-xs text-[hsl(var(--muted-foreground))]">
         记录已被网盘明确判定失效、封禁或取消分享的链接，避免自动搜源与预览反复撞死链；若误判可单条删除或点右侧「清空全部」恢复探测。

@@ -82,6 +82,11 @@ export type DriveAccountLsdirCacheStatus = {
   last_error?: string | null
 }
 
+export type DriveAccountRole = 'standalone' | 'master' | 'sub_player'
+export type MasterPlaybackPolicy = 'master_fallback_only' | 'master_storage_only' | 'master_active'
+export type OffloadMode = 'auto' | 'post_ingest_mirror' | 'jit' | 'mirror_only'
+export type Cloud189StorageSpace = 'personal' | 'family'
+
 export type DriveAccountItem = {
   id: number
   name: string
@@ -127,6 +132,13 @@ export type DriveAccountItem = {
   dl2_cooldown_remaining_s?: number
   dl2_daily_redirects?: number
   dl2_quota_exhausted?: boolean
+  account_role?: DriveAccountRole
+  master_account_id?: number | null
+  master_playback_policy?: MasterPlaybackPolicy
+  offload_mode?: OffloadMode
+  replica_cache_dir?: string
+  replica_quota_gb?: number
+  storage_space?: Cloud189StorageSpace
   created_at: string
   updated_at: string
 }
@@ -157,6 +169,13 @@ export type DriveAccountBatchActionPayload = {
   proxy_url?: string | null
   clear_proxy?: boolean
   force_delete?: boolean
+  account_role?: DriveAccountRole | null
+  master_account_id?: number | null
+  master_playback_policy?: MasterPlaybackPolicy | null
+  offload_mode?: OffloadMode | null
+  replica_cache_dir?: string | null
+  replica_quota_gb?: number | null
+  storage_space?: Cloud189StorageSpace | null
 }
 
 export type DriveAccountBatchImportItem = {

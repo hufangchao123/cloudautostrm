@@ -6,7 +6,6 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Request
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
@@ -49,7 +48,7 @@ def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, 
 
 @router.get("/douban", response_model=list[DoubanSubOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_douban_subs(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
-    rows = db.scalars(select(DoubanSubscription).order_by(DoubanSubscription.id.desc())).all()
+    rows = sub_service.list_douban_subscriptions(db)
     return [DoubanSubOut.model_validate(r) for r in rows]
 
 
@@ -125,11 +124,7 @@ def list_douban_sub_items(sub_id: int, db: Session = Depends(get_db), current: C
     row = db.get(DoubanSubscription, sub_id)
     if row is None:
         raise not_found("DOUBAN_SUB_NOT_FOUND", "豆瓣订阅不存在")
-    items = db.scalars(
-        select(DoubanSubscriptionItem)
-        .where(DoubanSubscriptionItem.subscription_id == sub_id)
-        .order_by(DoubanSubscriptionItem.id.desc())
-    ).all()
+    items = sub_service.list_douban_subscription_items(db, sub_id)
     return [DoubanSubItemOut.model_validate(it) for it in items]
 
 
@@ -174,10 +169,7 @@ def sync_due_douban_subs(
 
 @router.get("/moviepilot", response_model=list[MoviePilotSubOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_mp_subs(state: str | None = None, db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
-    stmt = select(MoviePilotSubscription)
-    if state and state.strip():
-        stmt = stmt.where(MoviePilotSubscription.state == state.strip())
-    rows = db.scalars(stmt.order_by(MoviePilotSubscription.id.desc())).all()
+    rows = sub_service.list_moviepilot_subscriptions(db, state=state)
     return [MoviePilotSubOut.model_validate(r) for r in rows]
 
 

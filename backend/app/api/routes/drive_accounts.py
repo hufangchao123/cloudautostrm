@@ -89,7 +89,6 @@ from app.services.dl302_settings import (
     extract_dl302_static_cache_base_path,
 )
 from app.services.drive_account_signin_jobs import get_drive_account_signin_job, submit_drive_account_signin_job
-from app.thirdparty.dl302_grpc_client import reload_dl302
 
 router = APIRouter()
 
@@ -129,37 +128,30 @@ def _evict_drive_account_adapter_cache(
 
 
 def _reload_dl302_if_needed(
-    drive_type: str | None,
-    *,
-    enabled: bool = True,
-    account: DriveAccount | None = None,
-    account_id: int | None = None,
-    account_name: str | None = None,
-    old_account_name: str | None = None,
-    account_deleted: bool = False,
+    drive_type: str | None, *, enabled: bool = True, account: DriveAccount | None = None,
+    account_id: int | None = None, account_name: str | None = None, old_account_name: str | None = None,
+    account_deleted: bool = False, extra_evict_accounts: list[dict[str, Any]] | None = None,
 ) -> None:
-    """R2-36 / R2-42 / v2.50.0 (M-18) / M-11: 账号变更即时通知独立播放面 :8001 失效适配器与 302 直链缓存，并按需触发 dl302 重载。"""
+    """R2-36 / v3.1.0: 账号/角色/策略变更 `<10ms` 推送 Go 数据面并精准驱逐关联主/子号缓存（不中断在播流）。"""
     import time as _t
     from app.services.dl302_settings import inspect_dl302_account_capability
+    from app.services.drive_account_roles import build_role_invalidation_accounts
     from app.services.playback_sync import notify_playback_sync
 
     dt = str(drive_type or "").strip().lower()
     if dt == "115":
         try:
             from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
-
             life_115_realtime_daemon.notify_config_changed()
         except Exception as exc:
             logger.debug("唤醒 115 实时生活事件监听器跳过 err=%s", exc)
-    eff_aid = (int(getattr(account, "id", 0) or 0) or None) if account is not None else (int(account_id) if account_id is not None else None)
-    eff_aname = (str(getattr(account, "name", "") or "").strip() or None) if account is not None else (str(account_name or "").strip() or None)
+    evict_items = build_role_invalidation_accounts(
+        account, account_id=account_id, drive_type=dt or None, account_name=account_name,
+        old_account_name=old_account_name, account_deleted=account_deleted, extra_accounts=extra_evict_accounts,
+    )
     notify_playback_sync(
-        clear_dl2_cache=True,
-        account_id=eff_aid,
-        drive_type=dt or None,
-        account_name=eff_aname,
-        old_account_name=str(old_account_name or "").strip() or None,
-        account_deleted=bool(account_deleted),
+        clear_dl2_cache=True, invalidate_accounts=True, account_deleted=bool(account_deleted),
+        drive_type=dt or None, accounts=evict_items or None,
     )
     if not enabled:
         return
@@ -189,9 +181,14 @@ def _reload_dl302_if_needed(
                 else:
                     logger.debug("dl302 reload/prewarm skipped (throttled) for cloud189 account=%s: refresh_token missing", getattr(account, "name", ""))
                 return
-    ok, msg = reload_dl302()
-    if not ok:
-        logger.debug("dl302 reload skipped/failed: %s", msg)
+    from app.services import core_client
+    from app.services.playback_sync import is_control_with_split_playback
+
+    if not is_control_with_split_playback() and core_client.is_local_core_available():
+        try:
+            core_client.reload_reverse_proxy()
+        except Exception as exc:
+            logger.debug("python reverse proxy reload skipped/failed: %s", exc)
 
 def _out(
     item,
@@ -258,15 +255,11 @@ def _drive_account_cache_signature(account: DriveAccount | None) -> dict[str, ob
         return None
     config = resolve_drive_account_config(account)
     dynamic_config = dict(config)
+    from app.services.drive_account_roles import ACCOUNT_ROLE_CONFIG_KEYS
     for ignore_key in (
-        "static_lsdir_cache_path",
-        "default_transfer_dir",
-        "default_library_root",
-        "dl2_weight",
-        "dl2_max_qps",
-        "dl2_daily_redirect_limit",
-        "account_group",
-        "proxy_url",
+        "static_lsdir_cache_path", "default_transfer_dir", "default_library_root",
+        "dl2_weight", "dl2_max_qps", "dl2_daily_redirect_limit", "account_group", "proxy_url",
+        *ACCOUNT_ROLE_CONFIG_KEYS,
     ):
         dynamic_config.pop(ignore_key, None)
     base_paths = extract_dl302_cache_base_paths(account)
@@ -365,12 +358,13 @@ def _start_qrcode_adapter_session(
         raise bad_request("DRIVE_ACCOUNT_AUTH_UNSUPPORTED", "当前网盘暂不支持扫码认证")
     cfg = dict(config or {})
     if adapter_mode == "aliyun":
-        resp = AliyunAdapter.generate_qrcode()
+        proxy_url = str(cfg.get("proxy_url") or "").strip()
+        resp = AliyunAdapter.generate_qrcode(proxy_url=proxy_url or None)
         if not isinstance(resp, dict) or not resp.get("success"):
             raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "生成二维码失败", detail=str((resp or {}).get("message") or ""))
         data = resp.get("data") or {}
         qr_img = str(data.get("qrCodeImage") or data.get("qrCodeUrl") or "")
-        session_adapter = {"t": data.get("t") or "", "ck": data.get("ck") or ""}
+        session_adapter = {"t": data.get("t") or "", "ck": data.get("ck") or "", "proxy_url": proxy_url}
         session_payload = {
             "qrcode_url": qr_img,
             "qrcode_image": qr_img,
@@ -401,10 +395,7 @@ def _start_qrcode_adapter_session(
         if not isinstance(resp, dict) or not resp.get("success"):
             raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "生成 TV 二维码失败", detail=str((resp or {}).get("message") or ""))
         data = resp.get("data") or {}
-        session_adapter = {
-            "device_id": str(data.get("device_id") or cfg.get("device_id") or ""),
-            "query_token": str(data.get("query_token") or cfg.get("query_token") or ""),
-        }
+        session_adapter = {"device_id": str(data.get("device_id") or cfg.get("device_id") or ""), "query_token": str(data.get("query_token") or cfg.get("query_token") or ""), "proxy_url": str(cfg.get("proxy_url") or "").strip()}
         session_payload = {
             "qrcode_url": data.get("qrcode_url") or "",
             "qrcode_image": data.get("qrcode_image") or data.get("qrcode_url") or "",
@@ -453,7 +444,7 @@ def _poll_qrcode_adapter_session(session, *, wait: int | None = None) -> tuple[b
 
         if adapter_mode == "aliyun":
             meta = session.adapter or {}
-            resp = AliyunAdapter.query_qrcode_status(str(meta.get("t") or ""), str(meta.get("ck") or ""))
+            resp = AliyunAdapter.query_qrcode_status(str(meta.get("t") or ""), str(meta.get("ck") or ""), proxy_url=str(meta.get("proxy_url") or "").strip() or None)
             if not isinstance(resp, dict) or not resp.get("success"):
                 raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "查询二维码状态失败", detail=str((resp or {}).get("message") or ""))
             data = resp.get("data") or {}
@@ -882,7 +873,7 @@ def get_drive_scan_profiles():
     return {"profiles": list_drive_scan_profiles()}
 
 
-@router.post('/preview-browse', response_model=DriveAccountPreviewBrowseOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
+@router.post('/preview-browse', response_model=DriveAccountPreviewBrowseOut, dependencies=[Depends(require_permissions_scoped(DRIVE_ACCOUNT_WRITE))])
 def post_preview_browse_drive_account_dirs(payload: DriveAccountPreviewBrowseIn):
     """新建/编辑账号保存前，直接用当前表单凭据实时浏览一级云盘目录（不落库、零长 DB 会话、经独立代理 SSRF 校验）。"""
     return preview_browse_drive_account_dirs(
@@ -969,9 +960,11 @@ def post_account(request: Request, payload: DriveAccountCreateIn, current: Curre
 @router.patch('/{account_id}', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
 def patch_account(request: Request, account_id: int, payload: DriveAccountUpdateIn, current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     before_account = get_drive_account(db, account_id)
-    # P1-4 (M-26): 改名前先快照标量 old_name / old_drive_type，避免共享同一 ORM 实例导致改名后清旧缓存失效
+    # P1-4 (M-26) / v3.1.0 (M-2): 改名前先快照标量 old_name / old_drive_type / old_master_id，防解绑/换绑主号漏清旧主号热缓存
     old_account_name = str(before_account.name or "")
     old_drive_type = str(before_account.drive_type or "")
+    from app.services.drive_account_roles import extract_account_role_fields as _extract_role_fields
+    old_master_id = _extract_role_fields(resolve_drive_account_config(before_account)).get("master_account_id")
     before_signature = _drive_account_cache_signature(before_account)
     old_base_path = before_signature.get("base_path") if before_signature else None
     old_base_paths = before_signature.get("base_paths") if before_signature else None
@@ -1019,6 +1012,7 @@ def patch_account(request: Request, account_id: int, payload: DriveAccountUpdate
         enabled=bool(account.enabled),
         account=account,
         old_account_name=(old_account_name if old_account_name and old_account_name != str(account.name or "") else None),
+        extra_evict_accounts=([{"account_id": int(old_master_id), "drive_type": old_drive_type or str(account.drive_type or ""), "evict_account_links": True}] if old_master_id else None),
     )
     if old_account_name and old_account_name != str(account.name or ""):
         try:
@@ -1250,39 +1244,16 @@ def _cleanup_deleted_accounts_runtime_state(deleted_accounts: list[tuple[int, st
 
 
 @router.delete('/{account_id}', dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
-def delete_account(
-    request: Request,
-    account_id: int,
-    force: bool = Query(False),
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
+def delete_account(request: Request, account_id: int, force: bool = Query(False), demote_sub_players: bool = Query(False), current: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     account = get_drive_account(db, account_id)
-    was_enabled = bool(account.enabled)
-    drive_type = getattr(account, "drive_type", None)
-    account_name = str(getattr(account, "name", "") or "")
-    res = delete_drive_account(db, account_id, force=force)
+    was_enabled, drive_type, account_name = bool(account.enabled), getattr(account, "drive_type", None), str(getattr(account, "name", "") or "")
+    res = delete_drive_account(db, account_id, force=force, demote_sub_players=demote_sub_players)
     audit.write_audit_log(db, actor_user_id=current.user.id, action='drive_account.delete', target_type='drive_account', target_id=str(account_id), ip=get_client_ip(request), user_agent=request.headers.get('user-agent'), success=True)
-    _write_drive_account_oplog(
-        db,
-        action="delete",
-        status="success",
-        account_id=account_id,
-        account_name=account_name,
-        drive_type=str(drive_type or ""),
-        stage="delete",
-        extra={"force": bool(force), "refs": res.get("refs") or {}, "disabled": res.get("disabled") or {}},
-    )
+    _write_drive_account_oplog(db, action="delete", status="success", account_id=account_id, account_name=account_name, drive_type=str(drive_type or ""), stage="delete", extra={"force": bool(force), "demote_sub_players": bool(demote_sub_players), "refs": res.get("refs") or {}, "disabled": res.get("disabled") or {}})
     db.commit()
     _cleanup_deleted_accounts_runtime_state([(int(account_id), str(drive_type or ""), account_name)])
-    _reload_dl302_if_needed(
-        drive_type,
-        enabled=was_enabled,
-        account_id=int(account_id),
-        account_name=account_name,
-        account_deleted=True,
-    )
-    return {'ok': True, 'disabled': res.get("disabled") or {}}
+    _reload_dl302_if_needed(drive_type, enabled=was_enabled, account_id=int(account_id), account_name=account_name, account_deleted=True, extra_evict_accounts=res.get("demoted_sub_players") or [])
+    return {'ok': True, 'disabled': res.get("disabled") or {}, 'demoted_sub_players': res.get("demoted_sub_players") or []}
 
 
 @router.post('/{account_id}/probe', response_model=DriveAccountOut, dependencies=[Depends(require_permissions(DRIVE_ACCOUNT_WRITE))])
@@ -2041,17 +2012,13 @@ def post_batch_drive_account_action(
         return {"ok": True, "action": "probe", **res}
 
     res = batch_update_drive_accounts(
-        db,
-        account_ids=list(payload.account_ids),
-        action=act,
-        priority=payload.priority,
-        dl2_weight=payload.dl2_weight,
-        dl2_max_qps=payload.dl2_max_qps,
-        dl2_daily_redirect_limit=payload.dl2_daily_redirect_limit,
-        account_group=payload.account_group,
-        proxy_url=payload.proxy_url,
-        clear_proxy=payload.clear_proxy,
-        force_delete=payload.force_delete,
+        db, account_ids=list(payload.account_ids), action=act, priority=payload.priority,
+        dl2_weight=payload.dl2_weight, dl2_max_qps=payload.dl2_max_qps,
+        dl2_daily_redirect_limit=payload.dl2_daily_redirect_limit, account_group=payload.account_group,
+        proxy_url=payload.proxy_url, clear_proxy=payload.clear_proxy, force_delete=payload.force_delete,
+        account_role=payload.account_role, master_account_id=payload.master_account_id,
+        master_playback_policy=payload.master_playback_policy, offload_mode=payload.offload_mode,
+        replica_cache_dir=payload.replica_cache_dir, replica_quota_gb=payload.replica_quota_gb, storage_space=payload.storage_space,
     )
     audit.write_audit_log(
         db,
@@ -2066,26 +2033,25 @@ def post_batch_drive_account_action(
     )
     db.commit()
     touched = res.pop("touched_accounts", [])
+    extra_evict = res.pop("evict_accounts", [])
     if act == "delete" and touched:
         _cleanup_deleted_accounts_runtime_state([(int(aid), str(dt or ""), str(aname or "")) for aid, dt, aname in touched])
-    if touched:
-        # M-11 / P1-R8: 批量合并为单次回环热同步（避免 50 账号串行发 50 次 HTTP）；update_routing 变更或清除代理时同步淘汰旧直链
+    if touched or extra_evict:
+        # M-11 / P1-R8 / v3.1.0 (M-2): 批量合并单次同步并携带新/旧关联主号与降级子号驱逐条目
+        role_changed = act == "update_routing" and any(v is not None for v in (payload.account_role, payload.master_account_id, payload.master_playback_policy, payload.offload_mode, payload.storage_space, payload.proxy_url)) or bool(payload.clear_proxy)
+        evict_items: list[dict[str, Any]] = [
+            {"account_id": int(aid), "drive_type": str(dt or "").strip() or None, "account_name": str(aname or "").strip() or None, "evict_account_links": True, "account_deleted": (act == "delete")}
+            for aid, dt, aname in touched
+        ]
+        seen_ids = {int(x["account_id"]) for x in evict_items}
+        for ex in extra_evict:
+            ex_aid = int(ex.get("account_id") or 0)
+            if ex_aid > 0 and ex_aid not in seen_ids:
+                seen_ids.add(ex_aid)
+                evict_items.append({"account_id": ex_aid, "drive_type": str(ex.get("drive_type") or "").strip() or None, "account_name": str(ex.get("account_name") or "").strip() or None, "evict_account_links": True, "account_deleted": False})
         notify_playback_sync(
-            clear_dl2_cache=(
-                act in {"disable", "delete"}
-                or (act == "update_routing" and (payload.proxy_url is not None or bool(payload.clear_proxy)))
-            ),
-            account_deleted=(act == "delete"),
-            invalidate_accounts=True,
-            accounts=[
-                {
-                    "account_id": int(aid),
-                    "drive_type": str(dt or "").strip() or None,
-                    "account_name": str(aname or "").strip() or None,
-                    "account_deleted": (act == "delete"),
-                }
-                for aid, dt, aname in touched
-            ],
+            clear_dl2_cache=(act in {"disable", "delete"} or role_changed),
+            account_deleted=(act == "delete"), invalidate_accounts=True, accounts=evict_items,
         )
     return res
 

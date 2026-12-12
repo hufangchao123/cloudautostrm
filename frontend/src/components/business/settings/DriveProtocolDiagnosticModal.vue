@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -111,32 +113,10 @@ async function executeDiagnostic() {
 async function copyJson() {
   const text = formattedJson.value
   if (!text) return
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      toast.success('已复制脱敏协议诊断快照 JSON')
-      return
-    }
-  } catch {
-    // 非 HTTPS 局域网 NAS 回退至 execCommand('copy')
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.top = '-9999px'
-    ta.style.left = '-9999px'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    if (ok) {
-      toast.success('已复制脱敏协议诊断快照 JSON')
-      return
-    }
-  } catch {
-    // ignore and fall through
+  const ok = await copyToClipboard(text)
+  if (ok) {
+    toast.success('已复制脱敏协议诊断快照 JSON')
+    return
   }
   toast.error('剪贴板写入失败，请手动选中复制或点击下载')
 }
@@ -156,13 +136,6 @@ function downloadJson() {
   toast.success('已下载脱敏协议诊断快照')
 }
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open) {
-    ev.stopPropagation()
-    emit('close')
-  }
-}
-
 watch(
   () => [props.open, props.accountId] as const,
   ([isOpen, aid]) => {
@@ -172,10 +145,7 @@ watch(
     if (isOpen && aid) {
       snapshot.value = null
       errorText.value = ''
-      window.addEventListener('keydown', handleKeydown, true)
       void executeDiagnostic()
-    } else {
-      window.removeEventListener('keydown', handleKeydown, true)
     }
   },
 )
@@ -183,23 +153,17 @@ watch(
 onBeforeUnmount(() => {
   abortInFlight()
   reqSeq += 1
-  window.removeEventListener('keydown', handleKeydown, true)
 })
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="modal-backdrop fixed inset-0 z-[80] flex items-center justify-center p-3 sm:p-5"
-      @click.self="emit('close')"
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-[80]"
+      @close="emit('close')"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="脱敏协议诊断快照"
-        class="modal-surface flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
-      >
         <!-- Header -->
         <div class="flex flex-wrap items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.6)] px-5 py-4">
           <div class="min-w-[min(12.5rem,100%)] flex-1">
@@ -322,7 +286,5 @@ onBeforeUnmount(() => {
             关闭
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

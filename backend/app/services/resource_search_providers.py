@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import requests
+from app.services.resource_share_identity import boost_juying_tmdb_matches, build_re0_openapi_params, prioritize_re0_detail_paths
 
 
 EXTERNAL_TIMEOUT = (15, 200)
@@ -1353,43 +1354,22 @@ class JuyingProvider(SearchProvider):
                     elapsed_ms=int((_t.monotonic() - started) * 1000),
                 )
             if app_id:
-                # 开发者 App 模式：优先单请求直出聚合搜索
                 headers = {**base_headers, "X-App-Id": app_id, "X-App-Key": api_key}
-                r = requests.get(
-                    f"{server}/api/dev/search/aggregate/",
-                    params={
-                        "q": keyword,
-                        "source": "all",
-                        "fuzzy": "true",
-                        "local_limit": 12 if deep else 8,
-                        "pansou_limit": 30 if deep else 20,
-                    },
-                    headers=headers,
-                    proxies=proxies,
-                    timeout=EXTERNAL_TIMEOUT,
-                    allow_redirects=False,
-                )
+                agg_params = {"q": keyword, "source": "all", "fuzzy": "true", "local_limit": 12 if deep else 8, "pansou_limit": 30 if deep else 20}
+                if cfg.get("_tmdb_id"):
+                    agg_params["tmdb_id"] = int(cfg["_tmdb_id"])
+                r = requests.get(f"{server}/api/dev/search/aggregate/", params=agg_params, headers=headers, proxies=proxies, timeout=EXTERNAL_TIMEOUT, allow_redirects=False)
                 if r.status_code == 429:
                     ra = _extract_retry_after_from_response(r) or 60.0
-                    return ProviderResult(
-                        error="聚影接口触发频率限制（HTTP 429），已自动暂停本次检索",
-                        error_class="RateLimited",
-                        elapsed_ms=int((_t.monotonic() - started) * 1000),
-                        status_code=429,
-                        retry_after_seconds=ra,
-                    )
+                    return ProviderResult(error="聚影接口触发频率限制（HTTP 429），已自动暂停本次检索", error_class="RateLimited", elapsed_ms=int((_t.monotonic() - started) * 1000), status_code=429, retry_after_seconds=ra)
                 if r.status_code in (401, 403):
-                    return ProviderResult(
-                        error="聚影开发者凭据（X-App-Id / X-App-Key）无效或已撤销",
-                        error_class="AuthFailed",
-                        elapsed_ms=int((_t.monotonic() - started) * 1000),
-                    )
+                    return ProviderResult(error="聚影开发者凭据（X-App-Id / X-App-Key）无效或已撤销", error_class="AuthFailed", elapsed_ms=int((_t.monotonic() - started) * 1000))
                 r.raise_for_status()
                 body = r.json() if r.text.strip().startswith("{") else {}
                 for res in body.get("resources") or []:
                     _append_res(res)
                 if not items:
-                    for mv in (body.get("movies") or [])[: (4 if deep else 3)]:
+                    for mv in boost_juying_tmdb_matches(body.get("movies") or [], cfg.get("_tmdb_id"))[: (4 if deep else 3)]:
                         mid = mv.get("id")
                         if not mid:
                             continue
@@ -1451,7 +1431,7 @@ class JuyingProvider(SearchProvider):
                         )
                     r.raise_for_status()
                     body = r.json() if r.text.strip().startswith("{") else {}
-                    movies = body.get("results") or body.get("movies") or []
+                    movies = boost_juying_tmdb_matches(body.get("results") or body.get("movies") or [], cfg.get("_tmdb_id"))
                     for mv in movies[:detail_limit]:
                         if not isinstance(mv, dict) or not mv.get("id"):
                             continue
@@ -1638,47 +1618,29 @@ class Re0Provider(SearchProvider):
                     elapsed_ms=int((_t.monotonic() - started) * 1000),
                 )
             if not looks_like_cookie_header(cred):
-                # OpenAPI / 第三方兼容网关模式（X-API-Key / Bearer）
-                headers = {
-                    **base_headers,
-                    "Accept": "application/json",
-                    "X-API-Key": cred,
-                    "Authorization": f"Bearer {cred}",
-                }
-                r = requests.get(
-                    f"{server}/api/open/search",
-                    params={"q": keyword, "query": keyword, "page": 1, "page_size": 20 if deep else 10},
-                    headers=headers,
-                    proxies=proxies,
-                    timeout=EXTERNAL_TIMEOUT,
-                    allow_redirects=False,
-                )
+                headers = {**base_headers, "Accept": "application/json", "X-API-Key": cred, "Authorization": f"Bearer {cred}"}
+                req_params, used_tmdb = build_re0_openapi_params(keyword, deep, cfg)
+                r = requests.get(f"{server}/api/open/search", params=req_params, headers=headers, proxies=proxies, timeout=EXTERNAL_TIMEOUT, allow_redirects=False)
                 if is_cloudflare_challenge_response(r):
-                    return ProviderResult(
-                        error="RE0 (re0.me) 触发 Cloudflare 安全验证或地区 IP 限制，请检查出站代理或使用开放网关",
-                        error_class="CloudflareChallenge",
-                        elapsed_ms=int((_t.monotonic() - started) * 1000),
-                    )
+                    return ProviderResult(error="RE0 (re0.me) 触发 Cloudflare 安全验证或地区 IP 限制，请检查出站代理或使用开放网关", error_class="CloudflareChallenge", elapsed_ms=int((_t.monotonic() - started) * 1000))
                 if r.status_code == 429:
                     ra = _extract_retry_after_from_response(r) or 60.0
-                    return ProviderResult(
-                        error="RE0 接口触发频率限制（HTTP 429），已自动暂停本次检索",
-                        error_class="RateLimited",
-                        elapsed_ms=int((_t.monotonic() - started) * 1000),
-                        status_code=429,
-                        retry_after_seconds=ra,
-                    )
+                    return ProviderResult(error="RE0 接口触发频率限制（HTTP 429），已自动暂停本次检索", error_class="RateLimited", elapsed_ms=int((_t.monotonic() - started) * 1000), status_code=429, retry_after_seconds=ra)
                 if r.status_code in (401, 403):
-                    return ProviderResult(
-                        error="RE0 OpenAPI Key 无效或无权限",
-                        error_class="AuthFailed",
-                        elapsed_ms=int((_t.monotonic() - started) * 1000),
-                    )
+                    return ProviderResult(error="RE0 OpenAPI Key 无效或无权限", error_class="AuthFailed", elapsed_ms=int((_t.monotonic() - started) * 1000))
                 r.raise_for_status()
                 body = r.json() if r.text.strip().startswith("{") else {}
                 raw_list = body.get("data") or body.get("resources") or body.get("results") or []
                 if isinstance(raw_list, dict):
                     raw_list = raw_list.get("items") or raw_list.get("resources") or raw_list.get("results") or []
+                if not raw_list and used_tmdb and _throttle_authenticated_site("re0")[0]:
+                    fb_params = {k: v for k, v in req_params.items() if k not in ("tmdb_id", "media_type")}
+                    r2 = requests.get(f"{server}/api/open/search", params=fb_params, headers=headers, proxies=proxies, timeout=EXTERNAL_TIMEOUT, allow_redirects=False)
+                    if r2.status_code == 200 and r2.text.strip().startswith("{"):
+                        b2 = r2.json() or {}
+                        raw_list = b2.get("data") or b2.get("resources") or b2.get("results") or []
+                        if isinstance(raw_list, dict):
+                            raw_list = raw_list.get("items") or raw_list.get("resources") or raw_list.get("results") or []
                 for entry in raw_list if isinstance(raw_list, list) else []:
                     if not isinstance(entry, dict):
                         continue
@@ -1744,6 +1706,7 @@ class Re0Provider(SearchProvider):
                 p = m.group(1)
                 if p not in detail_paths:
                     detail_paths.append(p)
+            detail_paths = prioritize_re0_detail_paths(html_search, detail_paths, tmdb_id=cfg.get("_tmdb_id"), keyword=keyword)
             for dp in detail_paths[: (4 if deep else 2)]:
                 ok_sub, _ = _throttle_authenticated_site("re0")
                 if not ok_sub:

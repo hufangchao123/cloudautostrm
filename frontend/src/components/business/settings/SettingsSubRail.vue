@@ -91,12 +91,13 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
       </div>
     </div>
 
-    <!-- 桌面端（lg: 及以上）：左侧 216px 轻竖栏（全高 1px 右分隔线 + 选中态边框卡片 + 香槟金选中竖条） -->
+    <!-- 桌面端（lg: 及以上）：左侧 216px 轻竖栏（nav 与 #rail-footer 共用同一 sticky 容器防滚动浮压重叠） -->
     <aside
       class="hidden lg:flex lg:w-[216px] lg:shrink-0 lg:flex-col lg:border-r lg:border-[hsl(var(--border)/0.9)] lg:pr-4"
       :aria-label="ariaLabel"
     >
-      <nav class="flex flex-col gap-1.5 lg:sticky lg:top-4">
+      <div class="lg:sticky lg:top-4 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto">
+      <nav class="flex flex-col gap-1.5">
         <button
           v-for="item in items"
           :key="item.key"
@@ -158,6 +159,7 @@ function dotClass(dot?: SettingsSubRailDot, active?: boolean): string {
         class="mt-4 border-t border-[hsl(var(--border)/0.75)] pt-3"
       >
         <slot name="rail-footer" />
+      </div>
       </div>
     </aside>
 

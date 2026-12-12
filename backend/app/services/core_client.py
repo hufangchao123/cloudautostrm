@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
 from app.core.internal_token import build_internal_auth_headers
+from app.core.path_utils import escape_like as _escape_like_pattern
 from app.core.playback_contract import DL2_DRIVE_SPECS
 from app.core.settings import settings
 from app.services.playback_sync import is_control_with_split_playback
@@ -37,18 +38,13 @@ _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 
 def get_core_base_url() -> str:
     """获取核心边车内部基址：优先 CORE_BASE_URL，回退 PLAYBACK_INTERNAL_URL / settings.playback_internal_url。"""
-    raw = (
-        str(os.getenv("CORE_BASE_URL") or "").strip()
-        or str(os.getenv("PLAYBACK_INTERNAL_URL") or "").strip()
-        or str(getattr(settings, "playback_internal_url", "http://127.0.0.1:8001") or "http://127.0.0.1:8001").strip()
-    )
+    raw = str(os.getenv("CORE_BASE_URL") or os.getenv("PLAYBACK_INTERNAL_URL") or getattr(settings, "playback_internal_url", "http://127.0.0.1:8001") or "http://127.0.0.1:8001").strip()
     return raw.rstrip("/")
 
 
 def is_local_core_available() -> bool:
     """判断本进程内是否存在可用的核心播放引擎（支持 CORE_FORCE_ABSENT 模拟无核心场景）。"""
-    force_absent = str(os.getenv("CORE_FORCE_ABSENT") or "").strip().lower()
-    if force_absent in _TRUTHY_ENV:
+    if str(os.getenv("CORE_FORCE_ABSENT") or "").strip().lower() in _TRUTHY_ENV:
         return False
     return importlib.util.find_spec("app.services.dl2_redirect") is not None
 
@@ -57,19 +53,13 @@ def get_core_mode() -> CoreMode:
     """判定当前核心引擎模式：external | inprocess | absent。"""
     if str(os.getenv("CORE_BASE_URL") or "").strip() or is_control_with_split_playback():
         return "external"
-    if is_local_core_available():
-        return "inprocess"
-    return "absent"
+    return "inprocess" if is_local_core_available() else "absent"
 
 
 def raise_core_unavailable(feature: str = "播放与 CAS 核心服务") -> NoReturn:
     """在核心边车缺失时抛出统一 HTTP 503 + CORE_ENGINE_UNAVAILABLE 错误。"""
     label = str(feature or "播放与 CAS 核心服务").strip() or "播放与 CAS 核心服务"
-    raise ApiError(
-        code="CORE_ENGINE_UNAVAILABLE",
-        message=f"{label}不可用：未检测到 cloudautostrm-core 核心边车服务",
-        http_status=503,
-    )
+    raise ApiError(code="CORE_ENGINE_UNAVAILABLE", message=f"{label}不可用：未检测到 cloudautostrm-core 核心边车服务", http_status=503)
 
 
 def require_core_available(feature: str = "播放与 CAS 核心服务") -> None:
@@ -180,12 +170,18 @@ def probe_core_health(*, timeout: float = 2.0) -> dict[str, Any]:
 
     if mode == "inprocess":
         from app.extensions.runtime.drive_op import playback_probe_shield
-        from app.services import dl2_redirect, dl2_reverse_proxy
+        from app.services import dl2_redirect, uds_control_service
         from app.services.edge_gateway import snapshot_edge_gateway_telemetry
         from app.services.playback_sync import get_app_role, playback_state_watcher
 
         dl2_on = bool(dl2_redirect.is_dl2_enabled())
-        rp_status = dl2_reverse_proxy.get_reverse_proxy_status()
+        dp_metrics = uds_control_service.fetch_dataplane_metrics(timeout=min(1.5, float(timeout)))
+        rp_status = dp_metrics.get("reverse_proxy") if isinstance(dp_metrics.get("reverse_proxy"), dict) else {
+            "enabled": False,
+            "running": False,
+            "listeners": [],
+            "engine": "go-dataplane",
+        }
         rp_enabled = bool(rp_status.get("enabled"))
         rp_listeners = rp_status.get("listeners") or []
         rp_listening_cnt = sum(1 for item in rp_listeners if bool(item.get("listening")))
@@ -198,6 +194,7 @@ def probe_core_health(*, timeout: float = 2.0) -> dict[str, Any]:
             "dl2_enabled": dl2_on,
             "drive_count": len(DL2_DRIVE_SPECS),
             "reverse_proxy": rp_status,
+            "dataplane": dp_metrics.get("dataplane") or {},
             "probe_shield": playback_probe_shield.stats(),
             "watcher": playback_state_watcher.status(),
             "edge_gateway": snapshot_edge_gateway_telemetry(),
@@ -657,13 +654,9 @@ def webdav_list_top_dirs(db: Session | None = None) -> list[str]:
             logger.debug("core_client webdav_list_top_dirs degraded to empty: %s", exc)
         return []
 
-    from app.db.session import session_scope
-    from app.services.webdav_service import list_media_library_top_dirs
+    from app.services.uds_control_service import list_webdav_top_dirs
 
-    if db is not None:
-        return list(list_media_library_top_dirs(db) or [])
-    with session_scope(auto_commit=False) as short_db:
-        return list(list_media_library_top_dirs(short_db) or [])
+    return list(list_webdav_top_dirs(db) or [])
 
 
 def webdav_self_test(db: Session | None = None) -> dict[str, Any]:
@@ -689,13 +682,9 @@ def webdav_self_test(db: Session | None = None) -> dict[str, Any]:
         data = resp.json() if resp.content else {}
         return data if isinstance(data, dict) else {"ok": False}
 
-    from app.db.session import session_scope
-    from app.services.webdav_service import run_webdav_self_test
+    from app.services.uds_control_service import run_dataplane_webdav_selfcheck
 
-    if db is not None:
-        return run_webdav_self_test(db)
-    with session_scope(auto_commit=False) as short_db:
-        return run_webdav_self_test(short_db)
+    return run_dataplane_webdav_selfcheck(db)
 
 
 def get_reverse_proxy_status(*, timeout: float = 2.0) -> dict[str, Any]:
@@ -730,9 +719,13 @@ def get_reverse_proxy_status(*, timeout: float = 2.0) -> dict[str, Any]:
                 "last_error": str(exc)[:140],
             }
 
-    from app.services import dl2_reverse_proxy
+    from app.services.uds_control_service import fetch_dataplane_metrics
 
-    return dl2_reverse_proxy.get_reverse_proxy_status()
+    dp = fetch_dataplane_metrics(timeout=timeout)
+    rp = dp.get("reverse_proxy")
+    if isinstance(rp, dict):
+        return rp
+    return {"enabled": False, "running": False, "listeners": [], "engine": "go-dataplane"}
 
 
 def reload_reverse_proxy(*, timeout: float = 15.0) -> dict[str, Any]:
@@ -762,9 +755,10 @@ def reload_reverse_proxy(*, timeout: float = 15.0) -> dict[str, Any]:
         data = resp.json() if resp.content else {}
         return data if isinstance(data, dict) else {"ok": True}
 
-    from app.services import dl2_reverse_proxy
+    from app.services.uds_control_service import push_dataplane_snapshot
 
-    return dl2_reverse_proxy.reload_reverse_proxy()
+    push_dataplane_snapshot()
+    return get_reverse_proxy_status(timeout=min(2.0, float(timeout)))
 
 
 def invalidate_local_routing_policy_cache() -> None:
@@ -780,37 +774,30 @@ def invalidate_local_routing_policy_cache() -> None:
 
 
 def update_local_accel_config_cache(cfg: dict[str, Any]) -> None:
-    """仅在 inprocess 模式下将新保存的播放加速配置写入本进程 TTL 缓存（绝不反向清空）。"""
+    _ = cfg
     if get_core_mode() != "inprocess":
         return
     try:
-        from app.services import playback_accel
-
-        playback_accel.update_accel_config_cache(cfg)
+        from app.services.uds_control_service import push_dataplane_snapshot
+        push_dataplane_snapshot()
     except Exception as exc:
         logger.debug("core_client update_local_accel_config_cache skipped: %s", exc)
 
-
 def clear_local_stream_ram_cache() -> int:
-    """清理本进程 Tier-1 内存范围缓存（无本地核心时返回 0）。"""
     if not is_local_core_available():
         return 0
     try:
-        from app.services import dl2_stream_proxy
-
-        return int(dl2_stream_proxy.range_block_cache.clear() or 0)
+        from app.services.uds_control_service import clear_dataplane_head_cache
+        return int(clear_dataplane_head_cache().get("ram_cleared") or 0)
     except Exception as exc:
         logger.debug("core_client clear_local_stream_ram_cache skipped: %s", exc)
         return 0
 
-
 def clear_local_head_disk_cache() -> dict[str, Any]:
-    """清理本进程 Tier-2 磁盘片头缓存（无本地核心时返回空统计）。"""
     if not is_local_core_available():
         return {"removed_files": 0, "freed_bytes": 0}
-    from app.services import playback_accel
-
-    return dict(playback_accel.clear_head_cache() or {})
+    from app.services.uds_control_service import clear_local_head_cache_dir
+    return dict(clear_local_head_cache_dir() or {})
 
 
 def clear_stream_cache() -> dict[str, Any]:
@@ -1101,21 +1088,30 @@ def submit_cas_task(
         return _run(short_db)
 
 
-def list_cas_tasks(*, drive_type: str, account: str, limit: int = 5) -> list[dict[str, Any]]:
+def list_cas_tasks(
+    *,
+    drive_type: str = "",
+    account: str = "",
+    limit: int = 5,
+    latest_per_account: bool = False,
+) -> list[dict[str, Any]]:
     """列举原生 CAS 任务（absent 态安全返回 []，避免驱动概览页 503）。"""
     mode = get_core_mode()
     if mode == "absent":
         return []
     if mode == "external":
+        params: dict[str, Any] = {
+            "drive_type": str(drive_type or ""),
+            "account": str(account or ""),
+            "limit": max(1, int(limit or 5)),
+        }
+        if latest_per_account:
+            params["latest_per_account"] = "true"
         data = _core_json_call(
             "GET",
             "/internal/v1/cas/tasks",
             feature="查询原生 CAS 任务列表",
-            params={
-                "drive_type": str(drive_type or ""),
-                "account": str(account or ""),
-                "limit": max(1, int(limit or 5)),
-            },
+            params=params,
             timeout=(0.8, 5.0),
         )
         items = data.get("items")
@@ -1123,7 +1119,15 @@ def list_cas_tasks(*, drive_type: str, account: str, limit: int = 5) -> list[dic
 
     from app.services import native_cas
 
-    return list(native_cas.list_native_cas_tasks(drive_type=drive_type, account=account, limit=limit) or [])
+    return list(
+        native_cas.list_native_cas_tasks(
+            drive_type=drive_type,
+            account=account,
+            limit=limit,
+            latest_per_account=bool(latest_per_account),
+        )
+        or []
+    )
 
 
 def get_cas_task(task_id: str) -> dict[str, Any]:
@@ -1369,35 +1373,28 @@ def list_cas_assets(
         return native_cas.list_native_cas_assets(short_db, filter_mode=filter_mode, q=q, limit=limit)
 
 
-def cleanup_orphan_cas_manifests(
-    db: Session | None = None,
-    *,
-    dry_run: bool = True,
-    include_remote_replicas: bool = False,
-) -> dict[str, Any]:
-    """清理孤儿 CAS 清单（absent 抛 503，支持可选远端 /cas/ 孤儿副本安全清理）。"""
+def cleanup_orphan_cas_manifests(db: Session | None = None, *, dry_run: bool = True, include_remote_replicas: bool = False) -> dict[str, Any]:
+    return _call_cas_asset_write(db, "/internal/v1/cas/assets/cleanup", "清理孤儿 CAS 清单", {"dry_run": bool(dry_run), "include_remote_replicas": bool(include_remote_replicas)}, "cleanup_orphan_cas_manifests")
+
+def delete_cas_asset(db: Session | None = None, *, store_rel_path: str, delete_remote_replicas: bool = False, dry_run: bool = True) -> dict[str, Any]:
+    return _call_cas_asset_write(db, "/internal/v1/cas/assets/delete", "删除单条 CAS 资产", {"store_rel_path": str(store_rel_path or ""), "delete_remote_replicas": bool(delete_remote_replicas), "dry_run": bool(dry_run)}, "delete_single_cas_asset")
+
+def batch_delete_cas_assets(db: Session | None = None, *, store_rel_paths: list[str], delete_remote_replicas: bool = False, dry_run: bool = True) -> dict[str, Any]:
+    return _call_cas_asset_write(db, "/internal/v1/cas/assets/batch-delete", "批量删除 CAS 资产", {"store_rel_paths": list(store_rel_paths or []), "delete_remote_replicas": bool(delete_remote_replicas), "dry_run": bool(dry_run)}, "batch_delete_cas_assets")
+
+def remove_cas_backup_account(db: Session | None = None, *, account_id: int, delete_remote_replicas: bool = False, dry_run: bool = True) -> dict[str, Any]:
+    return _call_cas_asset_write(db, "/internal/v1/cas/assets/remove-account", "按备盘移除 CAS 副本", {"account_id": int(account_id), "delete_remote_replicas": bool(delete_remote_replicas), "dry_run": bool(dry_run)}, "remove_cas_backup_account_replicas")
+
+
+def _call_cas_asset_write(db: Session | None, path: str, feature: str, payload: dict[str, Any], fn_name: str) -> dict[str, Any]:
     mode = get_core_mode()
     if mode == "absent":
         raise_core_unavailable("原生 CAS 引擎")
     if mode == "external":
-        return _core_json_call(
-            "POST",
-            "/internal/v1/cas/assets/cleanup",
-            feature="清理孤儿 CAS 清单",
-            json_body={
-                "dry_run": bool(dry_run),
-                "include_remote_replicas": bool(include_remote_replicas),
-            },
-            timeout=(0.8, 30.0),
-        )
-
+        return _core_json_call("POST", path, feature=feature, json_body=payload, timeout=(0.8, 30.0))
     from app.services import native_cas
 
-    return native_cas.cleanup_orphan_cas_manifests(
-        db,
-        dry_run=bool(dry_run),
-        include_remote_replicas=bool(include_remote_replicas),
-    )
+    return getattr(native_cas, fn_name)(db, **payload)
 
 
 def run_after_commit(db: Session | None, callback: Callable[[], Any]) -> None:
@@ -1434,10 +1431,6 @@ def run_after_commit(db: Session | None, callback: Callable[[], Any]) -> None:
         @event.listens_for(db, "after_rollback")
         def _on_after_rollback(session: Session) -> None:
             session.info.pop("_post_commit_cas_hooks", None)
-
-
-def _escape_like_pattern(value: str) -> str:
-    return str(value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _strip_base_prefix(full_path: str, base_paths: list[str]) -> str | None:
@@ -1582,118 +1575,50 @@ def notify_cas_source_lifecycle_change(
 
     if mode == "external":
         try:
-            resp = _core_request(
-                "POST",
-                "/internal/v1/cas/lifecycle/source-changed",
-                json_body={
-                    "event": eff_event,
-                    "account_id": eff_aid,
-                    "rel_paths": paths,
-                    "new_rel_path": eff_new,
-                },
-                timeout=(0.6, 5.0),
-            )
+            resp = _core_request("POST", "/internal/v1/cas/lifecycle/source-changed", json_body={"event": eff_event, "account_id": eff_aid, "rel_paths": paths, "new_rel_path": eff_new}, timeout=(0.6, 5.0))
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content else {}
                 return {**(data if isinstance(data, dict) else {}), "ok": True, "mode": "external"}
-            logger.warning(
-                "core_client notify_cas_source_lifecycle_change non-2xx status=%s event=%s account_id=%s",
-                resp.status_code,
-                eff_event,
-                eff_aid,
-            )
+            logger.warning("core_client notify_cas_source_lifecycle_change non-2xx status=%s event=%s account_id=%s", resp.status_code, eff_event, eff_aid)
             return {"ok": False, "mode": "external", "error": f"HTTP {resp.status_code}"}
         except Exception as exc:
-            logger.warning(
-                "core_client notify_cas_source_lifecycle_change failed event=%s account_id=%s err=%s",
-                eff_event,
-                eff_aid,
-                exc,
-            )
+            logger.warning("core_client notify_cas_source_lifecycle_change failed event=%s account_id=%s err=%s", eff_event, eff_aid, exc)
             return {"ok": False, "mode": "external", "error": str(exc)[:140]}
-
     try:
         from app.services import native_cas
-
-        res = native_cas.handle_source_lifecycle_change(
-            event=eff_event,
-            account_id=eff_aid,
-            rel_paths=paths,
-            new_rel_path=eff_new,
-        )
+        res = native_cas.handle_source_lifecycle_change(event=eff_event, account_id=eff_aid, rel_paths=paths, new_rel_path=eff_new)
         return {**(res if isinstance(res, dict) else {"result": res}), "ok": True, "mode": "inprocess"}
     except Exception as exc:
-        logger.warning(
-            "core_client notify_cas_source_lifecycle_change inprocess failed event=%s account_id=%s err=%s",
-            eff_event,
-            eff_aid,
-            exc,
-        )
+        logger.warning("core_client notify_cas_source_lifecycle_change inprocess failed event=%s account_id=%s err=%s", eff_event, eff_aid, exc)
         return {"ok": False, "mode": "inprocess", "error": str(exc)[:140]}
 
 
-def notify_cas_account_deleted(
-    account_id: int,
-    *,
-    account_name: str = "",
-    drive_type: str = "",
-) -> dict[str, Any]:
-    """Best-effort 通知 Core (:8001) 账号删除级联清理 CAS 缓存与孤儿台账/清单。"""
+def notify_cas_account_deleted(account_id: int, *, account_name: str = "", drive_type: str = "") -> dict[str, Any]:
+    """Best-effort 通知 Core 账号删除级联清理 CAS 缓存与孤儿台账/清单。"""
     eff_aid = int(account_id or 0)
     if eff_aid <= 0:
         return {"ok": True, "skipped": True, "reason": "invalid_account_id"}
-
     mode = get_core_mode()
     if mode == "absent":
         return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
-
-    eff_name = str(account_name or "").strip()
-    eff_drive = str(drive_type or "").strip()
-
+    eff_name, eff_drive = str(account_name or "").strip(), str(drive_type or "").strip()
     if mode == "external":
         try:
-            resp = _core_request(
-                "POST",
-                "/internal/v1/cas/lifecycle/account-deleted",
-                json_body={
-                    "account_id": eff_aid,
-                    "account_name": eff_name,
-                    "drive_type": eff_drive,
-                },
-                timeout=(0.6, 5.0),
-            )
+            resp = _core_request("POST", "/internal/v1/cas/lifecycle/account-deleted", json_body={"account_id": eff_aid, "account_name": eff_name, "drive_type": eff_drive}, timeout=(0.6, 5.0))
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content else {}
                 return {**(data if isinstance(data, dict) else {}), "ok": True, "mode": "external"}
-            logger.warning(
-                "core_client notify_cas_account_deleted non-2xx status=%s account_id=%s",
-                resp.status_code,
-                eff_aid,
-            )
+            logger.warning("core_client notify_cas_account_deleted non-2xx status=%s account_id=%s", resp.status_code, eff_aid)
             return {"ok": False, "mode": "external", "error": f"HTTP {resp.status_code}"}
         except Exception as exc:
-            logger.warning(
-                "core_client notify_cas_account_deleted failed account_id=%s err=%s",
-                eff_aid,
-                exc,
-            )
+            logger.warning("core_client notify_cas_account_deleted failed account_id=%s err=%s", eff_aid, exc)
             return {"ok": False, "mode": "external", "error": str(exc)[:140]}
-
     try:
         from app.services import native_cas
-
-        res = native_cas.handle_account_deleted_cas_cleanup(
-            account_id=eff_aid,
-            account_name=eff_name,
-            drive_type=eff_drive,
-        )
+        res = native_cas.handle_account_deleted_cas_cleanup(account_id=eff_aid, account_name=eff_name, drive_type=eff_drive)
         return {**(res if isinstance(res, dict) else {"result": res}), "ok": True, "mode": "inprocess"}
     except Exception as exc:
-        logger.warning(
-            "core_client notify_cas_account_deleted inprocess failed account_id=%s err=%s",
-            eff_aid,
-            exc,
-        )
+        logger.warning("core_client notify_cas_account_deleted inprocess failed account_id=%s err=%s", eff_aid, exc)
         return {"ok": False, "mode": "inprocess", "error": str(exc)[:140]}
 
 
@@ -1705,51 +1630,75 @@ def reconcile_zombie_cas_tasks_on_startup() -> dict[str, Any]:
 
     if mode == "external":
         try:
-            resp = _core_request(
-                "POST",
-                "/internal/v1/cas/tasks/reconcile-zombies",
-                timeout=(0.4, 2.0),
-            )
+            resp = _core_request("POST", "/internal/v1/cas/tasks/reconcile-zombies", timeout=(0.4, 2.0))
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content else {}
                 return {**(data if isinstance(data, dict) else {}), "ok": True, "mode": "external"}
-            logger.debug("core_client reconcile_zombie_cas_tasks_on_startup non-2xx status=%s", resp.status_code)
             return {"ok": False, "mode": "external", "error": f"HTTP {resp.status_code}"}
         except Exception as exc:
             logger.debug("core_client reconcile_zombie_cas_tasks_on_startup external skipped: %s", exc)
             return {"ok": False, "mode": "external", "error": str(exc)[:140]}
-
     try:
         from app.services import native_cas
-
         res = native_cas.reconcile_zombie_cas_tasks_on_startup()
-        if isinstance(res, dict):
-            return {**res, "ok": bool(res.get("ok", True)), "mode": "inprocess"}
-        return {"ok": True, "reconciled": int(res or 0), "mode": "inprocess"}
+        return {**res, "ok": bool(res.get("ok", True)), "mode": "inprocess"} if isinstance(res, dict) else {"ok": True, "reconciled": int(res or 0), "mode": "inprocess"}
     except Exception as exc:
         logger.warning("core_client reconcile_zombie_cas_tasks_on_startup inprocess failed: %s", exc)
         return {"ok": False, "mode": "inprocess", "error": str(exc)[:140]}
 
-
-def migrate_legacy_casx_files(
-    db: Session | None = None,
-    *,
-    dry_run: bool = True,
-    limit: int = 50,
-) -> dict[str, Any]:
+def migrate_legacy_casx_files(db: Session | None = None, *, dry_run: bool = True, limit: int = 50) -> dict[str, Any]:
     """迁移历史 `_legacy_casx` 文件（absent 抛 503）。"""
     mode = get_core_mode()
     if mode == "absent":
         raise_core_unavailable("原生 CAS 引擎")
     if mode == "external":
-        return _core_json_call(
-            "POST",
-            "/internal/v1/cas/migrate-legacy",
-            feature="迁移历史 CASX 文件",
-            json_body={"dry_run": bool(dry_run), "limit": max(1, int(limit or 50))},
-            timeout=(0.8, 60.0),
-        )
-
+        return _core_json_call("POST", "/internal/v1/cas/migrate-legacy", feature="迁移历史 CASX 文件", json_body={"dry_run": bool(dry_run), "limit": max(1, int(limit or 50))}, timeout=(0.8, 60.0))
     from app.services import native_cas
-
     return native_cas.migrate_legacy_casx_files(db, dry_run=bool(dry_run), limit=int(limit))
+
+def schedule_edge_invalidation(*, event: str, drive_type: str = "", account_id: int = 0, paths: list[str] | None = None, clear_all: bool = False) -> None:
+    if get_core_mode() != "inprocess": return
+    from app.services.edge_gateway import schedule_edge_invalidation as _sched
+    _sched(event=event, drive_type=drive_type, account_id=account_id, paths=paths or [], clear_all=clear_all)
+
+def check_edge_nodes_offline_alerts_safe() -> dict[str, Any]:
+    if get_core_mode() != "inprocess": return {"skipped": True, "checked_alerted": 0}
+    from app.services.edge_gateway import check_edge_nodes_offline_alerts, has_edge_nodes_hint
+    return {"skipped": True, "checked_alerted": 0} if has_edge_nodes_hint() is False else check_edge_nodes_offline_alerts()
+
+def snapshot_edge_gateway_telemetry_safe(remote_edge: Any = None, *, merge_remote: bool = False) -> dict[str, Any]:
+    if get_core_mode() != "inprocess":
+        return dict(remote_edge) if isinstance(remote_edge, dict) and remote_edge else {"available": False, "state": "absent"}
+    from app.services.edge_gateway import merge_edge_gateway_telemetry, snapshot_edge_gateway_telemetry
+    snap = snapshot_edge_gateway_telemetry()
+    return merge_edge_gateway_telemetry(snap, remote_edge) if merge_remote else snap
+
+def get_multi_account_topology_stats(db: Session | None = None) -> dict[str, Any]:
+    """v3.1.0: 经 core_client 桥接 Core playback_replica 拓扑与分流指标（absent 态安全返回空统计）。"""
+    if get_core_mode() != "inprocess":
+        return {"available": False, "state": "absent", "master_count": 0, "sub_player_count": 0, "total_active_replicas": 0, "total_replica_bytes": 0, "pools": [], "jit": {}, "share_pool": {}}
+    from app.services.playback_replica.materialize import get_multi_account_topology_stats as _get_stats
+    return {"available": True, "state": "ok", **_get_stats(db)}
+
+def trigger_playback_replica_lru_cleanup(*, synchronous: bool = False) -> dict[str, Any]:
+    """v3.1.0: 经 core_client 触发 Core 子号副本 LRU 配额自净（absent 抛 503 CORE_ENGINE_UNAVAILABLE）。"""
+    if get_core_mode() != "inprocess":
+        raise_core_unavailable("子号副本 LRU 配额清理")
+    from app.services.playback_replica.lifecycle import submit_lru_cleanup_job
+    return submit_lru_cleanup_job(synchronous=synchronous)
+
+def start_playback_replica_maintenance() -> dict[str, Any]:
+    if get_core_mode() != "inprocess": return {"ok": False, "skipped": True, "reason": "CORE_ENGINE_UNAVAILABLE"}
+    from app.services.playback_replica.lifecycle import start_wave2_playback_replica_maintenance
+    return start_wave2_playback_replica_maintenance()
+
+def stop_playback_replica_maintenance() -> None:
+    if get_core_mode() != "inprocess": return
+    from app.services.playback_replica.lifecycle import stop_playback_replica_maintenance
+    stop_playback_replica_maintenance()
+
+def preview_strm_hits_for_cloud_targets(db: Session, *, account_id: int, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """v3.3.1 (ROI-2): 经 core_client 门面 O(1) 预览云盘删源影响的本地 STRM 条目。"""
+    if get_core_mode() == "absent": return {"ok": False, "strm_files": [], "strm_file_count": 0, "strm_rel_paths": [], "skipped": True}
+    from app.services.dl302_strm_parts.incremental_ops import preview_strm_hits_for_cloud_targets as _preview
+    return _preview(db, account_id=account_id, items=items)

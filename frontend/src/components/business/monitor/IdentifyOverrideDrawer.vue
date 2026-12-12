@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { AlertTriangle, Check, Eye, FileSearch, Loader2, Search, Sparkles, X } from 'lucide-vue-next'
@@ -284,14 +285,13 @@ function goAiSettings() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="fade">
-      <div
-        v-if="open"
-        class="fixed inset-0 z-[90] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="emit('close')"
-      >
-        <div class="modal-surface flex max-h-[91dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-[600px]"
+      z-class="z-[90]"
+      @close="emit('close')"
+    >
           <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.7)] px-5 py-4 sm:px-6">
             <div class="min-w-0">
               <div class="flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
@@ -507,7 +507,7 @@ function goAiSettings() {
             <Input
               v-if="form.save_as_identify_word"
               v-model="form.identify_word_pattern"
-              placeholder="匹配关键词（默认父目录名，如 厚毁/油期-）"
+              placeholder="匹配关键词（默认父目录名，如 庆余年 / 权力的游戏）"
               class="mt-1.5 h-8 text-xs"
             />
           </div>
@@ -537,8 +537,5 @@ function goAiSettings() {
               确认保存
             </Button>
           </footer>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+        </BaseModal>
 </template>

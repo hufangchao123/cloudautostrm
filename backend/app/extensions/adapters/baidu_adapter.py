@@ -217,14 +217,15 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         self._stoken = self._cookies_dict.get("STOKEN", "")
 
     def _init_session(self):
-        """初始化 requests session"""
         self._session = requests.Session()
+        self._apply_proxy_to_session(self._session)
         self._session.cookies.update(self._cookies_dict)
 
     def _get_share_session(self) -> requests.Session:
         s = getattr(self._share_local, "session", None)
         if s is None:
             s = requests.Session()
+            self._apply_proxy_to_session(s)
             s.cookies.update(self._cookies_dict)
             self._share_local.session = s
         return s
@@ -386,12 +387,7 @@ class BaiduAdapter(BaseCloudDriveAdapter):
         }
 
         try:
-            resp = requests.post(
-                "https://tieba.baidu.com/c/s/login",
-                headers=headers,
-                data=data,
-                timeout=15,
-            )
+            resp = self._request_with_account_proxy("POST", "https://tieba.baidu.com/c/s/login", headers=headers, data=data, timeout=15)
             return resp.json()
         except Exception as e:
             logger.error(f"[Baidu] 获取用户信息失败: {e}")
@@ -1225,46 +1221,25 @@ class BaiduAdapter(BaseCloudDriveAdapter):
             return {"code": 1, "message": f"列出目录失败: {e}", "data": {"list": []}}
 
     def list_subtree_listall(
-        self,
-        remote_path: str,
-        *,
-        max_pages: int = 100,
-        limit: int = 1000,
-        order: str | None = None,
-        desc: int | None = None,
+        self, remote_path: str, *, max_pages: int = 100, limit: int = 1000,
+        order: str | None = None, desc: int | None = None, min_mtime_stop: int | None = None,
     ) -> Dict[str, Any]:
-        """v2.47.0 / v2.48.0: 百度网盘子目录分治递归拉取（`xpan/multimedia?method=listall&recursion=1`）。
-
-        严禁直接对根目录 `/` 调用；遇错误码或触及 max_pages 上限一律 Fail-Closed 返回 `truncated=True`。
-        """
+        """v2.47.0 / v3.3.0 WP-6: 百度网盘子目录分治递归拉取（支持时间水位早停；禁根目录 `/`）。"""
         if not self._session:
             return {"code": 1, "truncated": False, "message": "百度网盘客户端未初始化", "data": {"list": []}}
         norm_path = re.sub(r"/{2,}", "/", f"/{str(remote_path or '').strip()}").rstrip("/") or "/"
         if norm_path == "/":
-            return {
-                "code": 1,
-                "truncated": False,
-                "message": "安全护栏：禁止对百度网盘根目录 '/' 直接调用 listall，请按二级目录分治",
-                "data": {"list": []},
-            }
-
+            return {"code": 1, "truncated": False, "message": "安全护栏：禁止对百度网盘根目录 '/' 直接调用 listall，请按二级目录分治", "data": {"list": []}}
         eff_limit = max(100, min(int(limit or 1000), 1000))
         eff_max_pages = max(1, min(int(max_pages or 100), 500))
+        stop_wm = int(min_mtime_stop or 0) if (order == "time" and int(desc or 0) == 1) else 0
         url = f"{PAN_BAIDU_COM}/rest/2.0/xpan/multimedia"
         cursor = 0
         items_out: List[Dict[str, Any]] = []
         seen_paths: set[str] = set()
-
         try:
             for page_idx in range(1, eff_max_pages + 1):
-                params = {
-                    "method": "listall",
-                    "path": norm_path,
-                    "recursion": "1",
-                    "limit": str(eff_limit),
-                    "start": str(cursor),
-                    "web": "1",
-                }
+                params = {"method": "listall", "path": norm_path, "recursion": "1", "limit": str(eff_limit), "start": str(cursor), "web": "1"}
                 if order:
                     params["order"] = str(order).strip()
                 if desc is not None:
@@ -1272,64 +1247,39 @@ class BaiduAdapter(BaseCloudDriveAdapter):
                 resp = self._request("GET", url, params=params)
                 info = self._check_response(resp.json())
                 if not isinstance(info, dict):
-                    return {
-                        "code": 1,
-                        "truncated": True,
-                        "message": f"百度 listall 第 {page_idx} 页返回格式异常",
-                        "data": {"list": []},
-                    }
+                    return {"code": 1, "truncated": True, "message": f"百度 listall 第 {page_idx} 页返回格式异常", "data": {"list": []}}
                 errno = int(info.get("errno") or info.get("error_code") or 0)
                 if errno != 0:
-                    return {
-                        "code": errno,
-                        "truncated": True,
-                        "message": f"百度 listall 第 {page_idx} 页失败: {self._get_error_message(errno)}",
-                        "data": {"list": []},
-                    }
+                    return {"code": errno, "truncated": True, "message": f"百度 listall 第 {page_idx} 页失败: {self._get_error_message(errno)}", "data": {"list": []}}
                 batch = info.get("list") or []
+                page_min_mtime: int | None = None
                 for item in batch:
                     if not isinstance(item, dict):
                         continue
                     item_path = str(item.get("path") or "").strip()
-                    if not item_path:
-                        continue
-                    if item_path in seen_paths:
+                    if not item_path or item_path in seen_paths:
                         continue
                     seen_paths.add(item_path)
                     server_filename = str(item.get("server_filename") or item_path.rsplit("/", 1)[-1]).strip()
                     is_dir = int(item.get("isdir", 0) or 0) == 1
-                    items_out.append(
-                        {
-                            "fid": item_path,
-                            "file_name": server_filename,
-                            "file_type": 0 if is_dir else 1,
-                            "dir": is_dir,
-                            "size": int(item.get("size") or 0),
-                            "updated_at": int(item.get("server_mtime") or 0),
-                            "share_fid_token": str(item.get("fs_id") or ""),
-                            "path": item_path,
-                            "md5": str(item.get("md5") or ""),
-                        }
-                    )
+                    mtime_val = int(item.get("server_mtime") or 0)
+                    if mtime_val > 0 and (page_min_mtime is None or mtime_val < page_min_mtime):
+                        page_min_mtime = mtime_val
+                    items_out.append({
+                        "fid": item_path, "file_name": server_filename, "file_type": 0 if is_dir else 1, "dir": is_dir,
+                        "size": int(item.get("size") or 0), "updated_at": mtime_val,
+                        "share_fid_token": str(item.get("fs_id") or ""), "path": item_path, "md5": str(item.get("md5") or ""),
+                    })
                 has_more = int(info.get("has_more", 0) or 0) == 1
                 next_cursor = int(info.get("cursor") or 0)
+                if stop_wm > 0 and page_min_mtime is not None and page_min_mtime < stop_wm and has_more:
+                    return {"code": 0, "truncated": False, "early_stopped": True, "message": "early_stopped", "data": {"list": items_out}, "metadata": {"_total": len(items_out), "_pages": page_idx}}
                 if not has_more or not batch:
-                    return {
-                        "code": 0,
-                        "truncated": False,
-                        "message": "success",
-                        "data": {"list": items_out},
-                        "metadata": {"_total": len(items_out), "_pages": page_idx},
-                    }
+                    return {"code": 0, "truncated": False, "early_stopped": False, "message": "success", "data": {"list": items_out}, "metadata": {"_total": len(items_out), "_pages": page_idx}}
                 if next_cursor <= cursor:
                     next_cursor = cursor + len(batch)
                 if page_idx >= eff_max_pages:
-                    return {
-                        "code": 1,
-                        "truncated": True,
-                        "message": f"百度 listall 子树 {norm_path} 达到页数上限({eff_max_pages}页)仍有余量，已 Fail-Closed 回退标准 BFS",
-                        "data": {"list": []},
-                    }
+                    return {"code": 1, "truncated": True, "message": f"百度 listall 子树 {norm_path} 达到页数上限({eff_max_pages}页)仍有余量，已 Fail-Closed 回退标准 BFS", "data": {"list": []}}
                 cursor = next_cursor
         except Exception as exc:
             return {

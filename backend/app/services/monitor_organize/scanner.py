@@ -21,14 +21,12 @@ from app.core.settings import get_settings
 from app.extensions.runtime.drama_executor import get_fid, get_name, get_updated_at, is_dir
 from app.models.monitor_file_record import MonitorFileRecord
 from app.models.monitor_source import MonitorSource
+from app.services.media_parser.types import VIDEO_EXTS as _CANONICAL_VIDEO_EXTS
 
 logger = logging.getLogger(__name__)
 
-# 与站点既有的视频扩展名白名单保持一致（drama/guessit 那一套常用格式）
-DEFAULT_VIDEO_EXTS: tuple[str, ...] = (
-    ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
-    ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v",
-)
+# 与全站 media_parser.types.VIDEO_EXTS 单一真相源对齐
+DEFAULT_VIDEO_EXTS: tuple[str, ...] = tuple(sorted(_CANONICAL_VIDEO_EXTS))
 
 # F-061: 离线磁力下载未完成临时后缀黑名单与常见 BT 杂文件忽略项
 INCOMPLETE_SUFFIXES: tuple[str, ...] = (
@@ -37,6 +35,7 @@ INCOMPLETE_SUFFIXES: tuple[str, ...] = (
 )
 OFFLINE_BT_IGNORE_DIRS: frozenset[str] = frozenset({"sample", "samples", "extras", "featurettes"})
 BLURAY_DVD_DISC_DIRS: frozenset[str] = frozenset({"bdmv", "video_ts", "certificate"})
+IGNORE_MARKER_FILES: frozenset[str] = frozenset({".ignore", ".nomedia"})
 OFFLINE_BT_IGNORE_TOKENS: tuple[str, ...] = ("sample", "readme", "广告", ".exe", ".url", ".lnk")
 
 # 安全阀：避免一次扫描把网盘或本地根拖爆（F-088：目录上限支持 MONITOR_MAX_WALK_DIRS 配置）
@@ -178,14 +177,27 @@ def extract_dir_fid(adapter: Any, dir_path: str) -> str | None:
 
 
 def list_children(adapter: Any, pdir_fid: str) -> list[dict[str, Any]]:
-    """ls_dir 的统一取数口（不同适配器返回结构一致，都在 data.list）。"""
-    response = adapter.ls_dir(pdir_fid, max_items=0) or {}
+    """ls_dir 的统一取数口（v3.3.0 WP-6 Fail-Closed：异常码/非 dict/缺列表必抛异常绝不伪装空目录）。"""
+    response = adapter.ls_dir(pdir_fid, max_items=0)
     if not isinstance(response, dict):
-        return []
-    data = response.get("data") or {}
-    if not isinstance(data, dict):
-        return []
-    raw = data.get("list") or []
+        raise RuntimeError(f"ls_dir 返回非对象（{type(response).__name__}）pdir_fid={pdir_fid}")
+    code = response.get("code", 0)
+    if response.get("ok") is False or code not in (0, "0", None, 200):
+        msg = str(response.get("message") or response.get("msg") or response.get("error") or "")
+        raise RuntimeError(f"ls_dir 返回错误码 code={code!r} pdir_fid={pdir_fid} msg={msg[:160]}")
+    if "data" in response:
+        data = response.get("data")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"ls_dir 返回非法 data 字段（{type(data).__name__}）pdir_fid={pdir_fid}")
+        raw = data.get("list")
+        if not isinstance(raw, list):
+            raise RuntimeError(f"ls_dir 缺少有效 data.list 字段 pdir_fid={pdir_fid}")
+    elif "list" in response:
+        raw = response.get("list")
+        if not isinstance(raw, list):
+            raise RuntimeError(f"ls_dir 缺少有效 list 字段 pdir_fid={pdir_fid}")
+    else:
+        raise RuntimeError(f"ls_dir 响应缺少 data/list 字段 pdir_fid={pdir_fid}")
     return [item for item in raw if isinstance(item, dict)]
 
 
@@ -222,6 +234,10 @@ def walk_videos(
         child_dir_names = {get_name(c).strip().lower() for c in children if is_dir(c) and get_name(c).strip()}
         if child_dir_names & {"bdmv", "video_ts"}:
             logger.info("检测到蓝光/DVD 原盘结构目录（BDMV/VIDEO_TS），整棵跳过防拆毁 dir=%s", rel_dir or "/")
+            continue
+        child_file_names = {get_name(c).strip().lower() for c in children if not is_dir(c) and get_name(c).strip()}
+        if child_file_names & IGNORE_MARKER_FILES:
+            logger.info("检测到跳过标记文件（.ignore/.nomedia），整棵目录跳过 dir=%s", rel_dir or "/")
             continue
 
         for item in children:
@@ -308,6 +324,11 @@ def walk_local_videos(
     dirs_scanned = 0
 
     for current, dirnames, filenames in os.walk(root):
+        lower_files = {str(fn).strip().lower() for fn in filenames if str(fn).strip()}
+        if lower_files & IGNORE_MARKER_FILES:
+            logger.info("本地扫描检测到跳过标记文件（.ignore/.nomedia），整棵跳过 dir=%s", current)
+            dirnames[:] = []
+            continue
         if not recursive:
             dirnames[:] = []
         else:
@@ -383,15 +404,10 @@ def scan_source(
         resolve_monitor_strategy,
     )
     from app.services.monitor_organize.strategy_scanners import (
-        StrategyScanResult,
-        _rel_matches_prefix,
-        _unsettled_parent_rels,
-        commit_strategy_state_after_scan,
-        try_scan_115_life_event,
-        try_scan_aliyun_openapi_shortcut,
-        try_scan_baidu_fast_listall,
-        walk_local_videos_smart,
-        walk_videos_with_mtime_prune,
+        StrategyScanResult, _rel_matches_prefix, _unsettled_parent_rels,
+        commit_strategy_state_after_scan, try_scan_115_life_event,
+        try_scan_aliyun_openapi_shortcut, try_scan_baidu_fast_listall,
+        try_scan_cloud_dirty_dirs, walk_local_videos_smart, walk_videos_with_mtime_prune,
     )
 
     limit_dirs = _default_max_walk_dirs()
@@ -469,106 +485,68 @@ def scan_source(
             outcome.errors.append(f"无法解析监控目录 fid：{source.dir_path}")
             return outcome
 
-        # v2.50.0 (M-14) / v2.50.1: 站内直推唤醒（internal_hook）与离线完成联动（offline_complete）
-        # 明确已知云盘有新文件落盘（且 115 离线不产生生活事件），必须绕过无变更短路与 mtime_prune 确保必检出
         trig_low = str(trigger or "").strip().lower()
         is_internal_wakeup = trig_low in {"internal_hook", "offline_complete"}
         bypass_shortcuts = bool(is_manual_full or is_internal_wakeup)
 
-        # 1) 115 生活事件增量驱动
-        if resolved.strategy == "life_event" and not bypass_shortcuts:
-            strat_res = try_scan_115_life_event(
-                db,
-                source=source,
-                adapter=adapter,
-                root_fid=str(root_fid),
-                existing=existing,
-                state=prev_state,
-                exts=exts,
-                exclude_keywords=exclude_kws,
-                offline_mode=offline_mode,
-                max_dirs=limit_dirs,
-                max_files=MAX_WALK_FILES,
-                list_children_fn=list_children,
-                is_video_name_fn=is_video_name,
-                is_offline_bt_junk_fn=is_offline_bt_junk,
-                get_size_fn=_get_size,
-                join_rel_fn=_join_rel,
-                scanned_file_cls=ScannedFile,
-                bluray_dirs=BLURAY_DVD_DISC_DIRS,
-                offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
+        # 0) v3.3.0 WP-6: 云盘分支真实消费 dirty_rel_dirs 定向子树快扫（不因 internal_hook 退化全树 BFS）
+        if dirty_rel_dirs and not is_manual_full:
+            strat_res = try_scan_cloud_dirty_dirs(
+                source=source, adapter=adapter, root_fid=str(root_fid), dirty_rel_dirs=dirty_rel_dirs,
+                existing=existing, state=prev_state, exts=exts, exclude_keywords=exclude_kws,
+                offline_mode=offline_mode, max_dirs=limit_dirs, max_files=MAX_WALK_FILES,
+                extract_dir_fid_fn=extract_dir_fid, list_children_fn=list_children,
+                is_video_name_fn=is_video_name, is_offline_bt_junk_fn=is_offline_bt_junk,
+                get_size_fn=_get_size, join_rel_fn=_join_rel, scanned_file_cls=ScannedFile,
+                bluray_dirs=BLURAY_DVD_DISC_DIRS, offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
             )
 
-        # 2) 阿里云盘 OpenAPI openFile/search 无变更短路
+        # 1) 115 生活事件增量驱动
+        if strat_res is None and resolved.strategy == "life_event" and not bypass_shortcuts:
+            strat_res = try_scan_115_life_event(
+                db, source=source, adapter=adapter, root_fid=str(root_fid), existing=existing, state=prev_state,
+                exts=exts, exclude_keywords=exclude_kws, offline_mode=offline_mode, max_dirs=limit_dirs,
+                max_files=MAX_WALK_FILES, list_children_fn=list_children, is_video_name_fn=is_video_name,
+                is_offline_bt_junk_fn=is_offline_bt_junk, get_size_fn=_get_size, join_rel_fn=_join_rel,
+                scanned_file_cls=ScannedFile, bluray_dirs=BLURAY_DVD_DISC_DIRS, offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
+            )
+
+        # 2) 阿里云盘 OpenAPI openFile/search 按 parent_file_id 定向查与无变更短路
         if strat_res is None and resolved.strategy == "mtime_prune" and not bypass_shortcuts:
             if str(drive_type or "").strip().lower() in {"aliyun", "alipan", "ali"}:
                 strat_res = try_scan_aliyun_openapi_shortcut(
-                    source=source,
-                    adapter=adapter,
-                    existing=existing,
-                    state=prev_state,
+                    source=source, adapter=adapter, existing=existing, state=prev_state, root_fid=str(root_fid),
                 )
 
-        # 3) 百度非根目录 listall 时间倒序递归
+        # 3) 百度非根目录 listall 时间倒序递归（支持时间水位早停）
         if strat_res is None and resolved.strategy == "fast_listall":
             strat_res = try_scan_baidu_fast_listall(
-                source=source,
-                adapter=adapter,
-                exts=exts,
-                exclude_keywords=exclude_kws,
-                offline_mode=offline_mode,
-                max_files=MAX_WALK_FILES,
-                is_video_name_fn=is_video_name,
-                is_offline_bt_junk_fn=is_offline_bt_junk,
-                get_size_fn=_get_size,
-                scanned_file_cls=ScannedFile,
-                bluray_dirs=BLURAY_DVD_DISC_DIRS,
-                offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
+                source=source, adapter=adapter, exts=exts, exclude_keywords=exclude_kws,
+                offline_mode=offline_mode, max_files=MAX_WALK_FILES, is_video_name_fn=is_video_name,
+                is_offline_bt_junk_fn=is_offline_bt_junk, get_size_fn=_get_size, scanned_file_cls=ScannedFile,
+                bluray_dirs=BLURAY_DVD_DISC_DIRS, offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
+                state=prev_state, existing=existing, is_manual_full=is_manual_full,
             )
             if strat_res is not None:
-                was_full_reconcile = True
+                was_full_reconcile = not bool(strat_res.partial)
 
-        # 4) 叶子目录专用 mtime 剪枝或标准全树遍历（Fail-Closed 兜底）
+        # 4) 叶子目录专用 mtime 剪枝或标准全树遍历（阿里无 OpenAPI 令牌诚实回退全树遍历）
         if strat_res is None:
             prev_leaf_dirs = set(prev_state.get("leaf_dirs") or ())
             next_leaf_dirs: set[str] = set()
+            is_aliyun = str(drive_type or "").strip().lower() in {"aliyun", "alipan", "ali"}
+            aliyun_has_open = (not is_aliyun) or bool(getattr(adapter, "_get_open_access_token", lambda: True)())
             enable_cloud_prune = (
-                resolved.strategy == "mtime_prune"
-                and not bypass_shortcuts
-                and bool(prev_dir_mtimes)
-                and bool(prev_leaf_dirs)
-                and not needs_full_reconcile(prev_state)
+                resolved.strategy == "mtime_prune" and aliyun_has_open and not bypass_shortcuts
+                and bool(prev_dir_mtimes) and bool(prev_leaf_dirs) and not needs_full_reconcile(prev_state)
             )
-            (
-                files_list,
-                dirs_cnt,
-                errs_list,
-                pruned_cnt,
-                pruned_pfxs,
-                next_mtimes,
-                dir_fid_map,
-            ) = walk_videos_with_mtime_prune(
-                adapter,
-                str(root_fid),
-                recursive=bool(source.recursive),
-                exts=exts,
-                exclude_keywords=exclude_kws,
-                offline_mode=offline_mode,
-                max_dirs=limit_dirs,
-                max_files=MAX_WALK_FILES,
-                enable_prune=enable_cloud_prune,
-                prev_dir_mtimes=prev_dir_mtimes,
-                unsettled_rels=unsettled_rels,
-                list_children_fn=list_children,
-                is_video_name_fn=is_video_name,
-                is_offline_bt_junk_fn=is_offline_bt_junk,
-                get_size_fn=_get_size,
-                join_rel_fn=_join_rel,
-                scanned_file_cls=ScannedFile,
-                bluray_dirs=BLURAY_DVD_DISC_DIRS,
-                offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS,
-                prev_leaf_dirs=prev_leaf_dirs,
-                next_leaf_dirs_out=next_leaf_dirs,
+            files_list, dirs_cnt, errs_list, pruned_cnt, pruned_pfxs, next_mtimes, dir_fid_map = walk_videos_with_mtime_prune(
+                adapter, str(root_fid), recursive=bool(source.recursive), exts=exts, exclude_keywords=exclude_kws,
+                offline_mode=offline_mode, max_dirs=limit_dirs, max_files=MAX_WALK_FILES, enable_prune=enable_cloud_prune,
+                prev_dir_mtimes=prev_dir_mtimes, unsettled_rels=unsettled_rels, list_children_fn=list_children,
+                is_video_name_fn=is_video_name, is_offline_bt_junk_fn=is_offline_bt_junk, get_size_fn=_get_size,
+                join_rel_fn=_join_rel, scanned_file_cls=ScannedFile, bluray_dirs=BLURAY_DVD_DISC_DIRS,
+                offline_ignore_dirs=OFFLINE_BT_IGNORE_DIRS, prev_leaf_dirs=prev_leaf_dirs, next_leaf_dirs_out=next_leaf_dirs,
             )
             detail_msg = (
                 "离线完成联动即时扫描"
@@ -616,6 +594,11 @@ def scan_source(
     outcome.fast_skipped = strat_res.fast_skipped
 
     now = _now()
+    trig_norm = str(trigger or "").strip().lower()
+    req_settle = int(getattr(source, "settle_scans", 0) or 0)
+    if offline_mode and req_settle <= 0:
+        req_settle = 2
+    exempt_settle = (not is_local_source(source)) and (trig_norm in {"internal_hook", "offline_complete"})
     seen_fids: set[str] = set()
     for item in files:
         if item.fid in seen_fids:
@@ -623,22 +606,13 @@ def scan_source(
         seen_fids.add(item.fid)
         record = existing.get(item.fid)
         if record is None:
+            init_stable = req_settle if (exempt_settle and not is_incomplete_name(item.name)) else 0
             record = MonitorFileRecord(
-                source_id=source.id,
-                fid=item.fid,
-                name=item.name,
-                rel_path=item.rel_path,
-                parent_rel=item.parent_rel,
-                size=item.size,
-                updated_at_raw=item.updated_at,
-                fingerprint=item.fingerprint,
-                stable_scans=0,
-                status="pending",
-                first_seen_at=now,
-                scanned_at=now,
+                source_id=source.id, fid=item.fid, name=item.name, rel_path=item.rel_path, parent_rel=item.parent_rel,
+                size=item.size, updated_at_raw=item.updated_at, fingerprint=item.fingerprint,
+                stable_scans=init_stable, status="pending", first_seen_at=now, scanned_at=now,
             )
             db.add(record)
-            # v2.50.0 (B-10): 立刻回写 existing[item.fid]，杜绝同批重复 fid 触发 UNIQUE IntegrityError
             existing[item.fid] = record
             outcome.new_files.append(record)
             outcome.seen.append(record)
@@ -665,8 +639,7 @@ def scan_source(
         record.fingerprint = item.fingerprint
         record.scanned_at = now
         if changed or reentered:
-            # 文件被替换/重传、仍在下载增长或从目标库回流源目录：清零停稳计数并重新识别
-            record.stable_scans = 0
+            record.stable_scans = req_settle if (exempt_settle and not is_incomplete_name(item.name)) else 0
             record.status = "pending"
             record.identified_json = None
             record.plan_json = None

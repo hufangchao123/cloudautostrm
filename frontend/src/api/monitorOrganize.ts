@@ -38,6 +38,7 @@ import type {
   RunBoardResult,
   ScanPreviewResult,
   StopTaskResult,
+  TmdbEpisodeGroupsOut,
   VarietyEpisodeMode,
   VarietyEpisodeModeOut,
   VisionIdentifyResult,
@@ -138,8 +139,19 @@ export async function fetchOrganizeTaskRuns(taskId: number, limit = 20, signal?:
   return data
 }
 
-export async function fetchOrganizeRunDetail(taskId: number, runId: number, signal?: AbortSignal) {
-  const { data } = await http.get<OrganizeRunDetail>(`/monitor-organize/tasks/${taskId}/runs/${runId}`, { signal })
+export async function fetchOrganizeRunDetail(
+  taskId: number,
+  runId: number,
+  paramsOrSignal?: { include_items?: boolean; log_tail?: number } | AbortSignal,
+  signalArg?: AbortSignal,
+) {
+  const isSignal = typeof AbortSignal !== 'undefined' && paramsOrSignal instanceof AbortSignal
+  const params = isSignal ? undefined : paramsOrSignal
+  const signal = isSignal ? paramsOrSignal : signalArg
+  const { data } = await http.get<OrganizeRunDetail>(`/monitor-organize/tasks/${taskId}/runs/${runId}`, {
+    params,
+    signal,
+  })
   return data
 }
 
@@ -363,6 +375,14 @@ export async function fetchAIModels(payload: AIModelsFetchPayload = {}) {
   const { data } = await http.post<AIModelsFetchResult>(
     '/monitor-organize/ai-config/models',
     payload,
+    { ...SILENT, timeout: 30000 },
+  )
+  return data
+}
+
+export async function fetchTmdbTvEpisodeGroups(tmdbId: number) {
+  const { data } = await http.get<TmdbEpisodeGroupsOut>(
+    `/media-organize/tmdb/tv/${encodeURIComponent(String(tmdbId))}/episode-groups`,
     { ...SILENT, timeout: 30000 },
   )
   return data

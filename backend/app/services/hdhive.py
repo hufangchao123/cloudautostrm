@@ -122,6 +122,10 @@ def unlock_resource(
     return {"ok": True, "message": "解锁成功", "share_url": share_url, "points": account.points}
 
 
+def list_hdhive_accounts(db: Session) -> list[HDHiveAccount]:
+    return list(db.scalars(select(HDHiveAccount).order_by(HDHiveAccount.id.asc())).all())
+
+
 def run_due_hdhive_checkins(db: Session) -> dict[str, int]:
     """为所有启用且开启自动签到、今日尚未签到的 HDHive 账号执行签到。"""
     today = _now().date()

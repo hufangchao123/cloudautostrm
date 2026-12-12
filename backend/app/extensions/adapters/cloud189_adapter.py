@@ -15,7 +15,11 @@ from xml.etree import ElementTree as ET
 
 import requests
 
-from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.extensions.adapters.base_adapter import (
+    AdapterProtocolError,
+    BaseCloudDriveAdapter,
+    parse_remote_timestamp_s,
+)
 from app.extensions.adapters.drive_auth import DriveAuthRequired
 
 logger = logging.getLogger(__name__)
@@ -206,6 +210,8 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         self._password = self._cookie_kv.get("password") or self._cookie_kv.get("passWord") or ""
         self._ssoncookie = self._cookie_kv.get("ssoncookie") or self._cookie_kv.get("SSON") or ""
         self._family_id = (self._cookie_kv.get("family_id") or self._cookie_kv.get("familyId") or "").strip()
+        raw_space = str(self._cookie_kv.get("storage_space") or "personal").strip().lower()
+        self._storage_space = "family" if (raw_space == "family" and self._family_id) else "personal"
         self._protocol = (self._cookie_kv.get("protocol") or "pc").strip().lower()
         self._account_name = self._cookie_kv.get("name") or account_name or f"cloud189用户{self.index}"
         self._debug = (
@@ -213,7 +219,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             or os.environ.get("CLOUD_AUTO_SAVE_CLOUD189_DEBUG", "").strip() == "1"
         )
 
-        self._session = requests.Session()
+        self._session = self._apply_proxy_to_session(requests.Session())
         self._session.headers.update(
             {
                 "User-Agent": self.WEB_USER_AGENT,
@@ -484,6 +490,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             raise RuntimeError("请先在账号配置中填写天翼云盘账号与密码，再获取 302 令牌")
 
         session = requests.Session()
+        self._apply_proxy_to_session(session)
         session.headers.update(
             {
                 "User-Agent": self.WEB_USER_AGENT,
@@ -544,6 +551,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return None
 
         session = requests.Session()
+        self._apply_proxy_to_session(session)
         session.headers.update(
             {
                 "User-Agent": self.WEB_USER_AGENT,
@@ -1204,45 +1212,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             raise RuntimeError(f"天翼批量{action_label}存在失败项（{'，'.join(detail_parts)}）")
 
     def _parse_time_to_ts(self, v: Any) -> int:
-        if v is None or isinstance(v, bool):
-            return 0
-        if isinstance(v, (int, float)):
-            if not math.isfinite(v) or v <= 0:
-                return 0
-            return int(v) // 1000 if v > 10_000_000_000 else int(v)
-        s = str(v).strip()
-        if not s:
-            return 0
-        if s.startswith("-") and s[1:].isdigit():
-            return 0
-        if s.isdigit():
-            try:
-                n = int(s)
-                if n <= 0:
-                    return 0
-                return n // 1000 if n > 10_000_000_000 else n
-            except Exception as exc:
-                logger.debug("[cloud189] parse numeric ts failed val=%r err=%s", s, exc)
-                return 0
-        try:
-            iso_s = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
-            dt = datetime.fromisoformat(iso_s)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=self._CN_TZ)
-            ts = int(dt.timestamp())
-            return ts if ts > 0 else 0
-        except Exception as exc:
-            logger.debug("[cloud189] fromisoformat failed val=%r err=%s", s, exc)
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
-            try:
-                part = s[:19] if "%H" in fmt else s[:10]
-                dt = datetime.strptime(part, fmt).replace(tzinfo=self._CN_TZ)
-                ts = int(dt.timestamp())
-                return ts if ts > 0 else 0
-            except Exception as exc:
-                logger.debug("[cloud189] strptime mismatch fmt=%s val=%r err=%s", fmt, s[:19], exc)
-                continue
-        return 0
+        return parse_remote_timestamp_s(v, naive_tz=self._CN_TZ)
 
     def _rsa_encrypt(self, text: str) -> str:
         try:
@@ -1512,7 +1482,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 if k in j:
                     ctx[k] = j.get(k)
             raise Cloud189SecondValidRequired(msg, ctx)
-        msg = (j or {}).get("msg") if isinstance(j, dict) else ""
+        err_code = str((j or {}).get("errorCode") or (j or {}).get("result") or "").strip() if isinstance(j, dict) else ""
+        msg = str((j or {}).get("msg") or (j or {}).get("errorMsg") or "").strip() if isinstance(j, dict) else ""
+        if err_code and err_code not in msg:
+            msg = f"{msg} (errorCode={err_code})" if msg else f"登录失败 (errorCode={err_code})"
         raise RuntimeError(msg or "登录失败")
 
     def _second_valid_submit_password(self, login_params: Dict[str, Any], ap_token: str, username: str, password: str) -> Dict[str, Any]:
@@ -1871,32 +1844,62 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                 self.last_init_error = "缺少天翼云盘有效 Cookie 或账号密码，请扫码登录或填写账号密码"
             return False
 
-        try:
-            self._login_by_username_password(self._user_name, self._password, "")
-        except Cloud189CaptchaRequired as e:
-            self._auth_state = {"method": "captcha", "context": dict(e.context or {})}
-            raise DriveAuthRequired(
-                method="captcha",
-                message="cloud189 登录需要验证码",
-                payload={"image_base64": base64.b64encode(e.image_bytes or b"").decode("utf-8")},
-                adapter=self,
-            )
-        except Cloud189SecondValidRequired as e:
-            ctx = dict(e.context or {})
-            self._auth_state = {"method": "sms", "context": ctx}
-            raise DriveAuthRequired(
-                method="sms",
-                message=str(e) or "需要二次设备校验",
-                payload={
-                    "mobile": self._mask_mobile(str(ctx.get("mobile") or "")),
-                    "show_name": str(ctx.get("showName") or ""),
-                    "second_mode": str(ctx.get("second_mode") or ""),
-                },
-                adapter=self,
-            )
+        from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
 
-        self._finalize_login()
-        return True
+        acc_name = str(getattr(self, "account_name", "") or self._account_name or "").strip() or None
+        with token_refresh_lock_context("cloud189", acc_name) as latest_cfg:
+            if isinstance(latest_cfg, dict):
+                db_sson = str(latest_cfg.get("ssoncookie") or latest_cfg.get("SSON") or "").strip()
+                db_cjar = str(latest_cfg.get("cookiejar") or "").strip()
+                cur_sson = str(self._ssoncookie or self._cookie_kv.get("SSON") or "").strip()
+                if (db_sson and db_sson != cur_sson) or (db_cjar and db_cjar != str(self._cookie_kv.get("cookiejar") or "").strip()):
+                    if db_sson:
+                        self._ssoncookie = db_sson
+                        self._cookie_kv["SSON"] = db_sson
+                        self._cookie_kv["ssoncookie"] = db_sson
+                    if db_cjar:
+                        self._cookie_kv["cookiejar"] = db_cjar
+                    try:
+                        if self._login_by_cookie():
+                            info = self._get_logined_infos() or {}
+                            if info.get("userId"):
+                                self.is_active = True
+                                self.nickname = info.get("nickname") or self._account_name
+                                logger.info("[cloud189] 跨进程锁内回读到其他进程刷新后的最新 SSON，跳过重复密码登录")
+                                return True
+                    except Exception as dbl_exc:
+                        logger.debug("[cloud189] 锁内双检 SSON 验证失败，继续密码重登: %s", dbl_exc)
+                if latest_cfg.get("__lock_timeout__"):
+                    self.last_init_error = "获取天翼云盘跨进程重登锁超时，放弃并发重复登录"
+                    logger.warning("[cloud189] %s", self.last_init_error)
+                    return False
+
+            try:
+                self._login_by_username_password(self._user_name, self._password, "")
+            except Cloud189CaptchaRequired as e:
+                self._auth_state = {"method": "captcha", "context": dict(e.context or {})}
+                raise DriveAuthRequired(
+                    method="captcha",
+                    message="cloud189 登录需要验证码",
+                    payload={"image_base64": base64.b64encode(e.image_bytes or b"").decode("utf-8")},
+                    adapter=self,
+                )
+            except Cloud189SecondValidRequired as e:
+                ctx = dict(e.context or {})
+                self._auth_state = {"method": "sms", "context": ctx}
+                raise DriveAuthRequired(
+                    method="sms",
+                    message=str(e) or "需要二次设备校验",
+                    payload={
+                        "mobile": self._mask_mobile(str(ctx.get("mobile") or "")),
+                        "show_name": str(ctx.get("showName") or ""),
+                        "second_mode": str(ctx.get("second_mode") or ""),
+                    },
+                    adapter=self,
+                )
+
+            self._finalize_login()
+            return True
 
     def _ensure_login(self):
         if getattr(self, "is_active", False):
@@ -2677,200 +2680,117 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             return "-11"
         return str(fid)
 
+    def _convert_cloud189_entry(self, it: Dict[str, Any], *, is_root: bool, from_folder_list: bool = False) -> Dict[str, Any]:
+        is_folder = bool(it.get("isFolder")) if is_root else (from_folder_list or ("fileCount" in it) or bool(it.get("isFolder")))
+        content_hash = "" if is_folder else str(it.get("md5") or it.get("fileMd5") or it.get("content_hash") or "").strip().lower()
+        return {
+            "fid": str(it.get("fileId" if is_root else "id", "") or ""),
+            "file_name": self._normalize_cloud189_name(it.get("fileName" if is_root else "name")),
+            "dir": bool(is_folder),
+            "size": (it.get("fileSize", 0) if is_root else it.get("size", 0)) or 0,
+            "updated_at": self._parse_time_to_ts(it.get("lastOpTime") or it.get("createTime" if is_root else "createDate")),
+            "content_hash": content_hash,
+            "share_fid_token": "",
+        }
+
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
+        from app.extensions.runtime.drive_op import is_adapter_throttle_bypassed
+
+        def _after_page() -> None:
+            if not is_adapter_throttle_bypassed():
+                time.sleep(0.1)
+
         try:
             self._ensure_login()
+            from app.extensions.adapters.cloud189_family_ops import is_family_storage_space, list_family_dir
+            if is_family_storage_space(self):
+                return list_family_dir(self, pdir_fid, max_items=max_items)
             fid = self._map_root_fid(pdir_fid)
+            host_url = self.get_effective_base_url(self.HOST_URL)
+            init_page_size = self.get_effective_page_size(500, max_size=500)
             if str(fid) == "-11":
-                url = f"{self.HOST_URL}/api/portal/listFiles.action"
-                merged: List[Dict[str, Any]] = []
-                seen_fids: set[str] = set()
-                page = 1
-                root_page_size = 500
-                fallback_sizes = [200, 60]
+                url = f"{host_url}/api/portal/listFiles.action"
+                page_sz = [init_page_size]
+                fallback_sizes = [s for s in (200, 60) if s < init_page_size]
+
+                def _fetch_root(page: int, _size: int) -> tuple[list[Any], Optional[int], Optional[bool]]:
+                    while True:
+                        j = self._request_json(
+                            "GET",
+                            url,
+                            params={"fileId": "-11", "pageNum": page, "pageSize": page_sz[0], "noCache": str(time.time())},
+                            timeout=15,
+                        )
+                        if page == 1 and fallback_sizes and (not isinstance(j, dict) or self._has_api_error(j) or "data" not in j):
+                            page_sz[0] = fallback_sizes.pop(0)
+                            continue
+                        break
+                    if not isinstance(j, dict) or self._has_api_error(j) or "data" not in j:
+                        err_detail = (j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")) if isinstance(j, dict) else "invalid response"
+                        raise RuntimeError(f"获取天翼根目录列表失败: {err_detail}")
+                    data = j.get("data")
+                    if not isinstance(data, list):
+                        raise AdapterProtocolError("protocol_drift: 天翼根目录列表响应 data 字段缺失或非 list", reason="invalid_root_data_type", protocol_drift=True)
+                    rc = j.get("recordCount")
+                    total_hint = rc if isinstance(rc, int) and rc >= 0 else None
+                    return data, total_hint, (True if total_hint is None else None)
+
+                merged = self._paginate_by_page(
+                    _fetch_root,
+                    convert_item=lambda it: self._convert_cloud189_entry(it, is_root=True) if isinstance(it, dict) else None,
+                    page_size=init_page_size,
+                    max_pages=100,
+                    max_items=max_items,
+                    drive_label="天翼根目录",
+                    on_after_page=_after_page,
+                )
+                return {"code": 0, "message": "success", "data": {"list": merged}}
+
+            url = f"{host_url}/api/open/file/listFiles.action"
+            sub_sz = [init_page_size]
+            sub_fallback = [s for s in (200, 60) if s < init_page_size]
+
+            def _fetch_sub(page: int, _size: int) -> tuple[list[Any], Optional[int], Optional[bool]]:
                 while True:
                     j = self._request_json(
                         "GET",
                         url,
                         params={
-                            "fileId": "-11",
-                            "pageNum": page,
-                            "pageSize": root_page_size,
-                            "noCache": str(time.time()),
+                            "folderId": str(fid), "orderBy": "lastOpTime", "descending": "true",
+                            "pageNum": page, "pageSize": sub_sz[0], "iconOption": 5, "mediaType": 0, "noCache": str(time.time()),
                         },
                         timeout=15,
                     )
-                    if (
-                        page == 1
-                        and fallback_sizes
-                        and (not isinstance(j, dict) or self._has_api_error(j) or "data" not in j)
-                    ):
-                        root_page_size = fallback_sizes.pop(0)
+                    if page == 1 and sub_fallback and (not isinstance(j, dict) or self._has_api_error(j) or not isinstance(j.get("fileListAO"), dict)):
+                        sub_sz[0] = sub_fallback.pop(0)
                         continue
-                    if not isinstance(j, dict) or self._has_api_error(j) or "data" not in j:
-                        err_detail = (
-                            j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")
-                            if isinstance(j, dict)
-                            else "invalid response"
-                        )
-                        raise RuntimeError(f"获取天翼根目录列表失败: {err_detail}")
-                    data = j.get("data")
-                    if not isinstance(data, list):
-                        return {
-                            "code": 1,
-                            "protocol_drift": True,
-                            "protocol_drift_reason": "invalid_root_data_type",
-                            "message": "protocol_drift: 天翼根目录列表响应 data 字段缺失或非 list",
-                            "data": {"list": []},
-                        }
-                    added_in_page = 0
-                    for it in data:
-                        if not isinstance(it, dict):
-                            continue
-                        item_fid = str(it.get("fileId", "") or "")
-                        if item_fid and item_fid in seen_fids:
-                            continue
-                        if item_fid:
-                            seen_fids.add(item_fid)
-                        is_folder = bool(it.get("isFolder"))
-                        content_hash = (
-                            ""
-                            if is_folder
-                            else str(it.get("md5") or it.get("fileMd5") or it.get("content_hash") or "").strip().lower()
-                        )
-                        merged.append(
-                            {
-                                "fid": item_fid,
-                                "file_name": self._normalize_cloud189_name(it.get("fileName")),
-                                "dir": bool(is_folder),
-                                "size": it.get("fileSize", 0) or 0,
-                                "updated_at": self._parse_time_to_ts(it.get("lastOpTime") or it.get("createTime")),
-                                "content_hash": content_hash,
-                                "share_fid_token": "",
-                            }
-                        )
-                        added_in_page += 1
-                    if max_items > 0 and len(merged) >= max_items:
-                        merged = merged[:max_items]
-                        break
-                    record_count = j.get("recordCount")
-                    if isinstance(record_count, int) and record_count >= 0 and len(merged) >= record_count:
-                        break
-                    if not data or added_in_page == 0:
-                        break
-                    page += 1
-                    if page > 100:
-                        raise RuntimeError(
-                            f"天翼根目录分页超过上限(100页)，已拉取 {len(merged)} 项，拒绝返回截断列表"
-                        )
-                    from app.extensions.runtime.drive_op import is_adapter_throttle_bypassed
-
-                    if not is_adapter_throttle_bypassed():
-                        time.sleep(0.1)
-                if max_items > 0 and len(merged) > max_items:
-                    merged = merged[:max_items]
-                return {"code": 0, "message": "success", "data": {"list": merged}}
-
-            url = f"{self.HOST_URL}/api/open/file/listFiles.action"
-            merged: List[Dict[str, Any]] = []
-            seen_fids: set[str] = set()
-            page = 1
-            sub_page_size = 500
-            sub_fallback_sizes = [200, 60]
-            while True:
-                params = {
-                    "folderId": str(fid),
-                    "orderBy": "lastOpTime",
-                    "descending": "true",
-                    "pageNum": page,
-                    "pageSize": sub_page_size,
-                    "iconOption": 5,
-                    "mediaType": 0,
-                    "noCache": str(time.time()),
-                }
-                j = self._request_json("GET", url, params=params, timeout=15)
-                if (
-                    page == 1
-                    and sub_fallback_sizes
-                    and (not isinstance(j, dict) or self._has_api_error(j) or not isinstance(j.get("fileListAO"), dict))
-                ):
-                    sub_page_size = sub_fallback_sizes.pop(0)
-                    continue
+                    break
                 if not isinstance(j, dict) or self._has_api_error(j) or not isinstance(j.get("fileListAO"), dict):
-                    err_detail = (
-                        j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")
-                        if isinstance(j, dict)
-                        else "invalid response"
-                    )
+                    err_detail = (j.get("res_message") or j.get("errorMsg") or j.get("res_code") or j.get("errorCode")) if isinstance(j, dict) else "invalid response"
                     raise RuntimeError(f"获取天翼子目录列表失败: {err_detail}")
                 ao = j["fileListAO"]
-                has_folder_key = "folderList" in ao
-                has_file_key = "fileList" in ao
-                raw_folders = ao.get("folderList")
-                raw_files = ao.get("fileList")
-                if (
-                    (not has_folder_key and not has_file_key)
-                    or (raw_folders is not None and not isinstance(raw_folders, list))
-                    or (raw_files is not None and not isinstance(raw_files, list))
-                ):
-                    return {
-                        "code": 1,
-                        "protocol_drift": True,
-                        "protocol_drift_reason": "missing_fileListAO_lists",
-                        "message": "protocol_drift: 天翼子目录 fileListAO 缺少 folderList/fileList 列表字段",
-                        "data": {"list": []},
-                    }
-                folder_list = raw_folders or []
-                file_list = raw_files or []
+                raw_folders, raw_files = ao.get("folderList"), ao.get("fileList")
+                if ("folderList" not in ao and "fileList" not in ao) or (raw_folders is not None and not isinstance(raw_folders, list)) or (raw_files is not None and not isinstance(raw_files, list)):
+                    raise AdapterProtocolError("protocol_drift: 天翼子目录 fileListAO 缺少 folderList/fileList 列表字段", reason="missing_fileListAO_lists", protocol_drift=True)
                 batch: List[Tuple[bool, Dict[str, Any]]] = []
-                if isinstance(folder_list, list):
-                    batch.extend((True, it) for it in folder_list if isinstance(it, dict))
-                if isinstance(file_list, list):
-                    batch.extend((False, it) for it in file_list if isinstance(it, dict))
-                added_in_page = 0
-                for from_folder_list, it in batch:
-                    item_fid = str(it.get("id", "") or "")
-                    if item_fid and item_fid in seen_fids:
-                        continue
-                    if item_fid:
-                        seen_fids.add(item_fid)
-                    is_folder = from_folder_list or ("fileCount" in it) or bool(it.get("isFolder"))
-                    content_hash = (
-                        ""
-                        if is_folder
-                        else str(it.get("md5") or it.get("fileMd5") or it.get("content_hash") or "").strip().lower()
-                    )
-                    merged.append(
-                        {
-                            "fid": item_fid,
-                            "file_name": self._normalize_cloud189_name(it.get("name")),
-                            "dir": bool(is_folder),
-                            "size": it.get("size", 0) or 0,
-                            "updated_at": self._parse_time_to_ts(it.get("lastOpTime") or it.get("createDate")),
-                            "content_hash": content_hash,
-                            "share_fid_token": "",
-                        }
-                    )
-                    added_in_page += 1
-                if max_items > 0 and len(merged) >= max_items:
-                    merged = merged[:max_items]
-                    break
-                count = ao.get("count")
-                # v2.46.1: 严格按已收真实条数 len(merged) >= count 终止，防止服务端截断 pageSize 导致提前漏文件
-                if isinstance(count, int) and count >= 0 and len(merged) >= count:
-                    break
-                if not batch or added_in_page == 0:
-                    break
-                page += 1
-                if page > 200:
-                    raise RuntimeError(
-                        f"天翼子目录分页超过上限(200页)，已拉取 {len(merged)} 项，拒绝返回截断列表"
-                    )
-                from app.extensions.runtime.drive_op import is_adapter_throttle_bypassed
+                batch.extend((True, it) for it in (raw_folders or []) if isinstance(it, dict))
+                batch.extend((False, it) for it in (raw_files or []) if isinstance(it, dict))
+                cnt = ao.get("count")
+                total_hint = cnt if isinstance(cnt, int) and cnt >= 0 else None
+                return batch, total_hint, (True if total_hint is None else None)
 
-                if not is_adapter_throttle_bypassed():
-                    time.sleep(0.1)
+            merged = self._paginate_by_page(
+                _fetch_sub,
+                convert_item=lambda pair: self._convert_cloud189_entry(pair[1], is_root=False, from_folder_list=pair[0]),
+                page_size=init_page_size,
+                max_pages=200,
+                max_items=max_items,
+                drive_label="天翼子目录",
+                on_after_page=_after_page,
+            )
             return {"code": 0, "message": "success", "data": {"list": merged}}
+        except AdapterProtocolError as exc:
+            return exc.to_error_response()
         except Exception as e:
             return {"code": 1, "message": str(e), "data": {"list": []}}
 
@@ -3307,14 +3227,15 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         return result
 
     def get_download_url_by_fid(self, file_id: str, user_agent: str = "", *, file_size: int = 0) -> str:
-        """R2-133 / v2.28.4 / v2.31.0: 按 fileId 换取天翼 CDN 直链；>950MB 大文件直接短路走 getFileInfo.action 省去必失败的 400 往返。"""
+        """R2-133 / v2.28.4 / v2.31.0 / v3.1.0: 按 fileId 换取天翼 CDN 直链（支持家庭云空间隔离与 >950MB 短路）。"""
         self._ensure_login()
+        from app.extensions.adapters.cloud189_family_ops import get_family_download_url, is_family_storage_space
+        if is_family_storage_space(self):
+            return get_family_download_url(self, file_id, user_agent=user_agent, file_size=file_size)
         fid = str(file_id or "").strip()
         if not fid:
             raise RuntimeError("fileId 缺失")
-        headers: Dict[str, str] = {}
-        if str(user_agent or "").strip():
-            headers["User-Agent"] = str(user_agent).strip()
+        headers: Dict[str, str] = {"User-Agent": str(user_agent).strip()} if str(user_agent or "").strip() else {}
 
         def _extract_url(payload: Any) -> str:
             if not isinstance(payload, dict):
@@ -3323,6 +3244,12 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
             if not u:
                 vo = payload.get("fileDownloadVO") if isinstance(payload.get("fileDownloadVO"), dict) else {}
                 u = str(vo.get("fileDownloadUrl") or vo.get("downloadUrl") or vo.get("url") or "").strip()
+            if u:
+                u = html.unescape(u).strip()
+                if u.startswith("//"):
+                    u = f"https:{u}"
+                elif u.startswith("http://"):
+                    u = f"https://{u[7:]}"
             return u
 
         info_url = f"{self.HOST_URL}/api/open/file/getFileInfo.action"
@@ -3375,20 +3302,10 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
 
         # 天翼网页端 getFileDownloadUrl.action 对 >1GB 大文件固定返回 HTTP 400 FileTooLarge；
         # 实测 /api/open/file/getFileInfo.action 可直接返回大文件有效 fileDownloadUrl（纯 302 206 可播）。
-        logger.info(
-            "cloud189 getFileDownloadUrl 失败，回退 getFileInfo.action fid=%s err=%s",
-            fid,
-            primary_err,
-        )
+        logger.info("cloud189 getFileDownloadUrl 失败，回退 getFileInfo.action fid=%s err=%s", fid, primary_err)
         info_url = f"{self.HOST_URL}/api/open/file/getFileInfo.action"
         try:
-            j2 = self._request_json(
-                "GET",
-                info_url,
-                params={"fileId": fid, "noCache": str(time.time())},
-                headers=headers,
-                timeout=20,
-            )
+            j2 = self._request_json("GET", info_url, params={"fileId": fid, "noCache": str(time.time())}, headers=headers, timeout=20)
         except Exception as exc2:
             raise primary_err from exc2
         if not isinstance(j2, dict) or self._has_api_error(j2):
@@ -3761,24 +3678,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
     @staticmethod
     def _parse_cloud189_recycle_ts(raw_time: Any) -> int:
         """将天翼回收站时间字符串（如 '2026-11-29 01:36:54'，东八区）解析为 UTC Unix 时间戳。"""
-        txt = str(raw_time or "").strip()
-        if not txt:
-            return 0
-        if txt.isdigit():
-            try:
-                val = int(txt)
-                return val // 1000 if val > 10_000_000_000 else val
-            except ValueError as exc:
-                logger.debug("cloud189 parse digit ts failed (%r): %s", txt, exc)
-                return 0
-        try:
-            from datetime import datetime, timezone, timedelta
-
-            dt = datetime.strptime(txt[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=8)))
-            return int(dt.timestamp())
-        except Exception as exc:
-            logger.debug("cloud189 parse recycle time failed (%r): %s", txt, exc)
-            return 0
+        return parse_remote_timestamp_s(raw_time)
 
     def recycle_list(self, page: int = 1, size: int = 50) -> List[Dict[str, Any]]:
         """列出天翼云盘官方原生回收站文件与目录（/api/open/file/listRecycleBinFiles.action）。"""
@@ -3903,11 +3803,7 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
                         break
             for rid in clean_ids:
                 meta = meta_cache.get(rid)
-                targets.append(
-                    dict(meta)
-                    if meta is not None
-                    else {"fileId": rid, "fileName": "", "isFolder": 0}
-                )
+                targets.append(dict(meta) if meta is not None else {"fileId": rid, "fileName": "", "isFolder": 0})
 
         if not targets:
             return {"code": 0, "message": "天翼原生回收站已为空", "data": {"cleaned": 0}}
@@ -3915,11 +3811,17 @@ FlhDeqVOG094hFJvZeK4OzA6HVwzwnEW5vIZ7d+u61RV1bsFxmB68+8JXs3ycGcE
         cleaned_total = 0
         for i in range(0, len(targets), 50):
             cleaned_total += self._run_clear_recycle_batch(targets[i : i + 50])
-        return {
-            "code": 0,
-            "message": f"已彻底清理天翼原生回收站 {cleaned_total} 项",
-            "data": {"cleaned": cleaned_total},
-        }
+        return {"code": 0, "message": f"已彻底清理天翼原生回收站 {cleaned_total} 项", "data": {"cleaned": cleaned_total}}
+
+    supports_create_share: bool = True
+
+    def create_share(self, fids: List[str], *, expire_days: int = 1, password: str = "") -> Dict[str, Any]:
+        from app.extensions.adapters.drive_share_ops import cloud189_create_share
+        return cloud189_create_share(self, fids, expire_days=expire_days, password=password)
+
+    def delete_share(self, share_id: str) -> Dict[str, Any]:
+        from app.extensions.adapters.drive_share_ops import cloud189_delete_share
+        return cloud189_delete_share(self, share_id)
 
 
 # v2.37.10: 追加天翼原生回收站定期清空配置项（零数据库迁移，复用账号 config_json）

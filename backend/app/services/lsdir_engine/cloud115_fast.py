@@ -330,6 +330,185 @@ def _adapter_supports_streaming_flat(adapter: Any) -> bool:
     return "on_page_items" in params and "start_offset" in params
 
 
+def _init_flat_scan_result() -> dict[str, Any]:
+    return {
+        "ok": False,
+        "scanned_dirs": 0,
+        "cached_items": 0,
+        "flat_files": 0,
+        "flat_pages": 0,
+        "dir_lookups": 0,
+        "prebuilt_dirs": 0,
+        "pruned_stale": 0,
+        "resumed_offset": 0,
+        "fallback_subtrees": [],
+        "cliff_frozen_paths": [],
+        "paused": False,
+        "error": "",
+    }
+
+
+def _fetch_115_dir_entries_pages(
+    adapter: Any,
+    *,
+    root_cid: str,
+    max_pages: int = 5,
+    cancel_event: threading.Event | None = None,
+) -> list[tuple[str, str, str]]:
+    """v2.66.0: 通过 3-5 次 `show_dir=1` 分页拉取子树目录节点 `(cid, pid, name)`，供扁平冷扫预建目录树。"""
+    custom_fn = getattr(adapter, "list_subtree_dirs_flat", None)
+    if callable(custom_fn):
+        try:
+            res = custom_fn(root_cid, max_pages=max_pages, cancel_event=cancel_event)
+        except TypeError:
+            res = custom_fn(root_cid, max_pages=max_pages)
+        raw_items = list(((res or {}).get("data") or {}).get("list") or []) if isinstance(res, dict) else []
+        out: list[tuple[str, str, str]] = []
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            cid = str(it.get("cid") or it.get("fid") or "").strip()
+            pid = str(it.get("pid") or it.get("parent_fid") or root_cid).strip()
+            name = str(it.get("name") or it.get("file_name") or it.get("n") or it.get("fn") or "").strip().strip("/")
+            if cid and name:
+                out.append((cid, pid, name))
+        return out
+
+    has_open_fn = getattr(adapter, "_has_openapi_credentials", None)
+    use_open = bool(callable(has_open_fn) and has_open_fn())
+    open_req = getattr(adapter, "_openapi_request", None)
+    web_req = getattr(adapter, "_request", None)
+    safe_json = getattr(adapter, "_safe_json", None)
+    if not callable(safe_json):
+        return []
+
+    nodes: list[tuple[str, str, str]] = []
+    offset = 0
+    limit = 200 if use_open else 1150
+    for _page in range(max(1, min(10, int(max_pages or 5)))):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        try:
+            if use_open and callable(open_req):
+                resp = open_req(
+                    "GET",
+                    "/open/ufile/files",
+                    params={
+                        "cid": root_cid,
+                        "limit": limit,
+                        "offset": offset,
+                        "show_dir": 1,
+                        "cur": 0,
+                        "type": 0,
+                        "o": "user_ptime",
+                        "asc": 1,
+                    },
+                    timeout=(10, 20),
+                )
+            elif callable(web_req) and getattr(adapter, "auth_session", None) is not None and getattr(adapter, "API_URL", None):
+                web_params = {
+                    "aid": 1,
+                    "cid": root_cid,
+                    "o": "user_ptime",
+                    "asc": 1,
+                    "offset": offset,
+                    "show_dir": 1,
+                    "cur": 0,
+                    "limit": limit,
+                    "type": 0,
+                    "format": "json",
+                    "fc_mix": 0,
+                    "record_open_time": 0,
+                }
+                resp = web_req(adapter.auth_session, "GET", f"{adapter.API_URL}/files", params=web_params, timeout=(10, 20))
+                data = safe_json(resp)
+                if isinstance(data, dict) and not data.get("state") and int(data.get("errNo") or 0) == 20130827:
+                    web_params["custom_order"] = 2
+                    resp = web_req(adapter.auth_session, "GET", f"{adapter.API_URL}/files", params=web_params, timeout=(10, 20))
+                    data = safe_json(resp)
+            else:
+                break
+            if use_open:
+                data = safe_json(resp)
+        except Exception as exc:
+            logger.debug("115 prebuild dir tree page skipped root_cid=%s offset=%s err=%s", root_cid, offset, exc)
+            break
+        if not isinstance(data, dict) or not data.get("state"):
+            break
+        raw_data = data.get("data")
+        if isinstance(raw_data, dict):
+            raw_list = raw_data.get("list") or raw_data.get("data") or []
+        else:
+            raw_list = raw_data or []
+        if not isinstance(raw_list, list) or not raw_list:
+            break
+        dir_seen_in_page = 0
+        for raw in raw_list:
+            if not isinstance(raw, dict):
+                continue
+            if use_open:
+                if str(raw.get("fc") or "") != "0":
+                    continue
+                cid = str(raw.get("fid") or raw.get("cid") or "").strip()
+                pid = str(raw.get("pid") or root_cid).strip()
+                name = str(raw.get("fn") or raw.get("n") or "").strip().strip("/")
+            else:
+                if "fid" in raw:
+                    continue
+                cid = str(raw.get("cid") or "").strip()
+                pid = str(raw.get("pid") or root_cid).strip()
+                name = str(raw.get("n") or raw.get("name") or "").strip().strip("/")
+            if cid and name and not _is_risk_control_path(f"/{name}"):
+                nodes.append((cid, pid, name))
+                dir_seen_in_page += 1
+        offset += len(raw_list)
+        if len(raw_list) < limit or (dir_seen_in_page == 0 and offset > limit):
+            break
+    return nodes
+
+
+def _prebuild_115_dir_tree(
+    adapter: Any,
+    *,
+    root_cid: str,
+    root_path: str,
+    fid_to_path: dict[str, str],
+    fid_to_parent: dict[str, str],
+    max_pages: int = 5,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """在 115 全量扁平冷扫前，通过 3-5 次 `show_dir=1` 分页在内存中预建 `cid -> full_path` 字典。"""
+    nodes = _fetch_115_dir_entries_pages(adapter, root_cid=root_cid, max_pages=max_pages, cancel_event=cancel_event)
+    if not nodes:
+        return 0
+    children_by_pid: dict[str, list[tuple[str, str]]] = {}
+    for cid, pid, name in nodes:
+        if cid == root_cid:
+            continue
+        children_by_pid.setdefault(pid, []).append((cid, name))
+
+    added = 0
+    queue: list[str] = [root_cid]
+    visited: set[str] = {root_cid}
+    while queue:
+        cur_pid = queue.pop(0)
+        parent_path = fid_to_path.get(cur_pid)
+        if not parent_path:
+            continue
+        for cid, name in children_by_pid.get(cur_pid, ()):
+            if cid in visited:
+                continue
+            visited.add(cid)
+            child_path = f"/{name}" if parent_path == "/" else f"{parent_path}/{name}"
+            if _is_risk_control_path(child_path):
+                continue
+            fid_to_path[cid] = child_path
+            fid_to_parent[cid] = cur_pid
+            added += 1
+            queue.append(cid)
+    return added
+
+
 def scan_115_flat_subtree(
     adapter: Any,
     *,
@@ -349,20 +528,7 @@ def scan_115_flat_subtree(
     norm_base = _normalize_parent_path(base_path)
     norm_root_fid = str(root_fid or "0").strip() or "0"
     sf = session_factory or SessionLocal
-    result: dict[str, Any] = {
-        "ok": False,
-        "scanned_dirs": 0,
-        "cached_items": 0,
-        "flat_files": 0,
-        "flat_pages": 0,
-        "dir_lookups": 0,
-        "pruned_stale": 0,
-        "resumed_offset": 0,
-        "fallback_subtrees": [],
-        "cliff_frozen_paths": [],
-        "paused": False,
-        "error": "",
-    }
+    result = _init_flat_scan_result()
     if not hasattr(adapter, "list_subtree_files_flat") or not hasattr(adapter, "get_dir_path_by_cid"):
         result["error"] = "adapter_missing_flat_scan"
         result["fallback_subtrees"] = [norm_base]
@@ -422,6 +588,15 @@ def scan_115_flat_subtree(
 
     fid_to_path: dict[str, str] = {"0": "/", norm_root_fid: norm_base}
     fid_to_parent: dict[str, str] = {}
+    result["prebuilt_dirs"] = _prebuild_115_dir_tree(
+        adapter,
+        root_cid=norm_root_fid,
+        root_path=norm_base,
+        fid_to_path=fid_to_path,
+        fid_to_parent=fid_to_parent,
+        max_pages=5,
+        cancel_event=cancel_event,
+    )
     persisted_dir_fids: set[str] = set()
     seen_file_fids: set[str] = set()
     seen_dir_fids: set[str] = {norm_root_fid}
@@ -675,6 +850,8 @@ def scan_115_flat_subtree(
 
         def _on_page_items(pages_no: int, page_items: list[dict[str, Any]], next_offset: int, total_cnt: int) -> bool:
             nonlocal last_ckpt_offset, last_pages_done, last_total_count
+            from app.services.cache_freshness_coordinator import yield_if_p0_waiting
+            yield_if_p0_waiting(int(account_id), max_wait_s=2.0)
             result["flat_pages"] = int(pages_no)
             result["flat_files"] += len(page_items)
             stream_buf.extend(page_items)

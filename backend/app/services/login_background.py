@@ -8,9 +8,11 @@ import time
 from typing import Any
 from urllib.parse import quote, urlparse
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import validate_outbound_url
+from app.models.system_config import SystemConfig
 from app.services.system_settings import get_or_create_system_config
 from app.thirdparty.douban_client import DoubanClient
 
@@ -160,7 +162,14 @@ def normalize_login_background_config(raw: dict[str, Any] | None, *, strict: boo
 
 
 def get_login_background_config(db: Session) -> dict[str, Any]:
-    item = get_or_create_system_config(db, config_key=LOGIN_BACKGROUND_CONFIG_KEY)
+    """纯只读读取登录页背景配置，行不存在时直接返回归一化默认配置，避免 GET 并发写入竞态或持写锁。"""
+    item = (
+        db.execute(select(SystemConfig).where(SystemConfig.config_key == LOGIN_BACKGROUND_CONFIG_KEY).limit(1))
+        .scalars()
+        .first()
+    )
+    if item is None:
+        return normalize_login_background_config({}, strict=False)
     raw = _load_json(item.config_json)
     return normalize_login_background_config(raw, strict=False)
 

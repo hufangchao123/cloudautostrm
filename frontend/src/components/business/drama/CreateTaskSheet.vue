@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { provide } from 'vue'
 import { Button } from '@/components/ui/button'
 import { X, Loader2, Play, Film } from 'lucide-vue-next'
@@ -44,7 +45,7 @@ const {
   onPreviewTransferSelected,
   onPreviewSetOnlyAfter,
   handleOverlayClick,
-  resetAndClose,
+  requestClose,
   handleRunOnce,
   handleSubmit,
   resourceSearchDriveType,
@@ -62,6 +63,7 @@ const {
     :readonly="false"
     :selectable-files="true"
     :preview-context="sharePreviewContext"
+    :z-index="110"
     @loaded="onMainPreviewLoaded"
     @passcode-applied="onMainPasscodeApplied"
     @pick-folder="onPickShareFolder"
@@ -72,12 +74,14 @@ const {
   <!-- ===== StartFID Picker & Path Browser Modals ===== -->
   <CreateTaskPickers />
 
-  <!-- ===== Main Dialog (unified 1:1 with ManualOrganize glass modal) ===== -->
-  <Teleport to="body">
-    <Transition name="fade">
-      <div v-if="props.open" role="dialog" aria-modal="true" class="modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5" @mousedown.self="handleOverlayClick">
-        <!-- Panel -->
-        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[740px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+  <!-- ===== Main Dialog (BaseModal unified) ===== -->
+  <BaseModal
+    :open="props.open"
+    hide-header
+    width="max-w-[740px]"
+    z-class="z-[80]"
+    @close="handleOverlayClick"
+  >
           <!-- Header -->
           <div class="modal-header relative z-10 flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4">
             <div class="flex min-w-0 items-center gap-2.5">
@@ -89,7 +93,7 @@ const {
             <button
               class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
               aria-label="关闭"
-              @click="resetAndClose"
+              @click="requestClose"
             >
               <X class="h-4 w-4" />
             </button>
@@ -97,8 +101,8 @@ const {
 
           <!-- Scrollable Form -->
           <div class="relative z-10 flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 space-y-4 sm:px-5 sm:py-4">
-            <ShareAndAccountSection />
             <TmdbAndNamingSection />
+            <ShareAndAccountSection />
             <PluginsAndAdvancedSection />
           </div>
 
@@ -109,16 +113,14 @@ const {
               运行一次
             </Button>
             <div class="flex items-center gap-2">
-              <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="resetAndClose">取消</Button>
+              <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="requestClose">取消</Button>
               <Button size="sm" class="rounded-xl" :disabled="submitting" @click="handleSubmit">
                 <Loader2 v-if="submitting" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
                 {{ isEditing ? '保存修改' : '创建任务' }}
               </Button>
             </div>
           </div>
-        </div>
-      </div>
-    </Transition>
+  </BaseModal>
 
     <!-- 资源搜索弹窗 -->
     <ResourceSearchDialog
@@ -126,6 +128,8 @@ const {
       :initial-query="resourceSearchQuery"
       :drive-type="resourceSearchDriveType"
       :drive-types="resourceSearchDriveTypes"
+      :tmdb-id="state.tmdb_id"
+      :media-type="state.tmdb_media_type"
       :multi-select="true"
       :actions="resourceSearchActions"
       :preview-context="sharePreviewContext"
@@ -146,7 +150,6 @@ const {
       @transfer-selected="onPreviewTransferSelected($event, 'backup')"
       @set-only-after="onPreviewSetOnlyAfter"
     />
-  </Teleport>
 </template>
 
 <style scoped>

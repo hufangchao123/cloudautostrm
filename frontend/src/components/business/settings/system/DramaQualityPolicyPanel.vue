@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
+  AlertTriangle,
   ChevronDown,
   Loader2,
   RotateCcw,
@@ -12,11 +13,19 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import { fetchOrganizeTasks, updateOrganizeTask } from '@/api/monitorOrganize'
 import { fetchDramaQualityPolicy, updateDramaQualityPolicy } from '@/api/systemSettings'
 import { useToast } from '@/composables/useToast'
 import { TASK_READ, TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import {
+  buildUpgradeAlignPayload,
+  findMismatchedWashOrganizeTasks,
+  findUpgradeTasksWithQualityTokens,
+  isDramaWashActive,
+} from '@/lib/washLinkage'
 import { useAuthStore } from '@/stores/auth'
+import type { OrganizeTaskItem } from '@/types/monitorOrganize'
 import type {
   DramaQualityHdrPreference,
   DramaQualityLevel,
@@ -38,6 +47,8 @@ const saving = ref(false)
 const loadError = ref('')
 const showGuardrails = ref(false)
 const serverSnapshot = ref<DramaQualityPolicyConfig | null>(null)
+const organizeTasks = ref<OrganizeTaskItem[]>([])
+const aligningTasks = ref(false)
 
 const CUTOFF_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
 
@@ -316,8 +327,41 @@ async function savePolicy() {
   }
 }
 
+const washActive = computed(() => isDramaWashActive(form))
+const mismatchedOrganizeTasks = computed(() =>
+  washActive.value ? findMismatchedWashOrganizeTasks(organizeTasks.value) : [],
+)
+const upgradeQualityTokenTasks = computed(() =>
+  washActive.value ? findUpgradeTasksWithQualityTokens(organizeTasks.value) : [],
+)
+
+async function loadOrganizeTasksSafe() {
+  if (!canRead.value) return
+  try {
+    organizeTasks.value = await fetchOrganizeTasks()
+  } catch {
+    // 静默忽略权限或网络抖动，不产生 toast 噪音
+  }
+}
+
+async function handleAlignOrganizeTasks() {
+  if (!canWrite.value || aligningTasks.value || !mismatchedOrganizeTasks.value.length) return
+  aligningTasks.value = true
+  try {
+    const targets = [...mismatchedOrganizeTasks.value]
+    await Promise.all(targets.map((t) => updateOrganizeTask(t.id, buildUpgradeAlignPayload(t))))
+    await loadOrganizeTasksSafe()
+    toast.success(`已将 ${targets.length} 个监控整理任务一键升级为智能洗版`)
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '一键升级监控整理任务失败'))
+  } finally {
+    aligningTasks.value = false
+  }
+}
+
 onMounted(() => {
   void loadPolicy()
+  void loadOrganizeTasksSafe()
 })
 </script>
 
@@ -442,6 +486,44 @@ onMounted(() => {
           </div>
         </div>
       </template>
+    </div>
+
+    <!-- 追剧洗版 ↔ 监控整理联动体检提示 -->
+    <div
+      v-if="!loading && mismatchedOrganizeTasks.length"
+      data-testid="drama-wash-linkage-notice"
+      class="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+    >
+      <div class="flex min-w-[min(14rem,100%)] flex-1 items-start gap-2">
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <div class="space-y-0.5 leading-relaxed">
+          <div class="font-semibold">
+            检测到 {{ mismatchedOrganizeTasks.length }} 个监控整理目录尚未开启「智能洗版」，可能导致洗版高画质版本被跳过或误判冲突
+          </div>
+          <p class="text-[11px] opacity-90">
+            涉及任务：{{ mismatchedOrganizeTasks.map((t) => t.name).join('、') }}（已跳过刻意配置「共存 / 覆盖」的任务）。
+          </p>
+        </div>
+      </div>
+      <Button
+        v-if="canWrite"
+        size="sm"
+        class="h-8 shrink-0 rounded-xl bg-amber-600 px-3 text-xs text-white hover:bg-amber-700"
+        :disabled="aligningTasks"
+        @click="handleAlignOrganizeTasks"
+      >
+        <Loader2 v-if="aligningTasks" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        <Sparkles v-else class="mr-1.5 h-3.5 w-3.5" />
+        {{ aligningTasks ? '升级中...' : '一键升级为智能洗版' }}
+      </Button>
+    </div>
+
+    <div
+      v-if="!loading && upgradeQualityTokenTasks.length"
+      data-testid="drama-wash-quality-token-tip"
+      class="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2 text-[11px] leading-relaxed text-sky-900 dark:text-sky-200"
+    >
+      提示：已开启智能洗版的监控任务「{{ upgradeQualityTokenTasks.map((t) => t.name).join('、') }}」在文件名模板中嵌入了画质/编码变量（如 <code>{resolution}</code> / <code>{quality}</code>），不同清晰度将生成不同文件名；如需自动覆盖替换旧版，建议使用默认精简命名模板。
     </div>
 
     <!-- 中层：按 4 个内容分档独立配置（profiles.tv / movie / anime / variety） -->

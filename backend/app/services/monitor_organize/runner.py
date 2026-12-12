@@ -34,6 +34,7 @@ from app.models.monitor_organize_task import MonitorOrganizeTask
 from app.models.monitor_source import MonitorSource
 from app.services import operation_logs, system_settings, task_heartbeat
 from app.services.monitor_organize import applier, classify, episode_seq, identify, local_adapter, naming, planner, scanner
+from app.services.organize_records_query import retire_superseded_needs_confirm_items
 from app.services.notifications.sender import send_runtime as _send_runtime_notify
 from app.services.tmdb_cache import get_tmdb_detail_cached
 
@@ -418,26 +419,14 @@ def get_source_adapter(db: Session, source: MonitorSource) -> Any:
 
 
 def _dedupe_bucket_key(item: MonitorOrganizePlanItem) -> tuple[Any, ...] | None:
-    """洗版择优的分组键：同作品 + 同年 + 同季 + 同集 + **同目标文件名**。
-
-    为什么带上 `target_name`：命名模板会把分辨率/版本/片源这类「版本标记」洗掉，
-    因此同一集的 2160p 与 1080p 会算出同一个目标名，正是「洗版」要处理的场景；
-    反之「第1期（上）/（下）」「2010/2017 的同名电影」目标名不同，绝不能互相淘汰。
-    判断不出集号的剧集文件（散集/合集）不参与择优。
-    """
+    """洗版择优分组键：同作品+同年+同季+同集+同目标名+同剪辑版/分段/衍生变体（防不同版本与 CD1/CD2 互相洗删）。"""
     title = str(item.title or "").strip()
-    if not title:
+    if not title or ((item.media_type or "") == "tv" and item.episode is None):
         return None
-    if (item.media_type or "") == "tv" and item.episode is None:
-        return None
-    return (
-        item.media_type or "",
-        title,
-        item.year,
-        item.season,
-        item.episode,
-        str(item.target_name or ""),
-    )
+    from app.services.monitor_organize.identify_enhancements import compute_dedupe_variant_key
+
+    ed_k, part_k, var_k = compute_dedupe_variant_key(item)
+    return (item.media_type or "", title, item.year, item.season, item.episode, str(item.target_name or ""), ed_k, part_k, var_k)
 
 
 def _load_refresh_config(task: MonitorOrganizeTask) -> dict[str, Any]:
@@ -530,8 +519,8 @@ def _apply_dedupe_policy(
     """
     from app.services.monitor_organize import wash_rules as wash_rules_mod
 
-    policy = str(getattr(task, "dedupe_policy", "off") or "off").strip().lower()
     conflict_pol = str(getattr(task, "conflict_policy", "") or "").strip().lower()
+    policy = "keep_best" if conflict_pol == "upgrade" else str(getattr(task, "dedupe_policy", "off") or "off").strip().lower()
     rules = wash_rules_mod.parse_task_wash_rules(task)
 
     move_losers_to_redundant = False
@@ -627,7 +616,7 @@ def _apply_dedupe_policy(
     return eliminated
 
 
-def _compute_quality_flags(items: list[MonitorOrganizePlanItem], *, use_tmdb: bool) -> dict[str, Any]:
+def _compute_quality_flags(items: list[MonitorOrganizePlanItem], *, use_tmdb: bool, source_dir_path: str | None = None) -> dict[str, Any]:
     """计算质量预检查标记（unmatched / ambiguous / mismatch）与告警文案。"""
     for item in items:
         item.quality_flag = None
@@ -647,10 +636,11 @@ def _compute_quality_flags(items: list[MonitorOrganizePlanItem], *, use_tmdb: bo
             dir_works.setdefault(parent_dir, {}).setdefault((item.media_type or "", title), []).append(item)
 
     warnings: list[str] = []
-    # 2. 同目录少量文件错配：同一源目录 >=3 个文件且主作品占比 >50%，其余作品标 mismatch
+    # 2. 同目录少量文件错配：同一源目录 >=3 个文件且主作品占比 >50%，其余作品标 mismatch（跳过顶层混放根目录）
+    norm_source_root = (str(source_dir_path or "").strip().replace("\\", "/").rstrip("/") or "/") if str(source_dir_path or "").strip() else None
     mismatch_dirs = 0
     for parent_dir, work_map in dir_works.items():
-        if len(work_map) < 2:
+        if len(work_map) < 2 or (norm_source_root is not None and (parent_dir.rstrip("/") or "/") == norm_source_root):
             continue
         total_in_dir = sum(len(members) for members in work_map.values())
         if total_in_dir < 3:
@@ -948,7 +938,7 @@ def apply_item_override(
             record.dest_path = applier.norm_join(apply_root, item.target_dir or "", item.target_name or "") if plan else None
 
     if recalculate_run:
-        _compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb))
+        _compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb), source_dir_path=source.dir_path if source else None)
         _recalculate_stats(run)
         db.flush()
     return item
@@ -1235,6 +1225,9 @@ def _collect_settled_todo(
         stats["waiting_settle"] = waiting_cnt
         if waiting_cnt > 0:
             log.append(f"等待停稳：{waiting_cnt} 个文件尚未连续稳定 {required_settle} 次（已跳过本轮计划）")
+            from app.services.monitor_organize.internal_hook import schedule_settle_recheck
+
+            schedule_settle_recheck(int(source.id), delay_seconds=20.0, max_attempts=required_settle + 1)
             if source_type_norm == "offline":
                 try:
                     operation_logs.write_operation_log(
@@ -1251,6 +1244,10 @@ def _collect_settled_todo(
                     )
                 except Exception as exc:
                     logger.debug("commit settled organize record failed: %s", exc)
+        else:
+            from app.services.monitor_organize.internal_hook import reset_settle_recheck_attempts
+
+            reset_settle_recheck_attempts(int(source.id))
         todo = settled_todo
     if ctx.task.max_works_per_run and len(todo) > ctx.task.max_works_per_run:
         log.append(f"单次上限 {ctx.task.max_works_per_run} 个文件，本次处理前 {ctx.task.max_works_per_run} 个")
@@ -1268,7 +1265,7 @@ def _dedupe_same_target_paths(
     """同名不同 fid 算出相同目标路径时，按体积大 → 更新时间新择优保留，其余标跳过。"""
     best_by_target: dict[str, MonitorOrganizePlanItem] = {}
     for item in items:
-        if item.status != "planned":
+        if item.status != "planned" or item.action == "redundant":
             continue
         target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
         current = best_by_target.get(target_key)
@@ -1386,6 +1383,7 @@ def _materialize_decisions(
             record.dest_path = dec.dest_path
             record.processed_at = now_naive
 
+    retire_superseded_needs_confirm_items(db, run_id=int(run.id or 0), source_id=getattr(run, "source_id", None), items=items)
     return items, groups, meta, resolution_ranks
 
 
@@ -1426,14 +1424,19 @@ def _flush_run_progress(
     progress_state: dict[str, float] | None = None,
     force: bool = False,
     commit: bool = True,
-    min_interval: float = 1.2,
+    min_interval: float = 2.0,
+    min_step: int = 10,
 ) -> bool:
-    """在主调度线程短事务内节流落库实时进度到 run.stats_json / run.message / run.log_text。"""
+    """在主调度线程短事务内节流落库实时进度到 run.stats_json / run.message / run.log_text（>=2.0s 或每 10 文件）。"""
     now_mono = time.monotonic()
-    last_mono = float((progress_state or {}).get("last_flush", 0.0))
-    if not force and last_mono > 0.0 and (now_mono - last_mono) < min_interval:
-        return False
     done_i = max(0, int(done))
+    last_mono = float((progress_state or {}).get("last_flush", 0.0))
+    last_done = int((progress_state or {}).get("last_done", -1))
+    if not force and last_mono > 0.0:
+        elapsed_ok = (now_mono - last_mono) >= min_interval
+        step_ok = last_done >= 0 and (done_i - last_done) >= min_step
+        if not elapsed_ok and not step_ok:
+            return False
     total_i = max(0, int(total))
     file_short = str(current_file or "").strip()[:120]
     stats["progress_phase"] = str(phase or "")
@@ -1464,7 +1467,124 @@ def _flush_run_progress(
                 return False
     if progress_state is not None:
         progress_state["last_flush"] = now_mono
+        progress_state["last_done"] = float(done_i)
     return True
+
+
+def _is_stop_requested_throttled(
+    run_id: int,
+    *,
+    db: Session | None,
+    stop_event: threading.Event | None,
+    progress_state: dict[str, float] | None,
+    processed_count: int,
+    min_interval: float = 2.0,
+    min_step: int = 10,
+) -> bool:
+    """进程内 Event 0ms 检查 + DB 跨进程 stop_requested 标记节流检查（>=2.0s 或每 10 文件）。"""
+    if stop_event is not None and stop_event.is_set():
+        return True
+    with _ACTIVE_LOCK:
+        local_ev = _STOP_EVENTS.get(int(run_id))
+        if local_ev is not None and local_ev.is_set():
+            return True
+    if progress_state is not None:
+        now_mono = time.monotonic()
+        last_chk = float(progress_state.get("last_stop_check", 0.0))
+        last_cnt = int(progress_state.get("last_stop_done", -1))
+        if last_chk > 0.0 and (now_mono - last_chk) < min_interval and (last_cnt < 0 or (processed_count - last_cnt) < min_step):
+            return False
+        progress_state["last_stop_check"] = now_mono
+        progress_state["last_stop_done"] = float(processed_count)
+    return is_stop_requested(run_id, db=db)
+
+
+def _build_identify_stage_callables(
+    db: Session,
+    *,
+    use_parallel: bool,
+    global_words: list[dict[str, Any]],
+    skip_ai_fids: set[str] | None = None,
+) -> tuple[Any, Any]:
+    override_details_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
+    override_details_lock = threading.Lock()
+    if use_parallel:
+        worker_bind = db.get_bind()
+        worker_session_factory = sessionmaker(bind=worker_bind, expire_on_commit=False)
+
+        def _identify_for_worker(**kw: Any) -> Any:
+            if skip_ai_fids and str(kw.get("current_fid") or "") in skip_ai_fids:
+                kw["ai_enabled"] = False
+            with worker_session_factory() as wdb:
+                try:
+                    res = identify.identify_file(wdb, global_words=global_words, **kw)
+                    try:
+                        wdb.commit()
+                    except Exception as commit_exc:
+                        logger.debug("monitor_organize parallel identify commit skipped: %s", commit_exc)
+                        try:
+                            wdb.rollback()
+                        except Exception as rb_exc:
+                            logger.debug("monitor_organize parallel identify rollback failed: %s", rb_exc)
+                    return res
+                except Exception:
+                    try:
+                        wdb.rollback()
+                    except Exception as rb_exc:
+                        logger.debug("monitor_organize parallel identify error rollback failed: %s", rb_exc)
+                    raise
+
+        def _fetch_override_for_worker(
+            *, media_type: str | None = None, tmdb_id: int | None = None
+        ) -> dict[str, Any] | None:
+            if not tmdb_id or media_type not in ("movie", "tv"):
+                return None
+            cache_key = (str(media_type), int(tmdb_id))
+            with override_details_lock:
+                if cache_key in override_details_cache:
+                    return override_details_cache[cache_key]
+            with worker_session_factory() as wdb:
+                try:
+                    details = _fetch_override_tmdb_details(wdb, media_type=media_type, tmdb_id=tmdb_id)
+                    try:
+                        wdb.commit()
+                    except Exception as commit_exc:
+                        logger.debug("monitor_organize parallel override details commit skipped: %s", commit_exc)
+                        try:
+                            wdb.rollback()
+                        except Exception as rb_exc:
+                            logger.debug("monitor_organize parallel override details rollback failed: %s", rb_exc)
+                except Exception as exc:
+                    logger.debug("monitor_organize parallel override details failed: %s", exc)
+                    try:
+                        wdb.rollback()
+                    except Exception as rb_exc:
+                        logger.debug("monitor_organize parallel override details error rollback failed: %s", rb_exc)
+                    details = None
+            with override_details_lock:
+                override_details_cache[cache_key] = details
+            return details
+
+        return _identify_for_worker, _fetch_override_for_worker
+
+    def _identify_serial(**kw: Any) -> Any:
+        if skip_ai_fids and str(kw.get("current_fid") or "") in skip_ai_fids:
+            kw["ai_enabled"] = False
+        return identify.identify_file(db, global_words=global_words, **kw)
+
+    def _fetch_override_serial(
+        *, media_type: str | None = None, tmdb_id: int | None = None
+    ) -> dict[str, Any] | None:
+        if not tmdb_id or media_type not in ("movie", "tv"):
+            return None
+        cache_key = (str(media_type), int(tmdb_id))
+        if cache_key in override_details_cache:
+            return override_details_cache[cache_key]
+        details = _fetch_override_tmdb_details(db, media_type=media_type, tmdb_id=tmdb_id)
+        override_details_cache[cache_key] = details
+        return details
+
+    return _identify_serial, _fetch_override_serial
 
 
 def _run_scan_and_plan_stage(
@@ -1525,9 +1645,7 @@ def _run_scan_and_plan_stage(
     from app.services.monitor_organize import ai_provider as _ai_prov
     from app.services.monitor_organize.identify_words import get_global_identify_words
 
-    # 一次性预加载全局识别词，消除百文件重复查表
     global_words = get_global_identify_words(db)
-    # v2.41.3 / v2.60.4: 扫描落库与识别初始进度立即提交释放 SQLite 写锁，避免 TMDB/AI 识别网络 I/O 期间长持锁
     _flush_run_progress(
         db,
         run,
@@ -1544,87 +1662,13 @@ def _run_scan_and_plan_stage(
     _ai_prov.reset_ai_circuit_breaker()
     use_parallel = len(todo) >= 4 and bool(ctx.task.use_tmdb) and _can_use_parallel_identify(db)
     max_workers = 3 if use_parallel else 1
-
-    override_details_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
-    override_details_lock = threading.Lock()
-
-    if use_parallel:
-        worker_bind = db.get_bind()
-        worker_session_factory = sessionmaker(bind=worker_bind, expire_on_commit=False)
-
-        def _identify_for_worker(**kw: Any) -> Any:
-            with worker_session_factory() as wdb:
-                try:
-                    res = identify.identify_file(wdb, global_words=global_words, **kw)
-                    try:
-                        wdb.commit()
-                    except Exception as commit_exc:
-                        logger.debug("monitor_organize parallel identify commit skipped: %s", commit_exc)
-                        try:
-                            wdb.rollback()
-                        except Exception as rb_exc:
-                            logger.debug("monitor_organize parallel identify rollback failed: %s", rb_exc)
-                    return res
-                except Exception:
-                    try:
-                        wdb.rollback()
-                    except Exception as rb_exc:
-                        logger.debug("monitor_organize parallel identify error rollback failed: %s", rb_exc)
-                    raise
-
-        def _fetch_override_for_worker(
-            *, media_type: str | None = None, tmdb_id: int | None = None
-        ) -> dict[str, Any] | None:
-            if not tmdb_id or media_type not in ("movie", "tv"):
-                return None
-            cache_key = (str(media_type), int(tmdb_id))
-            with override_details_lock:
-                if cache_key in override_details_cache:
-                    return override_details_cache[cache_key]
-            with worker_session_factory() as wdb:
-                try:
-                    details = _fetch_override_tmdb_details(wdb, media_type=media_type, tmdb_id=tmdb_id)
-                    try:
-                        wdb.commit()
-                    except Exception as commit_exc:
-                        logger.debug("monitor_organize parallel override details commit skipped: %s", commit_exc)
-                        try:
-                            wdb.rollback()
-                        except Exception as rb_exc:
-                            logger.debug("monitor_organize parallel override details rollback failed: %s", rb_exc)
-                except Exception as exc:
-                    logger.debug("monitor_organize parallel override details failed: %s", exc)
-                    try:
-                        wdb.rollback()
-                    except Exception as rb_exc:
-                        logger.debug("monitor_organize parallel override details error rollback failed: %s", rb_exc)
-                    details = None
-            with override_details_lock:
-                override_details_cache[cache_key] = details
-            return details
-
-        eff_identify_fn = _identify_for_worker
-        eff_fetch_override = _fetch_override_for_worker
-    else:
-        def _identify_serial(**kw: Any) -> Any:
-            return identify.identify_file(db, global_words=global_words, **kw)
-
-        def _fetch_override_serial(
-            *, media_type: str | None = None, tmdb_id: int | None = None
-        ) -> dict[str, Any] | None:
-            if not tmdb_id or media_type not in ("movie", "tv"):
-                return None
-            cache_key = (str(media_type), int(tmdb_id))
-            if cache_key in override_details_cache:
-                return override_details_cache[cache_key]
-            details = _fetch_override_tmdb_details(db, media_type=media_type, tmdb_id=tmdb_id)
-            override_details_cache[cache_key] = details
-            return details
-
-        eff_identify_fn = _identify_serial
-        eff_fetch_override = _fetch_override_serial
+    changed_ids = {id(r) for r in outcome.todo}
+    skip_ai_fids = {str(r.fid) for r in todo if id(r) not in changed_ids and (r.status or "") == "needs_confirm" and str(r.fid or "") not in ctx.overrides_by_fid} if trigger == "schedule" else set()
+    eff_identify_fn, eff_fetch_override = _build_identify_stage_callables(db, use_parallel=use_parallel, global_words=global_words, skip_ai_fids=skip_ai_fids)
+    identify_progress_count = [0]
 
     def _on_identify_progress(done_cnt: int, total_cnt: int, fname: str) -> None:
+        identify_progress_count[0] = int(done_cnt)
         _flush_run_progress(
             db,
             run,
@@ -1645,7 +1689,13 @@ def _run_scan_and_plan_stage(
         overrides_by_fid=ctx.overrides_by_fid,
         identify_fn=eff_identify_fn,
         fetch_override_details=eff_fetch_override,
-        should_stop=lambda: (stop_event is not None and stop_event.is_set()) or is_stop_requested(run.id, db=db),
+        should_stop=lambda: _is_stop_requested_throttled(
+            run.id,
+            db=db,
+            stop_event=stop_event,
+            progress_state=progress_state,
+            processed_count=identify_progress_count[0],
+        ),
         on_progress=_on_identify_progress,
         max_workers=max_workers,
     )
@@ -1660,7 +1710,7 @@ def _run_scan_and_plan_stage(
     _apply_dedupe_policy(db, ctx.task, items, meta=meta, resolution_ranks=resolution_ranks, stats=stats, log=log)
     _dedupe_same_target_paths(db, items, meta=meta, stats=stats)
 
-    qc = _compute_quality_flags(items, use_tmdb=bool(ctx.task.use_tmdb))
+    qc = _compute_quality_flags(items, use_tmdb=bool(ctx.task.use_tmdb), source_dir_path=ctx.source.dir_path)
     stats["unmatched"] = qc["unmatched"]
     stats["tmdb_unmatched"] = qc["unmatched"]
     stats["unmatched_label"] = "TMDB 未匹配"
@@ -1668,7 +1718,6 @@ def _run_scan_and_plan_stage(
     stats["mismatch"] = qc["mismatch"]
     for warning_line in qc["warnings"]:
         log.append(f"[预检查] {warning_line}")
-    # v2.41.3 / v2.60.4: 计划项全部落库并刷新识别终态计数后立即提交，彻底释放 SQLite 写锁
     _flush_run_progress(
         db,
         run,
@@ -1873,6 +1922,240 @@ def _resolve_source_drive_account_meta(db: Session, source: Any, *, is_local: bo
     return acc_id, acc_name, drive_type
 
 
+def _resolve_apply_redundant_root(
+    db: Session,
+    ctx: OrganizeRunContext,
+    *,
+    run_id: int,
+    acc_id_meta: int,
+    eff_conflict_policy: str,
+    redundant_cfg: dict[str, Any],
+    apply_root: str,
+    source_root_str: str,
+    log: list[str],
+) -> tuple[str | None, str]:
+    from app.services.monitor_organize import redundant as redundant_service
+
+    if eff_conflict_policy not in ("redundant", "upgrade"):
+        return None, ""
+    try:
+        eff_root = redundant_service.resolve_effective_redundant_root(
+            db,
+            acc_id_meta,
+            redundant_cfg.get("root"),
+            apply_root,
+            source_root=source_root_str,
+            local=bool(ctx.is_local),
+            validate=True,
+        )
+        return eff_root, ""
+    except ValueError as exc:
+        reason = f"安全拦截：冗余区路径运行期复核失败，已阻断移入防自循环（{exc}）"
+        log.append(reason)
+        logger.warning("monitor_organize run_id=%s task_id=%s %s", run_id, ctx.task.id, reason)
+        return None, reason
+
+
+def _finalize_execute_plan_cas_and_dirs(
+    ctx: OrganizeRunContext,
+    *,
+    stopped: bool,
+    acc_id_meta: int,
+    moved_source_dirs: list[str],
+    cas_upgraded_paths: list[str],
+    cas_renamed_items: list[tuple[str, str]],
+    stats: dict[str, Any],
+    log: list[str],
+) -> None:
+    sidecar_msg = f" / 伴随字幕 {stats['sidecars_moved']}" if stats["sidecars_moved"] else ""
+    redundant_msg = f" / 移入冗余区 {stats['redundant_moved']}" if stats.get("redundant_moved") else ""
+    log.append(f"执行完成：成功 {stats['applied']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}{sidecar_msg}{redundant_msg}")
+    if not stopped and getattr(ctx.task, "clean_empty_dirs", False) and moved_source_dirs:
+        _clean_moved_empty_dirs(ctx, moved_source_dirs=moved_source_dirs, stats=stats, log=log)
+    if not ctx.is_local and acc_id_meta > 0 and (cas_upgraded_paths or cas_renamed_items):
+        from app.services import core_client
+
+        if cas_upgraded_paths:
+            core_client.notify_cas_source_lifecycle_change(
+                event="upgrade_replace",
+                account_id=acc_id_meta,
+                rel_paths=cas_upgraded_paths,
+            )
+        if cas_renamed_items:
+            core_client.notify_cas_source_lifecycle_change(
+                event="rename",
+                account_id=acc_id_meta,
+                rel_paths=[p for p, _ in cas_renamed_items],
+                new_rel_path=(
+                    cas_renamed_items[0][1]
+                    if len(cas_renamed_items) == 1 and cas_renamed_items[0][1]
+                    else None
+                ),
+            )
+
+
+def _execute_single_plan_item(
+    db: Session,
+    ctx: OrganizeRunContext,
+    *,
+    run: MonitorOrganizeRun,
+    item: MonitorOrganizePlanItem,
+    claimed: dict[str, MonitorOrganizePlanItem],
+    moved_source_dirs: list[str],
+    move_sidecars: bool,
+    sidecar_exts: list[str],
+    source_entries_cache: dict[str, list[dict[str, Any]]],
+    apply_root: str,
+    action_type: str,
+    eff_conflict_policy: str,
+    redundant_cfg: dict[str, Any],
+    task_wash_rules: list[dict[str, Any]],
+    source_root_str: str,
+    effective_redundant_root: str | None,
+    redundant_block_reason: str | None,
+    acc_id_meta: int,
+    stats: dict[str, Any],
+    log: list[str],
+    planned_total: int,
+    ops_done: int,
+    consecutive_failures: int,
+    cas_upgraded_paths: list[str],
+    cas_renamed_items: list[tuple[str, str]],
+    progress_state: dict[str, float] | None,
+    hb: Any,
+) -> tuple[int, int]:
+    """执行单条计划项（含冲突去重、CAS 标记、逐项 commit 与节流进度刷新），返回 (ops_done, consecutive_failures)。"""
+    target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
+    force_redundant = item.action == "redundant"
+    if force_redundant and not effective_redundant_root and redundant_block_reason:
+        item.status = "skipped"
+        item.reason = redundant_block_reason
+        stats["skipped"] += 1
+        db.commit()
+        return ops_done, consecutive_failures
+    if target_key in claimed and not force_redundant:
+        if eff_conflict_policy in ("redundant", "upgrade") and effective_redundant_root:
+            force_redundant = True
+        elif eff_conflict_policy in ("redundant", "upgrade") and not effective_redundant_root and redundant_block_reason:
+            item.status = "skipped"
+            item.reason = redundant_block_reason
+            stats["skipped"] += 1
+            db.commit()
+            return ops_done, consecutive_failures
+        else:
+            item.status = "skipped"
+            item.reason = (
+                (item.reason + "；" if item.reason else "")
+                + f"另一项 fid={claimed[target_key].fid} 也将生成同名文件，按 fid 去重跳过"
+            )
+            stats["skipped"] += 1
+            db.commit()
+            return ops_done, consecutive_failures
+
+    target_record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
+    src_size = int(getattr(target_record, "size", 0) or 0) if target_record is not None else None
+    existing_origin_name: str | None = None
+    if eff_conflict_policy == "upgrade":
+        expected_dest = applier.norm_join(
+            applier.norm_join(apply_root, item.target_dir or "") if item.target_dir else applier.norm_join(apply_root),
+            item.target_name or item.origin_name,
+        )
+        prev_rec = db.scalars(
+            select(MonitorFileRecord)
+            .where(
+                MonitorFileRecord.source_id == ctx.task.source_id,
+                MonitorFileRecord.dest_path == expected_dest,
+                MonitorFileRecord.status == "applied",
+            )
+            .order_by(MonitorFileRecord.id.desc())
+            .limit(1)
+        ).first()
+        if prev_rec is not None and str(prev_rec.name or "").strip():
+            existing_origin_name = str(prev_rec.name).strip()
+    result = applier.execute_item(
+        ctx.adapter,
+        fid=item.fid,
+        origin_name=item.origin_name,
+        target_name=item.target_name or item.origin_name,
+        rel_dir=item.target_dir or "",
+        target_root=apply_root,
+        conflict_policy=eff_conflict_policy or "skip",
+        dry_run=False,
+        no_new_dirs=bool(ctx.task.no_new_dirs),
+        dir_cache=ctx.dir_cache,
+        in_place=action_type == "rename",
+        source_size=src_size,
+        redundant_root=effective_redundant_root,
+        redundant_layout=str(redundant_cfg.get("layout") or "month"),
+        redundant_task_name=ctx.task.name,
+        dedupe_by=list(redundant_cfg.get("dedupe_by") or ["target_name", "size"]),
+        force_redundant=force_redundant,
+        wash_rules=task_wash_rules,
+        existing_origin_name=existing_origin_name,
+        source_root=source_root_str,
+    )
+    ops_done += 1
+    failed_this = _record_item_apply_outcome(
+        db,
+        ctx,
+        item=item,
+        result=result,
+        target_record=target_record,
+        src_size=src_size,
+        target_key=target_key,
+        claimed=claimed,
+        moved_source_dirs=moved_source_dirs,
+        move_sidecars=move_sidecars,
+        sidecar_exts=sidecar_exts,
+        source_entries_cache=source_entries_cache,
+        effective_redundant_root=effective_redundant_root,
+        stats=stats,
+    )
+    next_failures = (consecutive_failures + 1) if failed_this else 0
+    if not ctx.is_local and acc_id_meta > 0:
+        from app.services import core_client
+
+        if (
+            result.status == "applied"
+            and result.dest_path
+            and (result.old_redundant_path or eff_conflict_policy == "replace")
+        ):
+            core_client.mark_media_replicas_orphaned(
+                db,
+                account_id=acc_id_meta,
+                rel_paths=[str(result.dest_path)],
+            )
+            cas_upgraded_paths.append(str(result.dest_path))
+        if result.status in ("applied", "redundant") and item.origin_path:
+            orig_p = str(item.origin_path)
+            dest_p = str(result.dest_path or "")
+            if not dest_p or orig_p != dest_p:
+                core_client.mark_media_replicas_orphaned(
+                    db,
+                    account_id=acc_id_meta,
+                    rel_paths=[orig_p],
+                )
+                cas_renamed_items.append((orig_p, dest_p))
+    hb.beat("apply", progress=f"已处理 {ops_done}/{planned_total}: {item.origin_name[:40]}", done=ops_done, total=planned_total)
+    flushed = _flush_run_progress(
+        db,
+        run,
+        stats,
+        log,
+        phase="apply",
+        label="正在执行整理落盘",
+        done=ops_done,
+        total=planned_total,
+        current_file=str(item.origin_name or ""),
+        progress_state=progress_state,
+        force=(ops_done >= planned_total),
+        commit=True,
+    )
+    if not flushed:
+        db.commit()
+    return ops_done, next_failures
+
+
 def execute_plan(
     db: Session,
     ctx: OrganizeRunContext,
@@ -1884,7 +2167,7 @@ def execute_plan(
     log: list[str],
     progress_state: dict[str, float] | None = None,
 ) -> bool:
-    """Stage 3：逐项执行网盘改名/移动，每项执行完毕立即 db.commit() 释放 SQLite 写锁，严禁持锁做网络 I/O 或 sleep。"""
+    """Stage 3：逐项执行网盘改名/移动，每项执行完毕立即 db.commit() 释放 SQLite 写锁，日志与停止检查按 >=2s/10文件节流。"""
     from app.services.monitor_organize import redundant as redundant_service, wash_rules as wash_rules_service
 
     apply_root = ctx.plan_config.apply_root
@@ -1901,24 +2184,17 @@ def execute_plan(
     task_wash_rules = wash_rules_service.parse_task_wash_rules(ctx.task)
     eff_conflict_policy = str(ctx.task.conflict_policy or "skip").strip().lower()
     source_root_str = str(getattr(ctx.source, "dir_path", "") or "")
-    effective_redundant_root: str | None = None
-    redundant_block_reason = ""
-    if eff_conflict_policy in ("redundant", "upgrade"):
-        try:
-            effective_redundant_root = redundant_service.resolve_effective_redundant_root(
-                db,
-                _acc_id_meta,
-                redundant_cfg.get("root"),
-                apply_root,
-                source_root=source_root_str,
-                local=bool(ctx.is_local),
-                validate=True,
-            )
-        except ValueError as exc:
-            redundant_block_reason = f"安全拦截：冗余区路径运行期复核失败，已阻断移入防自循环（{exc}）"
-            log.append(redundant_block_reason)
-            logger.warning("monitor_organize run_id=%s task_id=%s %s", run.id, ctx.task.id, redundant_block_reason)
-            effective_redundant_root = None
+    effective_redundant_root, redundant_block_reason = _resolve_apply_redundant_root(
+        db,
+        ctx,
+        run_id=run.id,
+        acc_id_meta=_acc_id_meta,
+        eff_conflict_policy=eff_conflict_policy,
+        redundant_cfg=redundant_cfg,
+        apply_root=apply_root,
+        source_root_str=source_root_str,
+        log=log,
+    )
     pace_range = (
         None
         if ctx.is_local
@@ -1964,7 +2240,13 @@ def execute_plan(
         stop_target=f"monitor_organize:{ctx.task.id}",
     ) as hb:
         for item in items:
-            if (stop_event is not None and stop_event.is_set()) or is_stop_requested(run.id, db=db):
+            if _is_stop_requested_throttled(
+                run.id,
+                db=db,
+                stop_event=stop_event,
+                progress_state=progress_state,
+                processed_count=ops_done,
+            ):
                 stopped = True
                 log.append("收到停止请求，已中止剩余执行")
                 break
@@ -1983,159 +2265,42 @@ def execute_plan(
                 else:
                     time.sleep(pace_s)
 
-            target_key = applier.norm_join(item.target_dir or "", item.target_name or "")
-            force_redundant = item.action == "redundant"
-            if force_redundant and not effective_redundant_root and redundant_block_reason:
-                item.status = "skipped"
-                item.reason = redundant_block_reason
-                stats["skipped"] += 1
-                db.commit()
-                continue
-            if target_key in claimed and not force_redundant:
-                if eff_conflict_policy in ("redundant", "upgrade") and effective_redundant_root:
-                    force_redundant = True
-                elif eff_conflict_policy in ("redundant", "upgrade") and not effective_redundant_root and redundant_block_reason:
-                    item.status = "skipped"
-                    item.reason = redundant_block_reason
-                    stats["skipped"] += 1
-                    db.commit()
-                    continue
-                else:
-                    item.status = "skipped"
-                    item.reason = (
-                        (item.reason + "；" if item.reason else "")
-                        + f"另一项 fid={claimed[target_key].fid} 也将生成同名文件，按 fid 去重跳过"
-                    )
-                    stats["skipped"] += 1
-                    db.commit()
-                    continue
-
-            target_record = db.get(MonitorFileRecord, item.file_record_id) if item.file_record_id else None
-            src_size = int(getattr(target_record, "size", 0) or 0) if target_record is not None else None
-            existing_origin_name: str | None = None
-            if eff_conflict_policy == "upgrade":
-                expected_dest = applier.norm_join(
-                    applier.norm_join(apply_root, item.target_dir or "") if item.target_dir else applier.norm_join(apply_root),
-                    item.target_name or item.origin_name,
-                )
-                prev_rec = db.scalars(
-                    select(MonitorFileRecord)
-                    .where(
-                        MonitorFileRecord.source_id == ctx.task.source_id,
-                        MonitorFileRecord.dest_path == expected_dest,
-                        MonitorFileRecord.status == "applied",
-                    )
-                    .order_by(MonitorFileRecord.id.desc())
-                    .limit(1)
-                ).first()
-                if prev_rec is not None and str(prev_rec.name or "").strip():
-                    existing_origin_name = str(prev_rec.name).strip()
-            result = applier.execute_item(
-                ctx.adapter,
-                fid=item.fid,
-                origin_name=item.origin_name,
-                target_name=item.target_name or item.origin_name,
-                rel_dir=item.target_dir or "",
-                target_root=apply_root,
-                conflict_policy=eff_conflict_policy or "skip",
-                dry_run=False,
-                no_new_dirs=bool(ctx.task.no_new_dirs),
-                dir_cache=ctx.dir_cache,
-                in_place=action_type == "rename",
-                source_size=src_size,
-                redundant_root=effective_redundant_root,
-                redundant_layout=str(redundant_cfg.get("layout") or "month"),
-                redundant_task_name=ctx.task.name,
-                dedupe_by=list(redundant_cfg.get("dedupe_by") or ["target_name", "size"]),
-                force_redundant=force_redundant,
-                wash_rules=task_wash_rules,
-                existing_origin_name=existing_origin_name,
-                source_root=source_root_str,
-            )
-            ops_done += 1
-            failed_this = _record_item_apply_outcome(
+            target_key = ""  # handled inside _execute_single_plan_item
+            ops_done, consecutive_failures = _execute_single_plan_item(
                 db,
                 ctx,
+                run=run,
                 item=item,
-                result=result,
-                target_record=target_record,
-                src_size=src_size,
-                target_key=target_key,
                 claimed=claimed,
                 moved_source_dirs=moved_source_dirs,
                 move_sidecars=move_sidecars,
                 sidecar_exts=sidecar_exts,
                 source_entries_cache=source_entries_cache,
+                apply_root=apply_root,
+                action_type=action_type,
+                eff_conflict_policy=eff_conflict_policy,
+                redundant_cfg=redundant_cfg,
+                task_wash_rules=task_wash_rules,
+                source_root_str=source_root_str,
                 effective_redundant_root=effective_redundant_root,
+                redundant_block_reason=redundant_block_reason,
+                acc_id_meta=_acc_id_meta,
                 stats=stats,
-            )
-            consecutive_failures = (consecutive_failures + 1) if failed_this else 0
-            if not ctx.is_local and _acc_id_meta > 0:
-                from app.services import core_client
-
-                if (
-                    result.status == "applied"
-                    and result.dest_path
-                    and (result.old_redundant_path or eff_conflict_policy == "replace")
-                ):
-                    core_client.mark_media_replicas_orphaned(
-                        db,
-                        account_id=_acc_id_meta,
-                        rel_paths=[str(result.dest_path)],
-                    )
-                    cas_upgraded_paths.append(str(result.dest_path))
-                if result.status in ("applied", "redundant") and item.origin_path:
-                    orig_p = str(item.origin_path)
-                    dest_p = str(result.dest_path or "")
-                    if not dest_p or orig_p != dest_p:
-                        core_client.mark_media_replicas_orphaned(
-                            db,
-                            account_id=_acc_id_meta,
-                            rel_paths=[orig_p],
-                        )
-                        cas_renamed_items.append((orig_p, dest_p))
-            hb.beat("apply", progress=f"已处理 {ops_done}/{planned_total}: {item.origin_name[:40]}", done=ops_done, total=planned_total)
-            # v2.41.3 / v2.60.4: 逐项短事务同步更新实时进度并提交，释放 SQLite 全局写锁
-            _flush_run_progress(
-                db,
-                run,
-                stats,
-                log,
-                phase="apply",
-                label="正在执行整理落盘",
-                done=ops_done,
-                total=planned_total,
-                current_file=str(item.origin_name or ""),
+                log=log,
+                planned_total=planned_total,
+                ops_done=ops_done,
+                consecutive_failures=consecutive_failures,
+                cas_upgraded_paths=cas_upgraded_paths,
+                cas_renamed_items=cas_renamed_items,
                 progress_state=progress_state,
-                force=True,
-                commit=True,
+                hb=hb,
             )
 
-    sidecar_msg = f" / 伴随字幕 {stats['sidecars_moved']}" if stats["sidecars_moved"] else ""
-    redundant_msg = f" / 移入冗余区 {stats['redundant_moved']}" if stats.get("redundant_moved") else ""
-    log.append(f"执行完成：成功 {stats['applied']} / 跳过 {stats['skipped']} / 失败 {stats['failed']}{sidecar_msg}{redundant_msg}")
-    if not stopped and getattr(ctx.task, "clean_empty_dirs", False) and moved_source_dirs:
-        _clean_moved_empty_dirs(ctx, moved_source_dirs=moved_source_dirs, stats=stats, log=log)
-    if not ctx.is_local and _acc_id_meta > 0 and (cas_upgraded_paths or cas_renamed_items):
-        from app.services import core_client
-
-        if cas_upgraded_paths:
-            core_client.notify_cas_source_lifecycle_change(
-                event="upgrade_replace",
-                account_id=_acc_id_meta,
-                rel_paths=cas_upgraded_paths,
-            )
-        if cas_renamed_items:
-            core_client.notify_cas_source_lifecycle_change(
-                event="rename",
-                account_id=_acc_id_meta,
-                rel_paths=[p for p, _ in cas_renamed_items],
-                new_rel_path=(
-                    cas_renamed_items[0][1]
-                    if len(cas_renamed_items) == 1 and cas_renamed_items[0][1]
-                    else None
-                ),
-            )
+    _finalize_execute_plan_cas_and_dirs(
+        ctx, stopped=stopped, acc_id_meta=_acc_id_meta, moved_source_dirs=moved_source_dirs,
+        cas_upgraded_paths=cas_upgraded_paths, cas_renamed_items=cas_renamed_items, stats=stats, log=log,
+    )
+    retire_superseded_needs_confirm_items(db, run_id=int(run.id or 0), source_id=getattr(run, "source_id", None), items=items)
     return stopped
 
 
@@ -2364,20 +2529,13 @@ def run_task(
                             progress_state=progress_state,
                         )
                     finally:
-                        if not ctx.is_local and int(stats.get("applied") or 0) > 0:
-                            from app.services.cache_freshness_coordinator import notify_mutation
-
-                            acc_id_val, acc_name_val, acc_drive_val = _resolve_source_drive_account_meta(
-                                db, ctx.source, is_local=False
-                            )
-                            if acc_id_val > 0 or acc_name_val:
-                                notify_mutation(
-                                    {"id": acc_id_val, "name": acc_name_val, "drive_type": acc_drive_val},
-                                    write_paths,
-                                    write_through_done=False,
-                                    invalidate_adapter_cache=True,
-                                    source=f"monitor_organize:{task_id}",
-                                )
+                        if int(stats.get("applied") or 0) > 0:
+                            from app.services.storage_mutation_bus import emit_simple_mutation
+                            if not ctx.is_local:
+                                acc_id_val, acc_name_val, acc_drive_val = _resolve_source_drive_account_meta(db, ctx.source, is_local=False)
+                                emit_simple_mutation(source="monitor_organize:cloud", ops=["move", "rename"], paths=write_paths, account_id=acc_id_val, account_name=acc_name_val, drive_type=acc_drive_val, write_through_done=False, rebuild_strm=False, refresh_media=False)
+                            else:
+                                emit_simple_mutation(source="monitor_organize:local", ops=["move", "rename"], paths=write_paths, storage_kind="local", write_through_done=True, rebuild_strm=False, refresh_media=False)
                 if not stopped:
                     hb.beat(stage="post_actions", progress="执行后处理（STRM / NFO / 媒体库刷新 / 通知）")
                     renew_task_lock(task_id, run_id, db=db)
@@ -2452,28 +2610,24 @@ def run_task(
         else ("已停止" if run.status == "stopped" else ("部分完成" if run.status == "partial" else "执行失败"))
     )
     stats["progress_file"] = ""
-    run.log_text = "\n".join(log)[:200000] if log_limit > 200000 else "\n".join(log)[:200000]
+    run.log_text = "\n".join(log)[:200000]
     run.stats_json = _json_dumps(stats)
-    # v2.41.3: 结束状态与锁释放立即提交，避免失败通知发外部 HTTP 时持有写锁
+    if mode == "apply" and str(run.status or "") in ("success", "partial"):
+        try:
+            from app.services.ingest_ownership import notify_drama_tasks_after_organize_run
+            notify_drama_tasks_after_organize_run(db, int(run.id))
+        except Exception as cb_exc:
+            logger.debug("monitor_organize on_work_ingested callback skipped run_id=%s err=%s", run.id, cb_exc)
     db.commit()
 
     if str(run.status or "") == "failed":
         try:
             from app.services.notifications.sender import send_runtime_async
-
             send_runtime_async(
-                f"媒体整理失败：{task_name_snapshot}",
-                str(run.message or "监控整理执行失败"),
+                f"媒体整理失败：{task_name_snapshot}", str(run.message or "监控整理执行失败"),
                 event_key="organize_failed",
-                ctx={
-                    "task_name": task_name_snapshot,
-                    "status": "failed",
-                    "reason": str(run.message or "监控整理执行失败"),
-                    "account": source_account_snapshot,
-                    "count": int(stats.get("failed") or 0),
-                },
-                bind=db.get_bind(),
-                job_name=f"整理失败通知:{task_id}",
+                ctx={"task_name": task_name_snapshot, "status": "failed", "reason": str(run.message or "监控整理执行失败"), "account": source_account_snapshot, "count": int(stats.get("failed") or 0)},
+                bind=db.get_bind(), job_name=f"整理失败通知:{task_id}",
             )
         except Exception:
             logger.debug("发送 organize_failed 通知失败 task=%s", task_id, exc_info=True)

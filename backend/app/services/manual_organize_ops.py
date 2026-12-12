@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
 from app.core.net_safety import validate_local_organize_path
+from app.core.path_utils import escape_like as _escape_like
 from app.db.session import SessionLocal
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
@@ -44,34 +45,13 @@ from app.services.tmdb_settings import (
     DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE,
 )
 
+from app.services.media_parser.types import VIDEO_EXTS
+
 logger = logging.getLogger(__name__)
 
 MANUAL_ORGANIZE_JOB_NS = "manual_organize"
 MAX_EXPAND_ITEMS = 300
 AUTO_ASYNC_THRESHOLD = 15
-
-VIDEO_EXTS: frozenset[str] = frozenset(
-    {
-        ".mp4",
-        ".mkv",
-        ".avi",
-        ".mov",
-        ".wmv",
-        ".flv",
-        ".webm",
-        ".m4v",
-        ".ts",
-        ".m2ts",
-        ".mpg",
-        ".mpeg",
-        ".rmvb",
-        ".rm",
-        ".iso",
-        ".3gp",
-        ".vob",
-        ".ogm",
-    }
-)
 
 PRESET_STANDARD_TV = DEFAULT_GUESSIT_TMDB_TV_RENAME_TEMPLATE
 PRESET_STANDARD_MOVIE = DEFAULT_GUESSIT_TMDB_MOVIE_RENAME_TEMPLATE
@@ -98,10 +78,6 @@ def _join_path(*parts: str | None) -> str:
     if re.match(r"^[A-Za-z]:/", raw):
         return "/".join(cleaned)
     return "/" + "/".join(cleaned)
-
-
-def _escape_like(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _to_utc_iso(dt: datetime | None) -> str | None:
@@ -1065,9 +1041,12 @@ def list_organize_batches(db: Session, *, limit: int = 30) -> dict[str, Any]:
         .all()
     )
     rolled_back_ids: set[str] = set()
+    partial_rb_ids: set[str] = set()
     for _mod, tid, st in rollback_rows:
-        if tid and str(st or "") in ("success", "partial"):
+        if tid and str(st or "") == "success":
             rolled_back_ids.add(str(tid))
+        elif tid and str(st or "") == "partial":
+            partial_rb_ids.add(str(tid))
 
     items: list[dict[str, Any]] = []
     for row in rows:
@@ -1079,14 +1058,19 @@ def list_organize_batches(db: Session, *, limit: int = 30) -> dict[str, Any]:
         succeeded = int(detail.get("succeeded") if detail.get("succeeded") is not None else detail.get("applied") or len(moves))
         failed = int(detail.get("failed") or 0)
         bid_str = str(row.id)
-        is_rb = bid_str in rolled_back_ids or bool(detail.get("rolled_back"))
+        rb_done_count = sum(1 for m in moves if isinstance(m, dict) and bool(m.get("rolled_back")))
+        remaining_count = max(0, len(moves) - rb_done_count)
+        is_rb = bid_str in rolled_back_ids or bool(detail.get("rolled_back")) or (bool(moves) and remaining_count == 0)
+        is_partial_rb = (not is_rb) and (rb_done_count > 0 or bid_str in partial_rb_ids)
         can_rb = bool(moves) and not is_rb
-        sample_moves = [
+        full_moves = [
             {
                 "origin_path": str(m.get("origin_path") or m.get("src_path") or ""),
                 "target_path": str(m.get("target_path") or m.get("dst_path") or ""),
+                "rolled_back": bool(m.get("rolled_back", False)),
+                "rollback_error": str(m.get("rollback_error") or ""),
             }
-            for m in moves[:3]
+            for m in moves[:200]
             if isinstance(m, dict)
         ]
         items.append(
@@ -1103,10 +1087,13 @@ def list_organize_batches(db: Session, *, limit: int = 30) -> dict[str, Any]:
                 "succeeded": succeeded,
                 "failed": failed,
                 "move_count": len(moves),
+                "remaining_count": 0 if is_rb else remaining_count,
                 "can_rollback": can_rb,
                 "rolled_back": is_rb,
+                "rollback_partial": is_partial_rb,
                 "created_at": _to_utc_iso(getattr(row, "created_at", None)),
-                "sample_moves": sample_moves,
+                "sample_moves": full_moves[:3],
+                "moves": full_moves,
             }
         )
     return {"items": items, "total": len(items)}
@@ -1119,53 +1106,46 @@ def rollback_organize_batch(
     actor: str = "",
     defer_media_sync: bool = False,
 ) -> dict[str, Any]:
-    """一键回滚单次手动整理（云盘 + 本地）或旧版批量重整批次。"""
-    from app.services import organize_records
+    """一键回滚单次手动整理（云盘 + 本地，支持 partial 失败项续回滚）或旧版批量重整批次。"""
+    from app.services import manual_rollback_helper
 
     row = db.get(OperationLog, int(batch_id))
     if row is None:
         raise not_found("ORGANIZE_BATCH_NOT_FOUND", f"未找到整理批次 #{batch_id}")
 
     if row.module == "library_repair" and row.action == "apply":
-        res = library_repair_service.rollback_library_repair(
-            db,
-            batch_id=int(batch_id),
-            refresh_strm=not defer_media_sync,
-        )
+        res = library_repair_service.rollback_library_repair(db, batch_id=int(batch_id), refresh_strm=not defer_media_sync)
         return {
-            "ok": bool(res.get("ok", True)),
-            "batch_id": int(batch_id),
-            "source_module": "library_repair",
-            "storage_kind": "cloud",
-            "restored": int(res.get("restored") or res.get("rolled_back") or 0),
-            "failed": int(res.get("failed") or 0),
-            "errors": list(res.get("errors") or []),
+            "ok": bool(res.get("ok", True)), "batch_id": int(batch_id), "source_module": "library_repair",
+            "storage_kind": "cloud", "restored": int(res.get("restored") or res.get("rolled_back") or 0),
+            "failed": int(res.get("failed") or 0), "errors": list(res.get("errors") or []),
             "message": str(res.get("message") or "旧版批量重整批次已回滚"),
         }
 
     if not (row.module == "organize_records" and row.action == "manual_organize"):
         raise bad_request("VALIDATION_ERROR", f"批次 #{batch_id} 不是可回滚的手动整理记录")
 
-    # 检查是否已回滚过
     existing_rb = (
         db.execute(
             select(OperationLog).where(
                 OperationLog.module == "organize_records",
                 OperationLog.action == "rollback",
                 OperationLog.target_id == str(batch_id),
-                OperationLog.status.in_(("success", "partial")),
+                OperationLog.status == "success",
             )
         )
         .scalars()
         .first()
     )
     if existing_rb is not None:
-        raise bad_request("ALREADY_ROLLED_BACK", f"批次 #{batch_id} 已执行过回滚，请勿重复操作")
+        raise bad_request("ALREADY_ROLLED_BACK", f"批次 #{batch_id} 已全部回滚完成，请勿重复操作")
 
     detail = _safe_json_loads(row.detail_json)
     moves = detail.get("moves") if isinstance(detail.get("moves"), list) else []
     if not moves:
         raise bad_request("NOTHING_TO_ROLLBACK", f"批次 #{batch_id} 没有可回滚的文件变更记录")
+    if bool(detail.get("rolled_back")) or all(isinstance(m, dict) and bool(m.get("rolled_back")) for m in moves):
+        raise bad_request("ALREADY_ROLLED_BACK", f"批次 #{batch_id} 已全部回滚完成，请勿重复操作")
 
     storage_kind = str(detail.get("storage_kind") or "cloud").strip().lower()
     account_id = detail.get("account_id")
@@ -1174,40 +1154,32 @@ def rollback_organize_batch(
     adapter = None
     resolved_acc_id: int | None = int(account_id) if account_id else None
     resolved_acc_name = account_name
+    acc_drive_type = ""
     if storage_kind == "cloud":
         acc = _resolve_drive_account(db, resolved_acc_id, account_name)
         if acc is None:
             raise not_found("DRIVE_ACCOUNT_NOT_FOUND", "回滚失败：未找到原批次对应的云盘账号")
         resolved_acc_id = int(acc.id)
         resolved_acc_name = str(acc.name or "")
-        adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=str(acc.drive_type or ""))
+        acc_drive_type = str(acc.drive_type or "")
+        adapter, _ = resolve_write_adapter(db, resolved_acc_name, prefer_drive_type=acc_drive_type)
 
-    restored = 0
-    failed = 0
+    restored, failed = 0, 0
     errors: list[str] = []
     touched_paths: list[str] = []
     rollback_dir_cache: dict[str, str] = {}
-
     from app.services.account_write_coordinator import acquire_account_write, normalize_account_key
 
     rollback_lock_paths = [
-        p
-        for mv in moves
-        if isinstance(mv, dict)
-        for p in (_norm_path(mv.get("origin_path") or ""), _norm_path(mv.get("target_path") or ""))
-        if p
+        p for mv in moves if isinstance(mv, dict) and not mv.get("rolled_back")
+        for p in (_norm_path(mv.get("origin_path") or ""), _norm_path(mv.get("target_path") or "")) if p
     ] or ["/"]
     rollback_write_key = normalize_account_key(resolved_acc_name, is_local=(storage_kind == "local"))
 
-    with acquire_account_write(
-        rollback_write_key,
-        paths=rollback_lock_paths,
-        owner=f"manual_organize_rollback:{batch_id}",
-        wait_seconds=60.0,
-    ):
+    with acquire_account_write(rollback_write_key, paths=rollback_lock_paths, owner=f"manual_organize_rollback:{batch_id}", wait_seconds=60.0):
         try:
             for mv in reversed(moves):
-                if not isinstance(mv, dict):
+                if not isinstance(mv, dict) or bool(mv.get("rolled_back")):
                     continue
                 origin_path = _norm_path(mv.get("origin_path") or "")
                 target_path = _norm_path(mv.get("target_path") or "")
@@ -1216,23 +1188,17 @@ def rollback_organize_batch(
                 eff_action = str(mv.get("eff_action") or "move").strip().lower()
                 if not origin_path or not target_path:
                     continue
-
                 if storage_kind == "local":
                     try:
                         validate_local_organize_path(origin_path, field_name="origin_path")
                         validate_local_organize_path(target_path, field_name="target_path")
-                        src_now = Path(target_path)
-                        dst_orig = Path(origin_path)
+                        src_now, dst_orig = Path(target_path), Path(origin_path)
                         if eff_action in ("hardlink", "symlink", "copy"):
-                            if src_now.is_symlink() or src_now.is_file():
-                                if dst_orig.exists():
-                                    src_now.unlink()
-                                    restored += 1
-                                    touched_paths.append(target_path)
-                                else:
-                                    raise FileNotFoundError(f"原文件已不存在，为防数据丢失拒绝删除副本：{dst_orig}")
+                            if (src_now.is_symlink() or src_now.is_file()) and dst_orig.exists():
+                                src_now.unlink()
+                                touched_paths.append(target_path)
                             else:
-                                raise FileNotFoundError(f"目标副本不存在：{src_now}")
+                                raise FileNotFoundError(f"副本或原文件状态异常，拒绝删除：{src_now}")
                         else:
                             if not src_now.exists():
                                 raise FileNotFoundError(f"当前位置文件不存在：{src_now}")
@@ -1240,70 +1206,43 @@ def rollback_organize_batch(
                                 raise FileExistsError(f"原位置已存在同名文件：{dst_orig}")
                             dst_orig.parent.mkdir(parents=True, exist_ok=True)
                             shutil.move(str(src_now), str(dst_orig))
-                            restored += 1
                             touched_paths.extend([target_path, origin_path])
+                        mv["rolled_back"] = True
+                        mv.pop("rollback_error", None)
+                        restored += 1
                     except Exception as exc:
                         failed += 1
+                        mv["rollback_error"] = str(exc)[:200]
                         errors.append(f"本地回滚失败 {target_path} -> {origin_path}: {exc}")
                 else:
                     try:
-                        fid = str(mv.get("fid") or "").strip() or applier.resolve_fid_with_fallback(adapter, target_path)
-                        if not fid:
-                            raise ValueError(f"云盘未找到待回滚文件：{target_path}")
-                        origin_dir = origin_path.rsplit("/", 1)[0] or "/"
-                        target_dir = target_path.rsplit("/", 1)[0] or "/"
-                        if target_dir != origin_dir:
-                            if getattr(adapter, "supports_move", True) is False:
-                                raise ValueError("该网盘不支持移动，无法回滚目录迁移")
-                            orig_dir_fid = applier.ensure_dir_path(adapter, origin_dir, rollback_dir_cache)
-                            if not orig_dir_fid:
-                                raise ValueError(f"云盘还原目录失败：{origin_dir}")
-                            mresp = adapter.move_files([fid], orig_dir_fid)
-                            if isinstance(mresp, dict) and mresp.get("code") not in (None, 0):
-                                raise ValueError(f"云盘回滚移动失败：code={mresp.get('code')} {mresp.get('message') or ''}")
-                        if origin_name and target_name != origin_name:
-                            rresp = adapter.rename(fid, origin_name)
-                            if isinstance(rresp, dict) and rresp.get("code") not in (None, 0):
-                                raise ValueError(f"云盘回滚重命名失败：code={rresp.get('code')} {rresp.get('message') or ''}")
+                        manual_rollback_helper.rollback_single_cloud_move(
+                            adapter, mv=mv, origin_path=origin_path, target_path=target_path,
+                            origin_name=origin_name, target_name=target_name, drive_type=acc_drive_type, dir_cache=rollback_dir_cache,
+                        )
+                        mv["rolled_back"] = True
+                        mv.pop("rollback_error", None)
                         restored += 1
                         touched_paths.extend([target_path, origin_path])
                     except Exception as exc:
                         failed += 1
+                        mv["rollback_error"] = str(exc)[:200]
                         errors.append(f"云盘回滚失败 {target_path} -> {origin_path}: {exc}")
         finally:
             if storage_kind == "cloud" and resolved_acc_id and touched_paths:
-                organize_records.invalidate_lsdir_cache_for_paths(db, account_id=resolved_acc_id, paths=touched_paths)
-                acc_obj = db.get(DriveAccount, int(resolved_acc_id))
-                if acc_obj is not None:
-                    from app.services.cache_freshness_coordinator import notify_mutation
+                manual_rollback_helper.post_cloud_rollback_sync(db, account_id=resolved_acc_id, touched_paths=touched_paths)
 
-                    parent_dirs = [os.path.dirname(p) or "/" for p in touched_paths if p]
-                    notify_mutation(
-                        acc_obj,
-                        parent_dirs or ["/"],
-                        write_through_done=False,
-                        invalidate_adapter_cache=True,
-                        source="manual_organize:rollback",
-                    )
+    remaining_count = sum(1 for m in moves if isinstance(m, dict) and not bool(m.get("rolled_back")))
+    detail["moves"] = moves
+    detail["rolled_back"] = remaining_count == 0
+    row.detail_json = json.dumps(detail, ensure_ascii=False)
 
     operation_logs.write_operation_log(
-        db,
-        module="organize_records",
-        action="rollback",
-        status="success" if failed == 0 else ("partial" if restored > 0 else "failed"),
-        trigger="manual",
-        target_type="manual_organize_batch",
-        target_id=str(batch_id),
-        target_name=f"回滚批次 #{batch_id}",
-        summary=f"手动整理回滚（{storage_kind}）：已还原 {restored} / 失败 {failed}",
-        detail={
-            "batch_id": int(batch_id),
-            "actor": actor,
-            "storage_kind": storage_kind,
-            "restored": restored,
-            "failed": failed,
-            "errors": errors[:20],
-        },
+        db, module="organize_records", action="rollback",
+        status="success" if remaining_count == 0 else ("partial" if restored > 0 else "failed"),
+        trigger="manual", target_type="manual_organize_batch", target_id=str(batch_id), target_name=f"回滚批次 #{batch_id}",
+        summary=f"手动整理回滚（{storage_kind}）：已还原 {restored} / 失败 {failed}（剩余 {remaining_count}）",
+        detail={"batch_id": int(batch_id), "actor": actor, "storage_kind": storage_kind, "restored": restored, "failed": failed, "remaining_count": remaining_count, "errors": errors[:20]},
     )
     db.flush()
 
@@ -1327,8 +1266,10 @@ def rollback_organize_batch(
         "storage_kind": storage_kind,
         "restored": restored,
         "failed": failed,
+        "remaining_count": remaining_count,
+        "rollback_partial": bool(remaining_count > 0 and (restored > 0 or remaining_count < len(moves))),
         "errors": errors,
-        "message": f"回滚完成：已还原 {restored} 个文件" + (f"，失败 {failed} 个" if failed else ""),
+        "message": f"回滚完成：已还原 {restored} 个文件" + (f"，失败 {failed} 个（剩余 {remaining_count}）" if failed else ""),
     }
     if defer_media_sync and pending_sync is not None:
         out["_media_sync_payload"] = pending_sync
@@ -1678,17 +1619,11 @@ def run_manual_scrape(
                 if it.error:
                     errors.append(f"{it.file_name}: {it.error}")
         db.flush()
+        if scraped > 0:
+            from app.services.storage_mutation_bus import emit_simple_mutation
+            emit_simple_mutation(source="manual_scrape", ops=["create"], strm_rel_paths=[str(it.rel_path) for it in matched_items[:64] if getattr(it, "rel_path", "")], storage_kind="local", rebuild_strm=False, refresh_media=True)
         msg = f"刮削完成：命中 {len(matched_items)} 个 STRM（成功 {scraped} / 跳过 {skipped} / 失败 {failed}）"
-        return {
-            "ok": failed == 0,
-            "mode": "strm",
-            "matched": len(matched_items),
-            "scraped": scraped,
-            "skipped": skipped,
-            "failed": failed,
-            "errors": errors[:20],
-            "message": msg,
-        }
+        return {"ok": failed == 0, "mode": "strm", "matched": len(matched_items), "scraped": scraped, "skipped": skipped, "failed": failed, "errors": errors[:20], "message": msg}
 
     # 本地非 STRM 真实视频目录/文件直刮
     if storage_kind == "local":
@@ -1726,16 +1661,10 @@ def run_manual_scrape(
                 else:
                     failed += 1
                     errors.append(msg_one)
-            return {
-                "ok": failed == 0,
-                "mode": "local_video",
-                "matched": len(local_videos),
-                "scraped": scraped,
-                "skipped": 0,
-                "failed": failed,
-                "errors": errors[:20],
-                "message": f"本地目录刮削完成：命中 {len(local_videos)} 个视频（成功 {scraped} / 失败 {failed}）",
-            }
+            if scraped > 0:
+                from app.services.storage_mutation_bus import emit_simple_mutation
+                emit_simple_mutation(source="manual_scrape", ops=["create"], paths=[str(vp) for vp in local_videos[:64]], storage_kind="local", rebuild_strm=False, refresh_media=True)
+            return {"ok": failed == 0, "mode": "local_video", "matched": len(local_videos), "scraped": scraped, "skipped": 0, "failed": failed, "errors": errors[:20], "message": f"本地目录刮削完成：命中 {len(local_videos)} 个视频（成功 {scraped} / 失败 {failed}）"}
 
     return {
         "ok": False,

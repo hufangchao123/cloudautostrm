@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from sqlalchemy import or_, select
 
 from app.core.errors import ApiError, bad_request, not_found
+from app.core.path_utils import escape_like as _escape_like_pattern
 from app.core.settings import settings
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
@@ -96,31 +97,7 @@ def _ensure_cas_available_for_action(action: str) -> None:
         _require_native_cas_enabled(action)
 
 
-_CAS_VIDEO_EXTS = frozenset(
-    {
-        ".mp4",
-        ".mkv",
-        ".avi",
-        ".mov",
-        ".m4v",
-        ".ts",
-        ".m2ts",
-        ".webm",
-        ".flv",
-        ".wmv",
-        ".rmvb",
-        ".rm",
-        ".mpg",
-        ".mpeg",
-        ".vob",
-        ".iso",
-        ".ogv",
-    }
-)
-
-
-def _escape_like_pattern(value: str) -> str:
-    return str(value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+from app.services.media_parser.types import VIDEO_EXTS as _CAS_VIDEO_EXTS
 
 
 def collect_cas_target_files(
@@ -795,6 +772,44 @@ def resume_dl302_cas_task(task_id: str) -> dict[str, object]:
 def cancel_dl302_cas_task(task_id: str) -> dict[str, object]:
     _ensure_cas_available_for_action("CAS 任务取消")
     return core_client.cancel_cas_task(str(task_id or ""))
+
+
+def get_dl302_cas_task_summaries_batch(account_ids: list[int], db) -> dict[int, dict[str, object] | None]:
+    """单次批量查询所有账号最近一条 CAS 任务摘要，避免 N×RPC 串行瀑布。"""
+    clean_ids = sorted({int(aid) for aid in (account_ids or ()) if int(aid or 0) > 0})
+    if not clean_ids:
+        return {}
+    mode = core_client.get_core_mode()
+    if mode == "absent":
+        return {}
+    if mode == "inprocess" and not core_client.is_native_cas_enabled_runtime():
+        return {}
+    rows = db.execute(
+        select(DriveAccount.id, DriveAccount.drive_type, DriveAccount.name).where(DriveAccount.id.in_(clean_ids))
+    ).all()
+    if not rows:
+        return {}
+    try:
+        tasks = core_client.list_cas_tasks(drive_type="", account="", limit=200, latest_per_account=True)
+    except Exception as exc:
+        logger.debug("批量查询自研 CAS 任务摘要失败 account_ids=%s err=%s", clean_ids, exc)
+        return {}
+
+    latest_by_key: dict[tuple[str, str], dict[str, object]] = {}
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        key = (str(task.get("drive_type") or "").strip(), str(task.get("account") or "").strip())
+        if not key[0] or not key[1]:
+            continue
+        prev = latest_by_key.get(key)
+        if prev is None or int(task.get("id") or 0) > int(prev.get("id") or 0):
+            latest_by_key[key] = task
+
+    out: dict[int, dict[str, object] | None] = {}
+    for aid, dtype, aname in rows:
+        out[int(aid)] = latest_by_key.get((str(dtype or "").strip(), str(aname or "").strip()))
+    return out
 
 
 def get_dl302_cas_task_summary(account_id: int, db) -> dict[str, object] | None:

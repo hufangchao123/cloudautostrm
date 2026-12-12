@@ -1,19 +1,30 @@
 from __future__ import annotations
 
+import asyncio
 import posixpath
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import CurrentUser, get_current_user, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.permissions import SYNC_READ, TASK_READ, TASK_WRITE
-from app.db.session import get_db
+from app.db.session import get_db, session_scope
 from app.schemas.path_browse import PathBrowseIn, PathBrowseItemOut, PathBrowseOut, PathBrowsePathOut
-from app.schemas.openlist_settings import OpenListConfigOut, OpenListConfigUpdateIn
+from app.schemas.openlist_settings import (
+    OpenListConfigOut,
+    OpenListConfigUpdateIn,
+    OpenListEscapeHatchTestIn,
+    OpenListEscapeHatchTestOut,
+)
 from app.services import audit
 from app.services.openlist_client_factory import get_openlist_client
-from app.services.openlist_settings import get_or_create_openlist_setting, load_openlist_config, update_openlist_setting
+from app.services.openlist_settings import (
+    get_or_create_openlist_setting,
+    load_openlist_config,
+    test_openlist_escape_hatch_scoped,
+    update_openlist_setting,
+)
 import logging
 logger = logging.getLogger(__name__)
 
@@ -24,7 +35,7 @@ router = APIRouter()
 @router.get("/config", response_model=OpenListConfigOut, dependencies=[Depends(require_permissions(TASK_READ))])
 def get_openlist_config(db: Session = Depends(get_db)) -> OpenListConfigOut:
     item = get_or_create_openlist_setting(db)
-    data = load_openlist_config(item)
+    data = load_openlist_config(item, db=db)
     return OpenListConfigOut(**data)
 
 
@@ -48,7 +59,7 @@ def patch_openlist_config(
     )
     db.commit()
     db.refresh(item)
-    data = load_openlist_config(item)
+    data = load_openlist_config(item, db=db)
     return OpenListConfigOut(**data)
 
 
@@ -91,9 +102,10 @@ def _pick_size(payload: dict) -> int | None:
         return None
 
 
-@router.post("/browse", response_model=PathBrowseOut, dependencies=[Depends(require_permissions(SYNC_READ))])
-def post_openlist_browse(payload: PathBrowseIn, db: Session = Depends(get_db)) -> PathBrowseOut:
-    client = get_openlist_client(db)
+@router.post("/browse", response_model=PathBrowseOut, dependencies=[Depends(require_permissions_scoped(SYNC_READ))])
+def post_openlist_browse(payload: PathBrowseIn) -> PathBrowseOut:
+    with session_scope(auto_commit=False) as sdb:
+        client = get_openlist_client(sdb)
 
     raw_path = str(payload.path or "").strip() or "/"
     normalized = "/" + posixpath.normpath(raw_path).lstrip("/")
@@ -108,7 +120,8 @@ def post_openlist_browse(payload: PathBrowseIn, db: Session = Depends(get_db)) -
 
     try:
         resp = client.fs_list(normalized, refresh=bool(payload.refresh), page=1, per_page=int(payload.max_items))
-    except Exception:
+    except Exception as exc:
+        logger.debug("post_openlist_browse failed path=%s err=%s", normalized, exc)
         return PathBrowseOut(dir_path=normalized, exists=False, paths=accum, items=[])
 
     data = resp.get("data") if isinstance(resp, dict) else None
@@ -143,3 +156,19 @@ def post_openlist_browse(payload: PathBrowseIn, db: Session = Depends(get_db)) -
 
     items.sort(key=lambda x: (not x.is_dir, x.name.lower()))
     return PathBrowseOut(dir_path=normalized, exists=True, paths=accum, items=items)
+
+
+@router.post(
+    "/test-escape-hatch",
+    response_model=OpenListEscapeHatchTestOut,
+    dependencies=[Depends(require_permissions_scoped(TASK_WRITE))],
+)
+async def post_openlist_test_escape_hatch(payload: OpenListEscapeHatchTestIn) -> OpenListEscapeHatchTestOut:
+    """v3.3.0 WP-8: 测试 OpenList 逃生舱连通性与全部映射可读性（强制 TASK_WRITE，零 Depends(get_db) 跨外网 I/O）。"""
+    result = await asyncio.to_thread(
+        test_openlist_escape_hatch_scoped,
+        url=payload.url,
+        token=payload.token,
+        fallback_mappings=payload.fallback_mappings,
+    )
+    return OpenListEscapeHatchTestOut(**result)

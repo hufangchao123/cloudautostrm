@@ -190,9 +190,10 @@ def build_three_way_reconcile(db: Session | None = None, *, sample_limit: int = 
     target_snapshots: list[dict[str, Any]] = snap["target_snapshots"]
 
     # --- B 侧：本地磁盘实有 STRM（含 mtime，并对齐 STAGING-B2 排除外部非 /dl2/ 归属文件 + 按 mtime_ns/size 缓存） ---
+    from app.services.dl302_strm_parts.manifest_store import load_effective_manifest_rel_paths
+
     norm_mode = dl302_strm._normalize_strm_mode(effective_mode)
-    manifest_path = root / f"{dl302_strm._MANIFEST_PREFIX}{norm_mode}.json"
-    _has_manifest, loaded_manifest = dl302_strm._load_manifest_with_state(manifest_path)
+    _has_manifest, loaded_manifest = load_effective_manifest_rel_paths(root, norm_mode, db=db)
     manifest_files = {unicodedata.normalize("NFC", p) for p in loaded_manifest}
 
     disk_map: dict[str, float] = {}

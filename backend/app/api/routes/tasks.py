@@ -91,7 +91,7 @@ from app.services.task_stream_runner import (
     stream_run_task,
     stream_run_task_by_payload,
 )
-from app.services.task_transfer_plan import plan_drama_task_transfer
+from app.services.task_transfer_plan import plan_drama_task_transfer, plan_drama_task_transfer_short_session
 from app.services.tasks import create_task, delete_task, get_task, list_task_executions, set_task_enabled, update_task
 
 router = APIRouter()
@@ -129,10 +129,23 @@ def get_task_suggestions(
     sources: str = "",
     refresh: bool = False,
     force: bool = False,
+    tmdb_id: int | None = Query(default=None, ge=1),
+    media_type: str = "",
+    season: int | None = Query(default=None, ge=1, le=50),
     db: Session = Depends(get_db),
 ) -> TaskSuggestionListOut:
     return fetch_task_suggestions_view(
-        db, q=q, d=d, drive_type=drive_type, drive_types=drive_types, sources=sources, refresh=refresh, force=force
+        db,
+        q=q,
+        d=d,
+        drive_type=drive_type,
+        drive_types=drive_types,
+        sources=sources,
+        refresh=refresh,
+        force=force,
+        tmdb_id=tmdb_id,
+        media_type=media_type,
+        season=season,
     )
 
 
@@ -148,6 +161,7 @@ def get_tasks(
     q: str | None = None,
     enabled: bool | None = None,
     executions_limit: int = Query(default=3, ge=0, le=20),
+    include_run_log: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
     return list_tasks_enriched(
@@ -157,6 +171,7 @@ def get_tasks(
         q=q,
         enabled=enabled,
         executions_limit=executions_limit,
+        include_run_log=include_run_log,
     )
 
 
@@ -296,15 +311,13 @@ def post_flush_pending_quality_wait(
     )
 
 
-@router.post("/{task_id:int}/plan-transfer", dependencies=[Depends(require_permissions(TASK_READ))])
+@router.post("/{task_id:int}/plan-transfer", dependencies=[Depends(require_permissions_scoped(TASK_READ))])
 def post_task_plan_transfer(
     task_id: int,
-    current: CurrentUser = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    _current: CurrentUser = Depends(get_current_user_scoped),
 ):
-    """F-087: 订阅/追剧任务只读转存预演（不落盘、不建目录，返回拟转存清单、总大小与判重跳过统计）。"""
-    task = get_task(db, task_id)
-    return plan_drama_task_transfer(db, task)
+    """F-087 / v3.3.1: 订阅/追剧任务只读转存预演（短会话，不落盘、不建目录，支持零链接纯只读候选预演）。"""
+    return plan_drama_task_transfer_short_session(task_id, session_factory=_custom_session_factory())
 
 
 @router.patch("/{task_id:int}", response_model=TaskOut, dependencies=[Depends(require_permissions(TASK_WRITE))])

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import logging
 import os
@@ -77,6 +77,17 @@ def need_confirm(state: dict[str, Any], media_type: str | None) -> tuple[bool, s
         return True, "缺少季信息"
     if media_type == "tv" and state.get("episode") is None:
         return True, "缺少集信息"
+    if state.get("needs_confirm"):
+        reason_text = str(state.get("reason") or "")
+        if not (
+            media_type == "tv"
+            and state.get("episode") is not None
+            and "缺少有效集号" in reason_text
+            and "冲突" not in reason_text
+            and "歧义" not in reason_text
+            and "实证" not in reason_text
+        ):
+            return True, ("" if "需人工确认" in reason_text else "识别结果需人工确认")
     return False, ""
 
 
@@ -308,7 +319,7 @@ def normalize_prepared_groups(prepared: list[dict[str, Any]], *, log: list[str] 
                 member["category_dir"] = a_cat_dir or a_cat
                 changed = True
             if changed and m_state.get("needs_confirm") and not a_state.get("needs_confirm"):
-                if member.get("media_type") == "tv" and m_state.get("has_explicit_episode"):
+                if member.get("media_type") == "tv" and m_state.get("has_explicit_episode") and "冲突" not in str(m_state.get("reason") or ""):
                     m_state["needs_confirm"] = False
             if changed:
                 unified_count += 1
@@ -550,12 +561,20 @@ def _build_name_plan_for_entry(
         hdr_tag = hdr_bucket_for_coexist(rec_name)
         if hdr_tag and hdr_tag not in tags:
             tags.append(hdr_tag)
+    ep_end_val: int | None = None
+    ep_range_raw = str(state.get("episode_range") or "").strip()
+    if media_type == "tv" and ep_range_raw and "-" in ep_range_raw:
+        r_parts = ep_range_raw.split("-", 1)
+        if r_parts[0].isdigit() and r_parts[1].isdigit() and int(r_parts[1]) == int(r_parts[0]) + 1:
+            ep_end_val = int(r_parts[1])
+    cut_edition_val = str(state.get("edition") or getattr(payload, "edition", "") or "").strip()
     plan = naming.build_name_plan(
         media_type=media_type,
         title=str(state["title"]),
         year=to_int(state.get("year")),
         season=season_value,
         episode=episode_value,
+        episode_end=ep_end_val,
         ext=ext_of(rec_name),
         category=category_dir,
         tmdb_id=state.get("tmdb_id"),
@@ -565,13 +584,14 @@ def _build_name_plan_for_entry(
         period_no=period_no,
         part=part_value,
         variant=version_tag_value,
+        cut_edition=cut_edition_val,
         slot_episode=is_slot_episode,
         origin_name=rec_name,
         magic_regex_map=config.magic_regex_map,
     )
-    # v2.39.11: 支持 Emby 原生合集跨集命名 S01E01-E02 及电影双盘 - cd1
+    # v2.39.11 + v3.3.0 WP-2: 支持 Emby 原生跨集命名 S01E01-E02 及电影双盘（保 dir_parts，禁 CD1 - cd1 双拼）
     if plan is not None and not state.get("needs_confirm"):
-        ep_range = str(state.get("episode_range") or "").strip()
+        ep_range = ep_range_raw
         if media_type == "tv" and ep_range and "-" in ep_range and season_value is not None:
             r_parts = ep_range.split("-", 1)
             if r_parts[0].isdigit() and r_parts[1].isdigit():
@@ -580,6 +600,7 @@ def _build_name_plan_for_entry(
                 new_se = f"S{int(season_value):02d}E{ep_s:02d}-E{ep_e:02d}"
                 if old_se in plan.file_name and new_se not in plan.file_name:
                     plan = naming.NamePlan(
+                        dir_parts=list(plan.dir_parts),
                         folder_name=plan.folder_name,
                         season_folder=plan.season_folder,
                         file_name=naming.truncate_filename_utf8(plan.file_name.replace(old_se, new_se, 1)),
@@ -587,8 +608,10 @@ def _build_name_plan_for_entry(
         elif media_type == "movie" and part_value.upper().startswith(("CD", "DISC", "PART")):
             disc_tag = part_value.lower()
             base_f, ext_f = os.path.splitext(plan.file_name)
-            if f"- {disc_tag}" not in base_f.lower():
+            has_disc_already = bool(re.search(rf"(?:^|[.\s_-]){re.escape(disc_tag)}(?:$|[.\s_-])", base_f, re.I))
+            if not has_disc_already:
                 plan = naming.NamePlan(
+                    dir_parts=list(plan.dir_parts),
                     folder_name=plan.folder_name,
                     season_folder=plan.season_folder,
                     file_name=naming.truncate_filename_utf8(f"{base_f} - {disc_tag}{ext_f}"),
@@ -1099,6 +1122,7 @@ def _prepare_single_record(
     local_nfo_dir = ""
     if config.is_local_source and config.source_dir_path:
         local_nfo_dir = os.path.join(config.source_dir_path, parent_rel) if parent_rel else config.source_dir_path
+    rec_source_id = getattr(record, "source_id", None)
     try:
         payload = identify_fn(
             file_name=rec_name,
@@ -1111,18 +1135,34 @@ def _prepare_single_record(
             ai_enabled=bool(config.ai_enabled),
             sibling_names=sibling_names,
             local_nfo_dir=local_nfo_dir,
+            source_id=rec_source_id,
+            current_fid=rec_fid,
         )
     except TypeError:
-        payload = identify_fn(
-            file_name=rec_name,
-            parent_dir=parent_rel,
-            fallback_title=effective_fallback,
-            directory_title=parent_work_title,
-            path_hint=config.source_dir_path,
-            media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
-            use_tmdb=bool(config.use_tmdb),
-            ai_enabled=bool(config.ai_enabled),
-        )
+        try:
+            payload = identify_fn(
+                file_name=rec_name,
+                parent_dir=parent_rel,
+                fallback_title=effective_fallback,
+                directory_title=parent_work_title,
+                path_hint=config.source_dir_path,
+                media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
+                use_tmdb=bool(config.use_tmdb),
+                ai_enabled=bool(config.ai_enabled),
+                sibling_names=sibling_names,
+                local_nfo_dir=local_nfo_dir,
+            )
+        except TypeError:
+            payload = identify_fn(
+                file_name=rec_name,
+                parent_dir=parent_rel,
+                fallback_title=effective_fallback,
+                directory_title=parent_work_title,
+                path_hint=config.source_dir_path,
+                media_type_hint=(ov_media_type if ov_media_type in ("movie", "tv") else config.task_media_type),
+                use_tmdb=bool(config.use_tmdb),
+                ai_enabled=bool(config.ai_enabled),
+            )
     state = payload.to_payload()
     media_type = decide_media_type(state, config.task_media_type)
     details = payload.details
@@ -1203,6 +1243,7 @@ class _RecordSnapshot:
     name: str
     parent_rel: str
     identified_json: Any
+    source_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1224,6 +1265,7 @@ def _snapshot_record(record: Any) -> _RecordSnapshot:
         name=str(getattr(record, "name", "") or ""),
         parent_rel=str(getattr(record, "parent_rel", "") or ""),
         identified_json=getattr(record, "identified_json", None),
+        source_id=getattr(record, "source_id", None),
     )
 
 
@@ -1255,6 +1297,8 @@ def scan_and_plan(
     max_workers: int = 1,
 ) -> PlanStageResult:
     """Stage 2 入口：逐文件识别 + 分类 + 组级归一 + 集号/槽位/加更策略规划（零 DB 写锁）。"""
+    # 防御性在主线程物化 CategoryRule 快照（兼容单测直传 ORM CategoryRule），严禁工作线程触碰 ORM 会话
+    config = replace(config, rules_by_type=classify.snapshot_rules_by_type(config.rules_by_type))
     stage_logs: list[str] = []
     prepared: list[dict[str, Any]] = []
     stopped = False
@@ -1262,14 +1306,14 @@ def scan_and_plan(
     total_count = len(todo_list)
     eff_workers = max(1, int(max_workers or 1))
 
-    # 预先按父目录收集兄弟文件名样例（供 AI 兜底作为同目录上下文参考）
+    # 预先按父目录收集同目录兄弟文件名（覆盖整季 24/256 集累计集号偏移折算；AI 兜底处再截断 [:5] 省 Token）
     siblings_by_dir: dict[str, list[str]] = {}
     for rec in todo_list:
         pr = str(getattr(rec, "parent_rel", "") or "").strip().replace("\\", "/")
         rn = str(getattr(rec, "name", "") or "").strip()
         if rn:
             bucket = siblings_by_dir.setdefault(pr.lower(), [])
-            if len(bucket) < 5 and rn not in bucket:
+            if len(bucket) < 256 and rn not in bucket:
                 bucket.append(rn)
 
     def _emit_progress(done_cnt: int, fname: str) -> None:

@@ -106,7 +106,7 @@ def _run_sync_pipeline(
 
 
 def sync_after_storage_mutation(
-    db: Session,
+    db: Session | None = None,
     *,
     storage_kind: str,
     account_id: int | None = None,
@@ -119,18 +119,23 @@ def sync_after_storage_mutation(
 ) -> dict[str, Any]:
     """存储变更后（重命名/移动/删除/直入媒体库）统一汇入 PostIngestPipeline 联动 STRM、伴随镜像、NFO 与 Emby 单次刷库。
 
-    注意：调用方应在主事务 `db.commit()` 完成后再触发本函数，避免后台线程读到未提交快照或撞 SQLite 写锁。
+    支持 `db=None`（短会话改造路由调用）：仅在需要清理失效刮削索引或同步执行时内部自开短 `session_scope()`。
     """
+    from app.db.session import session_scope
     from app.services.post_ingest_pipeline import PostIngestRequest, post_ingest_pipeline
 
     clean_paths = [str(p or "").strip() for p in (touched_paths or []) if str(p or "").strip()]
 
-    # 先在当前会话轻量清理失效刮削索引，确保立即刷新刮削页不残留死条
+    # 先轻量清理失效刮削索引，确保立即刷新刮削页不残留死条
     pruned_now = 0
     try:
-        pruned_now = prune_dead_strm_scrape_items(db)
-        if pruned_now > 0 and not run_sync:
-            db.commit()
+        if db is not None:
+            pruned_now = prune_dead_strm_scrape_items(db)
+            if pruned_now > 0 and not run_sync:
+                db.commit()
+        elif not run_sync:
+            with session_scope() as short_db:
+                pruned_now = prune_dead_strm_scrape_items(short_db)
     except Exception as exc:
         logger.debug("sync_after_storage_mutation inline prune skipped: %s", exc)
 
@@ -148,7 +153,12 @@ def sync_after_storage_mutation(
     )
 
     if run_sync:
-        res = post_ingest_pipeline.run_sync(req, db=db)
+        if db is not None:
+            res = post_ingest_pipeline.run_sync(req, db=db)
+        else:
+            with session_scope() as short_db:
+                pruned_now = prune_dead_strm_scrape_items(short_db)
+                res = post_ingest_pipeline.run_sync(req, db=short_db)
         res["scrape_pruned"] = int(res.get("scrape_pruned") or 0) + pruned_now
         return res
 

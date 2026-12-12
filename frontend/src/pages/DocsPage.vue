@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, nextTick, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { BookOpen, Link as LinkIcon, ExternalLink, ChevronDown } from 'lucide-vue-next'
+import { BookOpen, Link as LinkIcon, ChevronDown } from 'lucide-vue-next'
 
 const route = useRoute()
 
@@ -64,13 +64,13 @@ const tocGroups: TocGroup[] = [
   },
   {
     id: 'library-ops-guide',
-    label: '整理与媒体库健康',
+    label: '整理与媒体库维护',
     emoji: '🧹',
     children: [
       { id: 'identify-words', label: '片名纠正（5 种规则用法）' },
       { id: 'file-manager-organize', label: '目录浏览、一键整理/刮削与回滚' },
       { id: 'monitor-classify', label: '监控目录与分类规则' },
-      { id: 'library-health', label: '媒体库健康分档巡检与 Emby 对账' },
+      { id: 'emby-deep-delete', label: 'Emby + 神医助手三端回收站联动' },
     ],
   },
   {
@@ -78,9 +78,10 @@ const tocGroups: TocGroup[] = [
     label: '自研 302 / CAS / STRM',
     emoji: '🌐',
     children: [
-      { id: 'dl302-overview', label: '概念速览（纯 Python 引擎）' },
+      { id: 'dl302-overview', label: '概念速览（高速播放引擎 + 控制面）' },
       { id: 'external-playback', label: '外网播放三大方案保姆级教程' },
       { id: 'dl2-native', label: '自研 /dl2/ 8 盘播放与提速' },
+      { id: 'multi-account-offload', label: '同网盘主/子号分流与 CAS 容灾优先级' },
       { id: 'cas-settings', label: '自研 CAS 秒传、自动化与跨盘搬运' },
       { id: 'strm-settings', label: 'STRM 参数与全量防护' },
       { id: 'proxy-settings', label: 'Emby/Jellyfin 8097 反代参数说明' },
@@ -358,7 +359,7 @@ const cronExamples = [
       <div>
         <h1 class="text-xl font-bold text-[hsl(var(--foreground))]">用户手册与功能说明</h1>
         <p class="text-xs text-[hsl(var(--muted-foreground))]">
-          覆盖 3 分钟开播指南、纯 Python 自研 302/CAS 2.0/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手、全量备份恢复与排障速查（同步至 v2.62.0），点击标题旁 🔗 可复制直达链接
+          覆盖 3 分钟开播指南、Go 单二进制原生数据面（:5115/:8097//dav/）+ Python UDS 单控制面、302/CAS 2.0/WebDAV、签名锚点与伴随字幕镜像、115 生活事件与统一变更协调中枢、自适应监控整理、AI 智能体助手、全量备份恢复与排障速查（同步至 v3.0.0），点击标题旁 🔗 可复制直达链接
         </p>
       </div>
     </div>
@@ -426,7 +427,7 @@ const cronExamples = [
             <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
               <div class="font-semibold text-[hsl(var(--foreground))]">② 填写 TMDB API Key</div>
               <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-                前往 <router-link to="/settings?section=engines&sub=tmdb" class="font-medium text-[hsl(var(--primary))] hover:underline">设置 → 引擎设置</router-link> 填入免费申请的 TMDB API Key（国内网络若超时可顺手开启 HTTP 代理或镜像站），解锁精准识别、追剧日历与海报墙。
+                前往 <router-link to="/settings?section=engines&sub=tmdb" class="font-medium text-[hsl(var(--primary))] hover:underline">设置 → 引擎设置</router-link> 填入在 TMDB 官网申请的 API Key（国内网络若超时可顺手开启 HTTP 代理或镜像站），解锁精准识别、追剧日历与海报墙。
               </p>
             </div>
             <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-1.5">
@@ -681,7 +682,7 @@ const cronExamples = [
               基础连接参数在「系统设置 → TMDB、搜源与 AI → TMDB 设置」中配置，重命名模板则在「系统设置 → 识别与命名 → 输出命名风格」统一维护。各参数说明：
             </p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">API Key</strong>：TMDB 开放平台的密钥，免费注册即可获取。未设置时 TMDB 相关功能（海报、智能重命名、影视发现）不可用。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">API Key</strong>：TMDB 开放平台的密钥，在官网注册即可获取。未设置时 TMDB 相关功能（海报、智能重命名、影视发现）不可用。</li>
               <li><strong class="text-[hsl(var(--foreground))]">语言</strong>：刮削元数据（标题、简介）使用的语言，默认 zh-CN（中文）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">海报语言</strong>：优先获取的海报语言，默认 zh-CN。无对应语言海报时自动回退英文。</li>
               <li><strong class="text-[hsl(var(--foreground))]">启用 Guessit 兜底重命名</strong>：当任务关联了 TMDB 但没有配置正则时，用 Guessit 解析文件名并按模板重命名（见下方说明）。关闭后未配正则的文件按原名转存。</li>
@@ -842,9 +843,9 @@ const cronExamples = [
           </ul>
         </section>
 
-        <!-- ================= 章节：监控整理与媒体库健康 ================= -->
+        <!-- ================= 章节：监控整理与媒体库维护 ================= -->
         <div id="library-ops-guide" class="flex scroll-mt-4 items-center gap-2 pt-2">
-          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🧹 监控整理、库内重整与媒体库健康</h2>
+          <h2 class="text-lg font-bold text-[hsl(var(--foreground))]">🧹 整理与媒体库维护</h2>
           <div class="h-px flex-1 bg-[hsl(var(--border))]" />
         </div>
 
@@ -860,10 +861,11 @@ const cronExamples = [
           </p>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
             <li><strong class="text-[hsl(var(--foreground))]">屏蔽词</strong>：直接删除文件名/目录里的广告、水印与推广字样（如 <code class="rounded bg-[hsl(var(--muted))] px-1">抢鲜版</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">无水印</code>）。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">片名替换（左填错词 → 右填正名）</strong>：用于把谐音防和谐目录或简称替换为官方标准中文片名，例如左栏填 <code class="rounded bg-[hsl(var(--muted))] px-1">厚毁/油期-</code>、右栏填 <code class="rounded bg-[hsl(var(--muted))] px-1">后会友期</code>；注意右栏留空会直接删掉原词。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">片名替换（左填错词 → 右填正名）</strong>：用于把谐音防和谐目录或简称替换为官方标准中文片名，例如左栏填 <code class="rounded bg-[hsl(var(--muted))] px-1">QYN第二季</code>、右栏填 <code class="rounded bg-[hsl(var(--muted))] px-1">庆余年</code>；注意右栏留空会直接删掉原词。</li>
             <li><strong class="text-[hsl(var(--foreground))]">正则替换</strong>：批量清洗带规律的前后缀，如左栏 <code class="rounded bg-[hsl(var(--muted))] px-1">【[^】]{1,40}】</code>、右栏留空即可清空所有中文方括号推广前缀。</li>
             <li><strong class="text-[hsl(var(--foreground))]">直绑 TMDB</strong>：同名撞车或顽固错配时，输入命中关键词并点「搜片」回填 TMDB ID（可选锁定季号），命中即 100% 秒认不走搜索与 AI。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">集号偏移</strong>：长篇番剧跨季用绝对集号（如第 13 集实际为 S02E01）时，填片名关键词与偏移量 <code class="rounded bg-[hsl(var(--muted))] px-1">-12</code> 自动校准。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">MPv2 内嵌标识标签</strong>：文件名或目录名直接携带 <code class="rounded bg-[hsl(var(--muted))] px-1">&#123;[tmdbid=209867;type=tv;g=剧集组ID;s=1;e=5]&#125;</code>（支持仅写 <code class="rounded bg-[hsl(var(--muted))] px-1">tmdbid</code> 或按需组合 <code class="rounded bg-[hsl(var(--muted))] px-1">type</code>/<code class="rounded bg-[hsl(var(--muted))] px-1">g</code>/<code class="rounded bg-[hsl(var(--muted))] px-1">s</code>/<code class="rounded bg-[hsl(var(--muted))] px-1">e</code>）时，无状态解析引擎将在最优先 Tier 1 直接锁定作品、剧集组与季集，免二次猜季。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">集号偏移与 MPv2 <code class="rounded bg-[hsl(var(--muted))] px-1">&lt;&gt; &gt;&gt;</code> 偏移词</strong>：长篇番剧跨季用绝对集号（如第 13 集实际为 S02E01）时，既可填片名关键词与整数偏移量 <code class="rounded bg-[hsl(var(--muted))] px-1">-12</code>，也支持 MPv2 定位偏移语法 <code class="rounded bg-[hsl(var(--muted))] px-1">前定位词 &lt;&gt; 后定位词 &gt;&gt; EP-12</code>（支持 <code class="rounded bg-[hsl(var(--muted))] px-1">EP</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">+</code>/<code class="rounded bg-[hsl(var(--muted))] px-1">-</code>/<code class="rounded bg-[hsl(var(--muted))] px-1">*</code>/<code class="rounded bg-[hsl(var(--muted))] px-1">//</code> 安全算术表达式与整数步进），精准校准集号。</li>
           </ul>
         </section>
 
@@ -893,26 +895,33 @@ const cronExamples = [
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
             <li><strong class="text-[hsl(var(--foreground))]">模块职责一目了然</strong>：<strong>整理 → 监控与整理目录</strong>管「增量新文件」（持续监控转存目录自动识别并移入媒体库，支持继承全站输出命名风格与 MP 多版本模板）；<strong>整理 → 文件管理</strong>管「存量目录/单文件手动整理与刮削」；<strong>系统设置 → 分类规则</strong>定义二级分类子目录；<strong>媒体库与刮削补全 → NFO 与海报刮削</strong>只负责给本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 补全 <code class="rounded bg-[hsl(var(--muted))] px-1">.nfo</code> 与海报，绝不移动网盘文件。</li>
             <li><strong class="text-[hsl(var(--foreground))]">计划校对与原生联动</strong>：遇到复杂目录或识别存疑（<code class="rounded bg-[hsl(var(--muted))] px-1">needs_confirm</code>）时，先点「生成计划」，再到<strong>「整理记录 / 计划校对」</strong>筛出待确认项一键纠正 TMDB 或手动锁定季/集/跳过，最后执行落盘；常规「追剧转存 → 整理 → STRM → NFO → 刷库 → 通知」均由系统原生主链路自动完成。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">分网盘自适应监控策略（<code class="rounded bg-[hsl(var(--muted))] px-1">MonitorStrategy</code>）</strong>：默认选择「自动按网盘择优」即可——115 自动走<strong>生活事件增量驱动</strong>（ProAPI 主通道 + WebAPI 405 自动 24h 兜底，无变更 0 次列目录）、本地目录走 <strong>inotify 实时监听</strong>、天翼/移动/阿里走<strong>目录修改时间剪枝</strong>（阿里 OpenAPI 额外短路）、百度非根目录走 <strong>listall 极速整树</strong>，其余网盘走<strong>倒序轮询 + 全网盘通用站内写后 8 秒直推唤醒</strong>。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">分网盘自适应监控策略（<code class="rounded bg-[hsl(var(--muted))] px-1">MonitorStrategy</code>）</strong>：默认选择「智能增量（推荐）」即可——115 普通目录自动走<strong>生活事件增量驱动</strong>（ProAPI 主通道 + WebAPI 405 自动 24h 兜底，无变更 0 次列目录；若目录含离线下载可一键勾选「此目录含 115 离线下载」）、本地目录走 <strong>inotify 实时监听</strong>、天翼/移动/阿里走<strong>目录修改时间剪枝</strong>（阿里 OpenAPI 额外定向短路）、百度非根目录走 <strong>listall 水位早停增量</strong>，其余网盘走<strong>站内直推定向快扫 + 定时兜底</strong>。</li>
             <li><strong class="text-[hsl(var(--foreground))]">115 极速全量 &amp; O(1) 实时增量 STRM</strong>：在 115 账号「进阶选项」中可按需开启<strong>扁平拉取全量极速建库（<code class="rounded bg-[hsl(var(--muted))] px-1">show_dir=0</code>）</strong>与<strong>15–120 秒高频实时生活事件监听</strong>；增量事件落库后直接 O(1) 直写/迁移/清理对应 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 并触发 Emby/Jellyfin 局部刷库，免全库重扫，也可在 115 卡片「生活事件」弹窗一键体检与预览流水。</li>
             <li><strong class="text-[hsl(var(--foreground))]">开箱即用默认分类规则</strong>：全新部署自动内置电影 3 条（动画电影 / 华语电影 / 外语电影）与剧集 9 条（国漫 / 日番 / 纪录片 / 儿童 / 综艺 / 国产剧 / <strong>日韩剧</strong> / 欧美剧 / 未分类），支持按顺序微调与自由增删，按「先命中先归类」生效。</li>
             <li><strong class="text-[hsl(var(--foreground))]">三端统一任务级「排除关键词」（v2.60.4）</strong>：追剧任务、监控整理与手动整理全三端均支持独立配置排除关键词（如 <code class="rounded bg-[hsl(var(--muted))] px-1">预告,彩蛋,花絮</code>），按文件名纯子串不区分大小写跳过无 TMDB 衍生视频，独立于且不影响综艺加更正片策略。</li>
           </ul>
         </section>
 
-        <section id="library-health" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+        <section id="emby-deep-delete" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🩺 媒体库健康分档巡检与 Emby 漂移对账
-            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('library-health')">
+            🗑️ Emby + 神医助手（StrmAssistant）三端回收站联动
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('emby-deep-delete')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
-          <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
-            <li><strong class="text-[hsl(var(--foreground))]">自适应扫描目录（默认全量 <code class="rounded bg-[hsl(var(--muted))] px-1">/</code>）</strong>：手动扫描与每周一 08:07 定时周报默认扫描全量根目录 <code class="rounded bg-[hsl(var(--muted))] px-1">/</code>，系统会自动列出实际含子文件的顶层目录供下拉切换（自动排除网盘根目录散落单文件与空目录），彻底避免非 <code class="rounded bg-[hsl(var(--muted))] px-1">/媒体库</code> 目录结构报 404。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">分辨率分档码率口径</strong>：HD/4K 电影默认低码率阈值 <code class="rounded bg-[hsl(var(--muted))] px-1">8 Mbps</code>、剧集 <code class="rounded bg-[hsl(var(--muted))] px-1">4 Mbps</code>；标清（&lt;720p）电影 <code class="rounded bg-[hsl(var(--muted))] px-1">3 Mbps</code>、剧集 <code class="rounded bg-[hsl(var(--muted))] px-1">2 Mbps</code>（均支持环境变量自定义）。缺少码率/分辨率元数据的条目单列为 <strong>「缺少码率/分辨率」提示项</strong>，不误报为严重异常。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">两级忽略规则</strong>：默认忽略 <code class="rounded bg-[hsl(var(--muted))] px-1">**/综艺/**,**/预告/**,**/花絮/**</code>（可通过 <code class="rounded bg-[hsl(var(--muted))] px-1">LIBRARY_HEALTH_IGNORE_GLOBS</code> 调整），并支持在媒体目录放置更高优先级的 <code class="rounded bg-[hsl(var(--muted))] px-1">.healthignore</code> 文件精细排除。</li>
-            <li><strong class="text-[hsl(var(--foreground))]">告警分级与 Emby 对账</strong>：系统自检仅在存在<strong>严重项（severe）</strong>时标黄告警，提示项（info）仅作参考展示；Emby 漂移对账会自动排除尚未挂载 <code class="rounded bg-[hsl(var(--muted))] px-1">/strm</code> 的 Emby 媒体库，聚焦真实缺漏与死链。</li>
-          </ul>
+          <div class="space-y-2.5 text-sm text-[hsl(var(--muted-foreground))]">
+            <p>支持在 Emby 删除单集或影片时，自动联动清理本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> + 数据库索引/缓存 + 网盘回收站，且单集删单集、绝不误删整剧或触发全量 STRM 重建。</p>
+            <ol class="list-decimal space-y-1.5 pl-5">
+              <li><strong class="text-[hsl(var(--foreground))]">本页生成回调地址</strong>：前往「媒体服务器 → Emby 删剧实时反向同步」，生成并保存安全 Token；建议先开「预演模式」或选「仅清理本地」，确认无误后再切换「联动移入网盘回收站」。若 Emby 与容器的 STRM 路径前缀不一致，配置一条路径映射（严格校验位于 STRM 根目录内）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">Emby 插件填写 Webhook</strong>：在 Emby 后台「插件 → Webhooks → 添加」，填入回调地址 <code class="rounded bg-[hsl(var(--muted))] px-1">/api/inbound/emby/&lt;Token&gt;</code>（JSON 格式）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">选择触发事件</strong>：已安装神医助手（StrmAssistant）时开启其 <code class="rounded bg-[hsl(var(--muted))] px-1">deep.delete</code> 推送；未安装时勾选 Emby 原生 <code class="rounded bg-[hsl(var(--muted))] px-1">library.deleted</code>。</li>
+            </ol>
+            <ul class="list-disc space-y-1 pl-5 text-xs">
+              <li><strong class="text-[hsl(var(--foreground))]">7 元 HMAC 签名与路径反查</strong>：回调携带的 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 链接须通过 7 元 HMAC 验签并匹配本地目录缓存绝对路径，篡改或未签名一律 Fail-Closed 拒绝删盘。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">回收站安全红线</strong>：Webhook 联动只移入网盘回收站或软删目录（<code class="rounded bg-[hsl(var(--muted))] px-1">permanent=false</code> + <code class="rounded bg-[hsl(var(--muted))] px-1">require_safe_trash=true</code>），不支持回收站的网盘自动拦截不执行物理删除。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">并发防双删与 O(1) 清理</strong>：按文件粒度加锁去抖，防止 <code class="rounded bg-[hsl(var(--muted))] px-1">library.deleted</code> 与 <code class="rounded bg-[hsl(var(--muted))] px-1">deep.delete</code> 并发重投；精准清理单条清单、索引与 Go 直链缓存，零目录遍历卡顿。</li>
+            </ul>
+          </div>
         </section>
 
         <!-- ================= 章节：302 代理 / CAS / STRM ================= -->
@@ -924,15 +933,15 @@ const cronExamples = [
         <!-- ===== 概念速览 ===== -->
         <section id="dl302-overview" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
-            🌐 概念速览（100% 纯 Python 引擎）
+            🌐 概念速览（高速播放引擎 + 单控制面）
             <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('dl302-overview')">
               <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
             </button>
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
-            <p>自 v2.33.0 起已彻底移除外部 Go <code class="rounded bg-[hsl(var(--muted))] px-1">dl302</code> 进程，全部 302 直连、流式反代、CAS 秒传与 STRM 均由内置纯 Python FastAPI + Nginx 统一承担，仅需映射统一端口（容器内 <code class="rounded bg-[hsl(var(--muted))] px-1">5115</code>，宿主机按需映射到如 <code class="rounded bg-[hsl(var(--muted))] px-1">5116</code>）：</p>
+            <p>自 <strong class="text-[hsl(var(--foreground))]">v3.0.0</strong> 起，官方完整镜像采用 <strong>Go 单二进制原生数据面（<code class="rounded bg-[hsl(var(--muted))] px-1">cloudautostrm-dataplane</code>）+ 单 Python 控制面（双向 UDS）</strong> 架构，退场 Nginx 与 <code class="rounded bg-[hsl(var(--muted))] px-1">:8001</code> 播放子进程，由 Go 统一承载 <code class="rounded bg-[hsl(var(--muted))] px-1">:5115</code> 入口网关、<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code> 302 与 8 MiB 流式代理、<code class="rounded bg-[hsl(var(--muted))] px-1">:8097</code> Emby/Jellyfin 透明反代与原生只读 <code class="rounded bg-[hsl(var(--muted))] px-1">/dav/</code> WebDAV：</p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">302 直连与流式反代（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code>）</strong>：天翼/115/移动/123/阿里 5 盘走真 302 跳转让播放器直连网盘 CDN，几乎零带宽占用；夸克/UC/光鸭 3 盘走流式反代 + 片头片尾快缓，不泄露 Cookie。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">302 直连与流式反代（<code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/</code>）</strong>：天翼/115/移动/123/阿里、夸克 TV 与 <strong>UC TV（v3.0.0 解锁真 302）</strong> 支持直连网盘 CDN；需 Cookie/Referer 鉴权或外网防盗链场景自动走 Go 8 MiB 窗口流式代理 + Tier-1/Tier-2 片头缓存，不泄露 Cookie；支持 <code class="rounded bg-[hsl(var(--muted))] px-1">quark_m3u8_policy</code> 与反代 <code class="rounded bg-[hsl(var(--muted))] px-1">block_download_endpoints</code>（403 防批量下载，豁免直播流）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">CAS（内容寻址秒传）</strong>：单遍流式计算多网盘哈希并写入本地 WAL 缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">cas_hash_cache</code>）与 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车清单，支持跨盘零流量秒传与 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/cas/</code> 多源故障转移播放。</li>
               <li><strong class="text-[hsl(var(--foreground))]">STRM</strong>：生成指向 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/...</code> 的 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code> 文本文件，供 Emby / Jellyfin / 飞牛影视扫描入库直接播放。</li>
             </ul>
@@ -986,7 +995,7 @@ const cronExamples = [
             <ul class="list-disc space-y-1 pl-5">
               <li><strong class="text-[hsl(var(--foreground))]">各网盘原生哈希算法矩阵</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">123 / 189</code>＝MD5，<code class="rounded bg-[hsl(var(--muted))] px-1">quark / uc</code>＝MD5 + SHA1，<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>＝SHA1 + 前 128 KiB <code class="rounded bg-[hsl(var(--muted))] px-1">pre_sha1</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>＝SHA1 + 8B <code class="rounded bg-[hsl(var(--muted))] px-1">proof_code</code>，<code class="rounded bg-[hsl(var(--muted))] px-1">139</code>＝SHA256（不同网盘秒传哈希体制不同，非同算法跨盘仍需单遍流式算哈希，不夸大跨异盘免算）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">实事求是 3 大真实收益</strong>：① 打通 <strong>123 ↔ 189 跨盘零流量 MD5 秒传</strong>；② 通过统一 <code class="rounded bg-[hsl(var(--muted))] px-1">media_replicas</code> 副本账本，为 <code class="rounded bg-[hsl(var(--muted))] px-1">v2.63.0</code> 同网盘多账号 0 流量秒传 JIT（如 <code class="rounded bg-[hsl(var(--muted))] px-1">123→123</code>、<code class="rounded bg-[hsl(var(--muted))] px-1">139→139</code>）奠定底座；③ 为阿里云盘 / 139 / 189 解锁 <code class="rounded bg-[hsl(var(--muted))] px-1">dedupe_strict=True</code> 权威去重与本地缓存命中免重算。</li>
-              <li><strong class="text-[hsl(var(--foreground))]">生命周期联动与远端 <code class="rounded bg-[hsl(var(--muted))] px-1">/cas/</code> 孤儿清理</strong>：源视频删除、改名或追剧 4K 洗版替换旧文件时，自动把旧副本标为 <code class="rounded bg-[hsl(var(--muted))] px-1">orphaned</code> 并合并写 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车（不误删他号副本、不播回旧版），删号同步级联清理；在「CAS 多源灾备资产看板」清理孤儿时支持先 <code class="rounded bg-[hsl(var(--muted))] px-1">dry_run</code> 预览，并可按需勾选清理受管 <code class="rounded bg-[hsl(var(--muted))] px-1">cas_root_dir</code> 内的远端孤儿副本（自动阻断迅雷/光鸭物理强删）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">生命周期联动与远端 <code class="rounded bg-[hsl(var(--muted))] px-1">/cas/</code> 孤儿清理</strong>：源视频删除、改名或追剧 4K 洗版替换旧文件时，自动把旧副本标为 <code class="rounded bg-[hsl(var(--muted))] px-1">orphaned</code> 并合并写 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 侧车（不误删他号副本、不播回旧版），删号同步级联清理；在「CAS 多源灾备资产看板」清理孤儿时支持先预演预览，并可按需勾选清理托管灾备目录内的远端孤儿副本（自动阻断迅雷/光鸭物理强删）。</li>
               <li><strong class="text-[hsl(var(--foreground))]">全量备份与恢复（<code class="rounded bg-[hsl(var(--muted))] px-1">dl302.db</code> + <code class="rounded bg-[hsl(var(--muted))] px-1">cas_store/*.cas</code>）</strong>：系统全量备份快照已自动一致性纳入 <code class="rounded bg-[hsl(var(--muted))] px-1">data/dl302.db</code>（CAS 任务与哈希缓存）与 <code class="rounded bg-[hsl(var(--muted))] px-1">data/cas_store/*.cas</code> 清单并校验 <code class="rounded bg-[hsl(var(--muted))] px-1">sha256</code>；在 <code class="rounded bg-[hsl(var(--muted))] px-1">full_database</code> 模式下恢复将原子还原上述数据并热刷新引擎缓存（<code class="rounded bg-[hsl(var(--muted))] px-1">config_only</code> 模式保持不覆盖）。</li>
             </ul>
           </div>
@@ -1174,6 +1183,33 @@ ports:
           </div>
         </section>
 
+        <!-- ===== 同网盘主/子号分流与 CAS 跨盘灾备优先级 ===== -->
+        <section id="multi-account-offload" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
+          <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
+            🔀 同网盘主 / 子号分流与 CAS 跨盘灾备优先级
+            <button class="opacity-0 transition-opacity group-hover:opacity-100" title="复制本节链接" @click="copyAnchor('multi-account-offload')">
+              <LinkIcon class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))]" />
+            </button>
+          </h2>
+          <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
+            <p>支持为同一网盘划分<strong>主库号（master）</strong>与<strong>播放子号（sub_player）</strong>：主号专职存片、扫库与生成唯一 <code class="rounded bg-[hsl(var(--muted))] px-1">.strm</code>，子号不建重复 STRM、不进默认转存池，专注承接多观众播放分流以保护主号零风控。</p>
+            <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
+              <li><strong class="text-[hsl(var(--foreground))]">三态主号播放策略</strong>：<code class="rounded bg-[hsl(var(--muted))] px-1">master_fallback_only</code>（默认推荐，子号优先、全挂才回退主号）、<code class="rounded bg-[hsl(var(--muted))] px-1">master_storage_only</code>（严格仅存片，子号全挂直接返回 <code class="rounded bg-[hsl(var(--muted))] px-1">503 DL2_MASTER_PLAYBACK_BLOCKED</code>）与 <code class="rounded bg-[hsl(var(--muted))] px-1">master_active</code>（主子按权重并行分流）；修改策略或角色后 &lt;10ms 自动同步高速播放引擎并按账号驱逐热缓存。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">按盘分级物化</strong>：天翼 189 家庭云（显式 <code class="rounded bg-[hsl(var(--muted))] px-1">storage_space=family</code> + 同 <code class="rounded bg-[hsl(var(--muted))] px-1">family_id</code>）走 Tier-0 零拷贝直通；123 云盘 / 移动云盘走 Tier-1 哈希零流量秒传；夸克 / UC / 光鸭 / 天翼个人云走 Tier-2 单文件短效加密分享按需 JIT（严禁分享父目录）并自动单文件预热下一集；115 默认走入库后 <code class="rounded bg-[hsl(var(--muted))] px-1">post_ingest_mirror</code> 低频 &le;50 文件/批镜像；阿里云盘默认 <code class="rounded bg-[hsl(var(--muted))] px-1">mirror_only</code>。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">会话粘性与安全 LRU 自净</strong>：支持 <code class="rounded bg-[hsl(var(--muted))] px-1">dl2_sticky_scope</code>（<code class="rounded bg-[hsl(var(--muted))] px-1">auto</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">client_ip</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">client_ip_path</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">device_id</code>）抗 EWMA 抖动；Wave 2 自动按配额清理隔离目录（默认 <code class="rounded bg-[hsl(var(--muted))] px-1">/_cloudautostrm_play_cache</code>）冷副本，内置 6h 活跃保护窗、越界拒删与源片删改联动清理。</li>
+            </ul>
+            <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2">
+              <div class="font-semibold text-amber-700 dark:text-amber-300">🛡️ 同时启用「同盘主/子号分流」与「CAS 跨盘灾备」时的 3 级嵌套播放优先级</div>
+              <p>两者分工互补、可无缝叠加：<strong>同盘主/子号分流</strong>负责分担单盘并发与隔离主号风控；<strong>CAS 跨盘灾备</strong>负责在整家网盘故障、停用或失效时透明切往其他网盘。同时启用时系统按以下 3 级顺序自动协调：</p>
+              <ol class="list-decimal space-y-1.5 pl-5">
+                <li><strong class="text-[hsl(var(--foreground))]">第 1 层 · 同盘主/子号池内选号（按 STRM 原指网盘）</strong>：优先调度该网盘健康的播放子号（同客户端 IP 会话粘性，缺片时自动按需秒传 JIT 并预热下一集；单子号异常时池内最多轮切 3 个健康子号）。若子号全部不可用，按主号策略决策：<code class="rounded bg-[hsl(var(--muted))] px-1">master_fallback_only</code> 临时用主号兜底；<code class="rounded bg-[hsl(var(--muted))] px-1">master_active</code> 主子按权重并行；<code class="rounded bg-[hsl(var(--muted))] px-1">master_storage_only</code> 严格拒绝主号出播放流量（返回 <code class="rounded bg-[hsl(var(--muted))] px-1">503 DL2_MASTER_PLAYBACK_BLOCKED</code>，保护存片主号绝对隔离）。</li>
+                <li><strong class="text-[hsl(var(--foreground))]">第 2 层 · 同盘全部不可用时自动透明触发 CAS 跨盘灾备</strong>：当原网盘所有启用账号都停用、异常或冷却后，无需修改现有 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/&lt;网盘&gt;/...</code> STRM 链接，系统自动读取本地 <code class="rounded bg-[hsl(var(--muted))] px-1">.cas</code> 多源清单并按固定顺序挑选可用备盘：① <strong>健康未冷却</strong> 优先于冷却中账号 → ② <strong>真 302 直链盘</strong>（<code class="rounded bg-[hsl(var(--muted))] px-1">115</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">123</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">189</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">139</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>）优先于 <strong>流代盘</strong>（<code class="rounded bg-[hsl(var(--muted))] px-1">quark</code> / <code class="rounded bg-[hsl(var(--muted))] px-1">uc</code>）→ ③ <strong>跨盘备源</strong> 优先于原故障网盘。</li>
+                <li><strong class="text-[hsl(var(--foreground))]">第 3 层 · 防穿透保护（目标盘继续遵守主/子号分流）</strong>：若 CAS 选中的备盘本身也配置了「主库号 + 播放子号池」（例如 <code class="rounded bg-[hsl(var(--muted))] px-1">123</code> 不可用自动切往 <code class="rounded bg-[hsl(var(--muted))] px-1">115</code> 备源，而 <code class="rounded bg-[hsl(var(--muted))] px-1">115</code> 配有播放子号），请求会自动进入目标盘的同盘主/子号路由流水线，优先使用目标盘子号播放，绝不绕过子号直接冲击目标盘主号。</li>
+              </ol>
+            </div>
+          </div>
+        </section>
+
         <!-- ===== STRM 参数 ===== -->
         <section id="strm-settings" class="scroll-mt-4 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
           <h2 class="group mb-3 flex items-center gap-2 text-base font-semibold text-[hsl(var(--foreground))]">
@@ -1196,16 +1232,12 @@ ports:
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">后端默认启用（无需手动开关）。给网盘账号配好 STRM 扫描路径后点击「全量同步」即自动补全访问前缀并建库，随后入库与删源自动联动（应急停用可设环境变量 STRM_ENABLED=0）。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">包含 CAS 文件目录</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">对已配置 STRM 扫描路径的账号，额外扫描 CAS 生成目录，为 .cas 文件补充生成 STRM。</td>
-                </tr>
-                <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">源优先级</td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">视频优先：优先用原始视频文件生成 STRM；CAS 优先：优先用 .cas 文件生成（配合秒传播放）。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">生成模式</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">自动（flat）：合并所有账号目录结构，链接指向对应驱动 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl2/{drive}/...</code>；独立（independent）：按账号名隔离一级目录，多账号同名文件互不冲突。</td>
+                  <td class="px-3 py-2 font-medium">生成方式</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">提供<strong>按账号分目录（推荐）</strong>与<strong>扁平合并</strong>两种独立布局（均内置文件 ID 锚点秒开与精准选号，详细对比见下表）；存量旧版 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl/auto/</code> 链接后端持续兼容播放。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">STRM 生成目录</td>
@@ -1229,6 +1261,54 @@ ports:
                 </tr>
               </tbody>
             </table>
+          </div>
+
+          <div class="mt-4 space-y-2">
+            <h3 class="text-xs font-semibold text-[hsl(var(--foreground))]">
+              按账号分目录（推荐） vs 扁平合并 · 白话选型对比
+            </h3>
+            <div class="overflow-x-auto rounded-lg border border-[hsl(var(--border))]">
+              <table class="w-full min-w-[580px] text-xs">
+                <thead class="bg-[hsl(var(--muted))]/60">
+                  <tr>
+                    <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">对比维度</th>
+                    <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">按账号分目录（推荐）</th>
+                    <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">扁平合并（flat）</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-[hsl(var(--border))] text-[hsl(var(--foreground))]">
+                  <tr>
+                    <td class="px-3 py-2 font-medium">本地目录结构</td>
+                    <td class="px-3 py-2 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">/strm/账号名/电影/片名.strm</td>
+                    <td class="px-3 py-2 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">/strm/电影/片名.strm</td>
+                  </tr>
+                  <tr>
+                    <td class="px-3 py-2 font-medium">内链防伪锚点与选号</td>
+                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]" colspan="2">
+                      两种方式均默认内嵌 <code class="rounded bg-[hsl(var(--muted))] px-1">?fid=&amp;aid=&amp;sig=</code> 防伪锚点，起播验签后直连对应网盘账号精准秒开、绝不串号（云端移动文件后自动按路径回退兜底）。
+                    </td>
+                  </tr>
+                  <tr>
+                    <td class="px-3 py-2 font-medium">同名片源处理</td>
+                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">各账号各自保留一份，Emby/Jellyfin 自动识别为多版本可手动切换。</td>
+                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">只保留高优先级主力盘的一份；低优账号增量入库不会篡位覆盖主力盘。</td>
+                  </tr>
+                  <tr>
+                    <td class="px-3 py-2 font-medium">孤儿清理与删源保护</td>
+                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">按账号完全隔离，单盘离线或未扫完不影响其他账号正常清理。</td>
+                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">任一参与账号扫盘未完成时整库暂停孤儿清理；单盘删源时自动跨盘检查同路径副本防误删。</td>
+                  </tr>
+                  <tr>
+                    <td class="px-3 py-2 font-medium">适用场景</td>
+                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">多网盘、多账号、万级以上大库首选。</td>
+                    <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">仅适合各盘片源不重叠、希望 Emby 只挂单一根目录的轻量场景。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
+              旧版兼容说明：早期生成的 <code class="rounded bg-[hsl(var(--muted))] px-1">/dl/auto/</code> 跨盘自动链接后端持续兼容播放；因旧模式不支持文件 ID 锚点秒开，建议老用户在「STRM 控制卡」切换到上述任一方式后点击「按本地缓存快速重写」完成无痛升级。
+            </p>
           </div>
         </section>
 
@@ -1281,7 +1361,7 @@ ports:
               </thead>
               <tbody class="text-[hsl(var(--foreground))]">
                 <tr class="border-t border-[hsl(var(--border))]">
-                  <td class="px-3 py-2 font-medium">缓存路径<br /><span class="text-xs text-[hsl(var(--muted-foreground))]">lsdir_cache_path</span></td>
+                  <td class="px-3 py-2 font-medium">缓存路径<br /><span class="text-xs text-[hsl(var(--muted-foreground))]">网盘目录缓存根目录</span></td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">目录缓存（ls_dir）的扫描根目录，也是<strong>同步任务的默认目标基路径</strong>。</td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">同步任务、追剧联动、目录浏览、秒传判断。</td>
                 </tr>
@@ -1307,6 +1387,43 @@ ports:
             ⚠️ 常见误区：STRM 扫描路径的第一项会被用作 302 播放的代理基路径。如果你的同步目标目录（缓存路径）不在 STRM 扫描路径下，
             302 播放解析时可能把目标路径错误地拼到扫描路径下。建议把<strong>缓存路径包含在 STRM 扫描路径列表中</strong>，或两者保持一致。
           </div>
+
+          <div class="mt-4 space-y-2.5 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted)/.25)] p-4 text-sm">
+            <h3 class="font-semibold text-[hsl(var(--foreground))]">
+              转存与主备顺序 vs 302 播放分流权重（怎么填？3 个典型案例）
+            </h3>
+            <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+              <strong class="text-[hsl(var(--foreground))]">一句话速记：</strong>左框「越小越优先（10 &gt; 100）」管存片/排队顺序；右框「越大越吃流量（0 = 不主动播）」管播放分流占比，两者方向相反。
+            </p>
+            <div class="overflow-x-auto">
+              <table class="min-w-[540px] w-full text-xs">
+                <thead class="bg-[hsl(var(--muted))] text-left text-[hsl(var(--muted-foreground))]">
+                  <tr>
+                    <th class="px-3 py-1.5">字段</th>
+                    <th class="px-3 py-1.5">方向</th>
+                    <th class="px-3 py-1.5">作用范围</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-[hsl(var(--border))] text-[hsl(var(--muted-foreground))]">
+                  <tr>
+                    <td class="px-3 py-1.5 font-medium text-[hsl(var(--foreground))]">转存与主备顺序</td>
+                    <td class="px-3 py-1.5">越小越先（10 &gt; 100）</td>
+                    <td class="px-3 py-1.5">追剧自动选号、扁平合并冲突保留谁、302「固定主备」先后顺序（默认账号恒排最前）。</td>
+                  </tr>
+                  <tr>
+                    <td class="px-3 py-1.5 font-medium text-[hsl(var(--foreground))]">302 播放分流权重</td>
+                    <td class="px-3 py-1.5">越大越多（0 = 不主动播）</td>
+                    <td class="px-3 py-1.5">加权轮询 / 智能选路 / IP 粘性时的播放流量占比；填 0 仅在其余号全挂时作备用兜底；「主库号 + 仅存片、禁播主号」时自动灰置禁用。</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <ul class="list-disc space-y-1 pl-5 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+              <li><strong class="text-[hsl(var(--foreground))]">案例 1 · 主号只存片、子号扛播放（123 / 115 防风控推荐）</strong>：主号选「主库号 + 仅存片、禁播主号」（或右框填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code>）、左框填 <code class="rounded bg-[hsl(var(--muted))] px-1">10</code>；两个子号选「播放子号」、右框都填 <code class="rounded bg-[hsl(var(--muted))] px-1">100</code>（五五分流播放，主号 0 播放流量）。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">案例 2 · 两个独立盘按比例分担播放</strong>：主力号左框填 <code class="rounded bg-[hsl(var(--muted))] px-1">10</code>、右框填 <code class="rounded bg-[hsl(var(--muted))] px-1">100</code>；辅助号左框填 <code class="rounded bg-[hsl(var(--muted))] px-1">50</code>、右框填 <code class="rounded bg-[hsl(var(--muted))] px-1">50</code> → 播放时按 <code class="rounded bg-[hsl(var(--muted))] px-1">2:1</code> 自动分流。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">案例 3 · 单盘用户或平时不折腾</strong>：两框保持默认 <code class="rounded bg-[hsl(var(--muted))] px-1">100 / 100</code> 即可；多盘想让某号平时不播、仅主盘限速/故障时顶上，右框填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code>。</li>
+            </ul>
+          </div>
         </section>
 
         <!-- ===== 扫码 / 短信登录与回收站隔离区 ===== -->
@@ -1319,7 +1436,7 @@ ports:
           </h2>
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <ul class="list-disc space-y-1.5 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">扫码一键登录（免 F12 抓包）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">quark</code>）、UC 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">uc</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>）、天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>）均支持在「添加/编辑网盘账号」弹窗或账号卡片上直接扫码登录；其中<strong>夸克与 UC 扫码确认后会自动换取并写入完整网页 Cookie</strong>（含 <code class="rounded bg-[hsl(var(--muted))] px-1">__puus/__pus</code>），可直接用于空间容量查询、目录整理与 302/STRM 播放。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">扫码一键登录（免 F12 抓包）</strong>：夸克（<code class="rounded bg-[hsl(var(--muted))] px-1">quark</code>）、UC 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">uc</code>）、115 网盘（<code class="rounded bg-[hsl(var(--muted))] px-1">115</code>）、天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、阿里云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">aliyun</code>）均支持在「添加/编辑网盘账号」弹窗内直接扫码登录；其中<strong>夸克与 UC 同时支持「网页扫码（获取 Cookie · 扫盘/整理必选）」与「TV 扫码（获取 TV 令牌 · 真 302 与 4K 转码必选）」双模式切换</strong>，TV 扫码确认后仅合并回填 TV 刷新令牌，绝不覆盖已有网页 Cookie。</li>
               <li><strong class="text-[hsl(var(--foreground))]">手机号短信登录</strong>：天翼云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud189</code>）、中国移动云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">cloud139</code>）、光鸭云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">guangya</code>）支持在「添加/编辑网盘账号」弹窗内直接发短信登录；123 云盘（<code class="rounded bg-[hsl(var(--muted))] px-1">123pan</code>）推荐使用账号密码登录；天翼账密登录触发二次风控校验时也会自动弹出图形码/短信验证窗。</li>
               <li><strong class="text-[hsl(var(--foreground))]">删除分级、软删除隔离区与 115/天翼回收站定时清空</strong>：夸克/UC/115 删除走原生回收站（支持页面浏览与一键还原）；<strong>115 网盘</strong>与<strong>天翼云盘</strong>均支持在账号编辑弹窗开启<strong>「定时清空回收站」</strong>（默认关闭，可配保留天数，填 <code class="rounded bg-[hsl(var(--muted))] px-1">0</code> 为全部清空；115 按需填 6 位安全密码，天翼复用登录态无需密码，每日凌晨 <code class="rounded bg-[hsl(var(--muted))] px-1">03:15</code> 自动清理释放空间）；天翼云盘删除文件同时保留 <code class="rounded bg-[hsl(var(--muted))] px-1">/_回收/YYYY-MM-DD/</code> 软删除隔离区 30 天防误删。</li>
             </ul>
@@ -1377,7 +1494,7 @@ ports:
             </button>
           </h2>
           <ul class="list-disc space-y-1.5 pl-5 text-sm text-[hsl(var(--muted-foreground))]">
-            <li><strong class="text-[hsl(var(--foreground))]">只读（read）</strong>：所有查询与 <code class="rounded bg-[hsl(var(--muted))] px-1">dry_run=true</code> 预演始终自动执行，绝不修改数据。</li>
+            <li><strong class="text-[hsl(var(--foreground))]">只读（read）</strong>：所有查询与预演操作始终自动执行，绝不修改数据。</li>
             <li><strong class="text-[hsl(var(--foreground))]">常规写入（medium）</strong>：刷缓存、重建 STRM、NFO 刮削、重命名整理、搬运（不删源）等，可在智能体设置中按需选择「自动执行」或「先弹确认卡」。</li>
             <li><strong class="text-[hsl(var(--foreground))]">高危操作（high）</strong>：删除网盘作品/单集、搬运并删源等操作<strong>强制弹出审批卡片</strong>，必须人工点击「批准执行」才落库运行并全程写入审计日志。</li>
           </ul>
@@ -1449,17 +1566,17 @@ ports:
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">代理图片缓存</td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">影视发现的海报/图片经本服务代理下载后的本地磁盘缓存，避免每次浏览都重新拉取。</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">TTL、单文件上限、总容量上限；支持「清理过期」「一键清空」。</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">缓存有效期、单文件上限、总容量上限；支持「清理过期」「一键清空」。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">分享链接缓存</td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">分享链接解析结果（pwd_id/stoken 等）缓存，减少重复解析、规避网盘风控。</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">TTL、容量；支持按条目清理。</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">缓存有效期、容量；支持按条目清理。</td>
                 </tr>
                 <tr class="border-t border-[hsl(var(--border))]">
                   <td class="px-3 py-2 font-medium">TMDB 缓存</td>
                   <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">TMDB 详情（标题、季数、海报等）缓存，供任务统计与追剧信息复用。</td>
-                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">定时刷新、批量刷新、冷数据清理、单条 TTL。</td>
+                  <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">定时刷新、批量刷新、冷数据清理、单条缓存有效期。</td>
                 </tr>
               </tbody>
             </table>
@@ -1477,7 +1594,7 @@ ports:
           <div class="space-y-3 text-sm leading-relaxed text-[hsl(var(--foreground))]">
             <p>TMDB 缓存页分三个子标签：</p>
             <ul class="list-disc space-y-1 pl-5 text-[hsl(var(--muted-foreground))]">
-              <li><strong class="text-[hsl(var(--foreground))]">缓存列表</strong>：查看全部缓存条目，支持按类型/关键词/状态/是否过期筛选；每行可强制刷新、设置 TTL、删除。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">缓存列表</strong>：查看全部缓存条目，支持按类型/关键词/状态/是否过期筛选；每行可强制刷新、设置缓存有效期、删除。</li>
               <li><strong class="text-[hsl(var(--foreground))]">工具</strong>：「刷新任务关联缓存」从任务提取已关联的 TMDB 条目批量刷新；「清理冷数据」删除长期未访问的条目；「快速定位」按 tmdb_id 排查单条缓存状态。</li>
               <li><strong class="text-[hsl(var(--foreground))]">定时刷新</strong>：按 <a href="#crontab" class="text-[hsl(var(--primary))] hover:underline">crontab</a> 周期性刷新缓存，保持剧集更新状态（如更新星期、下一集播出时间）新鲜。</li>
             </ul>
@@ -1565,6 +1682,13 @@ ports:
             OpenList（原 AList）是聚合网盘的目录列表服务。配置其 URL 和 Token 后，同步任务可以把文件同步到 OpenList 挂载的存储。
             URL 形如 <code class="rounded bg-[hsl(var(--muted))] px-1">http://localhost:5245</code>，Token 在 OpenList 后台「用户」中获取。
           </p>
+          <p class="mt-2 text-sm leading-relaxed text-[hsl(var(--muted-foreground))]">
+            <strong>只读播放逃生舱与安全加固：</strong>
+            当原生网盘接口发生临时变动导致直链解析失败时，可通过环境变量 <code class="rounded bg-[hsl(var(--muted))] px-1">OPENLIST_PLAYBACK_MAPPINGS</code>
+            或 302 设置中的 <code class="rounded bg-[hsl(var(--muted))] px-1">openlist_fallback_mappings</code>（JSON，如 <code class="rounded bg-[hsl(var(--muted))] px-1">{"189":"/189"}</code>）
+            显式启用只读直链回退（物理隔离，绝不写入原生网盘目录缓存）。
+            所有外发请求均经过 SSRF 校验（允许局域网地址、拦截云元数据与非法协议），且跨源修改 OpenList URL 时将自动清空旧 Token 防泄露。
+          </p>
         </section>
 
         <!-- ================= 章节：定时任务 ================= -->
@@ -1607,17 +1731,7 @@ ports:
               </table>
             </div>
             <p class="text-[hsl(var(--muted-foreground))]">
-              拿不准写法时，可以用在线工具验证：
-              <a
-                href="https://tool.lu/crontab"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="inline-flex items-center gap-1 text-[hsl(var(--primary))] hover:underline"
-              >
-                tool.lu/crontab
-                <ExternalLink class="h-3.5 w-3.5" />
-              </a>
-              （注意选择 5 位表达式模式）。
+              在各定时设置卡片中已内置常用快捷预设与实时中文解析预览，可直接点选或展开自定义 5 段定时表达式。
             </p>
           </div>
         </section>
@@ -1651,7 +1765,7 @@ ports:
             <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">
               <div class="font-semibold">3. 监控整理任务跑完了但网盘文件没动</div>
               <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
-                新建任务默认是安全的「试运行（dry_run）」模式，只会生成计划表不会真实移动；确认预览无误后，编辑任务把模式切为「直接执行」。若单条标为「待确认」，说明置信度偏低或同名冲突被护栏拦截，点开运行记录人工确认即可。
+                若点击的是「试运行」，系统仅生成预演计划表而不改动网盘，确认无误后在卡片或运行看板顶栏点击「立即执行」即可真实落盘；自动定时/事件触发的任务启用后直接执行。若单条标为「待确认」，说明置信度偏低或同名冲突被护栏拦截，点开运行记录人工确认即可。
               </p>
             </div>
             <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.2)] p-3.5">

@@ -27,15 +27,32 @@ const {
   getTmdbPoster,
   globalEpisodeMode,
   effectiveVarietyEpisodeMode,
+  resourceSearchOpening,
+  openResourceSearch,
 } = useCreateTaskFormContext()
 </script>
 
 <template>
-  <!-- ===== TMDB 关联 ===== -->
+  <!-- ===== 作品名与 TMDB 关联（置顶） ===== -->
   <section class="space-y-4">
     <h3 class="section-heading">
-      TMDB 关联（可选）
+      作品信息与 TMDB 关联
     </h3>
+    <div>
+      <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">作品 / 任务名称</label>
+      <div class="relative">
+        <Input v-model="state.taskname" placeholder="输入剧名或片名，关联 TMDB 后自动推荐保存路径" class="pr-24" />
+        <Button
+          size="sm" variant="ghost"
+          class="absolute right-1 top-1/2 -translate-y-1/2 h-7 text-xs"
+          :disabled="resourceSearchOpening"
+          @click="openResourceSearch">
+          <Loader2 v-if="resourceSearchOpening" class="h-3 w-3 mr-1 animate-spin" />
+          <Search v-else class="h-3 w-3 mr-1" />
+          搜索资源
+        </Button>
+      </div>
+    </div>
     <div class="grid grid-cols-2 gap-3">
       <div>
         <label class="field-label">TMDB ID</label>

@@ -42,6 +42,7 @@ class EmbyWebhookIn(BaseModel):
     token: str | None = Field(default=None, max_length=128)
     mode: str | None = Field(default=None, max_length=32)
     library_ids: list[str] | None = None
+    path_mappings: list[dict[str, str]] | None = None
     debounce_seconds: int | None = Field(default=None, ge=0, le=86400)
     dry_run: bool | None = None
 
@@ -119,7 +120,12 @@ def put_emby_webhook(
     current: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    cfg = update_emby_webhook_config(db, payload.model_dump(exclude_unset=True))
+    try:
+        cfg = update_emby_webhook_config(db, payload.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        from app.core.errors import bad_request
+
+        raise bad_request("INVALID_EMBY_WEBHOOK_CONFIG", str(exc)) from exc
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,

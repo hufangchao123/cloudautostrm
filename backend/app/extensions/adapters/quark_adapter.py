@@ -16,7 +16,12 @@ from typing import Dict, List, Tuple, Optional, Any
 # 添加父目录到路径，以便导入 quark_auto_save
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.extensions.adapters.alibaba_web_tv_base import (
+    AlibabaPlfInvalidError,
+    AlibabaWebTvAdapterBase,
+    normalize_m3u8_policy,
+)
+from app.extensions.adapters.base_adapter import AdapterProtocolError
 
 
 logger = logging.getLogger(__name__)
@@ -26,11 +31,12 @@ class QuarkStreamingUnavailableError(RuntimeError):
     """夸克转码直链不可用且配置禁止降级原画下载时抛出。"""
 
 
-class QuarkAdapter(BaseCloudDriveAdapter):
+class QuarkAdapter(AlibabaWebTvAdapterBase):
     """夸克网盘适配器"""
 
     DRIVE_TYPE = "quark"
     DRIVE_NAME = "夸克网盘"
+    TV_DRIVE_LABEL = "夸克"
     SIGN_IN_NOTE = "需手机 App Cookie 参数（kps/sign/vcode），网页扫码 Cookie 暂不支持签到"
     CONFIG_FORMAT = "raw"
     supports_move: bool = True
@@ -371,9 +377,8 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         json_body: dict[str, Any] | None = None,
         access_token: str = "",
         session: Any = None,
+        proxy_url: str | None = None,
     ) -> dict[str, Any]:
-        import requests
-
         tm, token, req_id = cls._tv_req_sign(method, pathname, device_id)
         query = cls._tv_base_query(device_id=device_id, access_token=access_token)
         query["req_id"] = req_id
@@ -389,15 +394,10 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             "x-pan-token": token,
             "x-pan-client-id": cls.TV_CLIENT_ID,
         }
-        requester = session.request if session is not None else requests.request
-        response = requester(
-            method.upper(),
-            f"{cls.TV_API_BASE_URL}{pathname}",
-            headers=headers,
-            params=query,
-            json=json_body,
-            timeout=30,
-        )
+        if session is not None:
+            response = session.request(method.upper(), f"{cls.TV_API_BASE_URL}{pathname}", headers=headers, params=query, json=json_body, timeout=30)
+        else:
+            response = cls.request_with_proxy(method.upper(), f"{cls.TV_API_BASE_URL}{pathname}", proxy_url=proxy_url, headers=headers, params=query, json=json_body, timeout=30)
         payload: Any = None
         try:
             payload = response.json()
@@ -428,24 +428,18 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         value: str,
         is_refresh: bool,
         session: Any = None,
+        proxy_url: str | None = None,
     ) -> dict[str, Any]:
-        import requests
-
         pathname = "/token"
         _, _, req_id = cls._tv_req_sign("POST", pathname, device_id)
         body = cls._tv_base_query(device_id=device_id)
         body["req_id"] = req_id
-        if is_refresh:
-            body["refresh_token"] = value
+        body["refresh_token" if is_refresh else "code"] = value
+        req_headers = {"Content-Type": "application/json", "User-Agent": cls.TV_USER_AGENT}
+        if session is not None:
+            response = session.post(f"{cls.TV_CODE_API_BASE_URL}{pathname}", json=body, timeout=30, headers=req_headers)
         else:
-            body["code"] = value
-        post_fn = session.post if session is not None else requests.post
-        response = post_fn(
-            f"{cls.TV_CODE_API_BASE_URL}{pathname}",
-            json=body,
-            timeout=30,
-            headers={"Content-Type": "application/json", "User-Agent": cls.TV_USER_AGENT},
-        )
+            response = cls.request_with_proxy("POST", f"{cls.TV_CODE_API_BASE_URL}{pathname}", proxy_url=proxy_url, json=body, timeout=30, headers=req_headers)
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
@@ -482,11 +476,9 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         return "; ".join(ordered)
 
     @classmethod
-    def _exchange_web_service_ticket(cls, service_ticket: str, initial_cookies: dict[str, str] | None = None) -> str:
+    def _exchange_web_service_ticket(cls, service_ticket: str, initial_cookies: dict[str, str] | None = None, *, proxy_url: str | None = None) -> str:
         """用夸克网页扫码确认后的 service_ticket 换取完整网页 Cookie（含 __pus / __puus）。"""
-        import requests
-
-        session = requests.Session()
+        session = cls.create_proxy_session(proxy_url)
         if initial_cookies:
             for k, v in initial_cookies.items():
                 if k and v:
@@ -533,9 +525,10 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         import requests
         from app.utils.qrcode_svg import render_qrcode_data_uri
 
-        _ = (config, client_type)
+        if (tv_res := cls._maybe_start_tv_qrcode(config, client_type)) is not None: return tv_res
+        proxy_url = str((config or {}).get("proxy_url") or "").strip() or None
         request_id = str(uuid.uuid4())
-        session = requests.Session()
+        session = cls.create_proxy_session(proxy_url)
         try:
             resp = session.get(
                 f"{cls.WEB_QR_API_BASE}/getTokenForQrcodeLogin",
@@ -600,6 +593,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                     "request_id": request_id,
                     "created_at": now_ts,
                     "cookies": session.cookies.get_dict(),
+                    "proxy_url": proxy_url or "",
                 },
             },
         }
@@ -608,11 +602,12 @@ class QuarkAdapter(BaseCloudDriveAdapter):
     def poll_qrcode_auth(cls, session_meta: dict[str, Any] | None = None) -> dict[str, Any]:
         """F-036: 轮询夸克网页扫码状态，确认后换取 service_ticket 并自动组装网页 Cookie。"""
         import requests
-
         meta = dict(session_meta or {})
+        if (tv_res := cls._maybe_poll_tv_qrcode(meta)) is not None: return tv_res
         token = str(meta.get("token") or "").strip()
         request_id = str(meta.get("request_id") or "").strip()
         created_at = float(meta.get("created_at") or 0)
+        proxy_url = str(meta.get("proxy_url") or "").strip() or None
         if not token or not request_id:
             return {"success": False, "message": "夸克网页扫码会话参数缺失，请重新生成二维码"}
         if created_at and (time.time() - created_at) > max(60, int(cls.WEB_QR_TTL or 300)):
@@ -622,8 +617,10 @@ class QuarkAdapter(BaseCloudDriveAdapter):
             }
 
         try:
-            resp = requests.get(
+            resp = cls.request_with_proxy(
+                "GET",
                 f"{cls.WEB_QR_API_BASE}/getServiceTicketByQrcodeToken",
+                proxy_url=proxy_url,
                 params={
                     "client_id": cls.WEB_QR_CLIENT_ID,
                     "v": cls.WEB_QR_API_VERSION,
@@ -681,7 +678,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
 
         try:
             initial_cookies = meta.get("cookies") if isinstance(meta.get("cookies"), dict) else None
-            cookie_str = cls._exchange_web_service_ticket(service_ticket, initial_cookies=initial_cookies)
+            cookie_str = cls._exchange_web_service_ticket(service_ticket, initial_cookies=initial_cookies, proxy_url=proxy_url)
         except Exception as exc:
             logger.warning("[quark-web-qr] service_ticket 换取 Cookie 失败: %s", exc)
             return {
@@ -709,10 +706,12 @@ class QuarkAdapter(BaseCloudDriveAdapter):
     def start_tv_qrcode_auth(cls, config: dict[str, Any] | None = None) -> dict[str, Any]:
         runtime_config = cls.normalize_config(config)
         device_id = cls._ensure_tv_device_id(runtime_config)
+        proxy_url = str(runtime_config.get("proxy_url") or "").strip() or None
         payload = cls._tv_api_request(
             "GET",
             "/oauth/authorize",
             device_id=device_id,
+            proxy_url=proxy_url,
             params={
                 "auth_type": "code",
                 "client_id": cls.TV_CLIENT_ID,
@@ -745,20 +744,15 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         meta = dict(session_meta or {})
         device_id = cls._normalize_device_id(meta.get("device_id"))
         query_token = str(meta.get("query_token") or "").strip()
+        proxy_url = str(meta.get("proxy_url") or "").strip() or None
         if not device_id:
             return {"success": False, "message": "缺少 TV 设备 ID"}
         if not query_token:
             return {"success": False, "message": "缺少 TV 查询令牌"}
         try:
             payload = cls._tv_api_request(
-                "GET",
-                "/oauth/code",
-                device_id=device_id,
-                params={
-                    "client_id": cls.TV_CLIENT_ID,
-                    "scope": "netdisk",
-                    "query_token": query_token,
-                },
+                "GET", "/oauth/code", device_id=device_id, proxy_url=proxy_url,
+                params={"client_id": cls.TV_CLIENT_ID, "scope": "netdisk", "query_token": query_token},
             )
         except Exception as exc:
             message = str(exc).strip() or "等待扫码确认"
@@ -797,7 +791,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                     "query_token": query_token,
                 },
             }
-        token_data = cls._tv_exchange_token(device_id=device_id, value=code_value, is_refresh=False)
+        token_data = cls._tv_exchange_token(device_id=device_id, value=code_value, is_refresh=False, proxy_url=proxy_url)
         return {
             "success": True,
             "data": {
@@ -1066,6 +1060,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                         except Exception as ser_exc:
                             logger.debug("[quark] 回写翻译后响应体失败 path=%s err=%s", req_path, ser_exc)
 
+            self._capture_rotating_cookies(response)
             return response
 
     def init(self) -> Any:
@@ -1270,21 +1265,22 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         return response
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
-        """列出目录内容（Q4 使用 QUARK_HTTP_TIMEOUT_LS；Q5 解析 risk_file_name 并挂载 risk_file_count）。"""
-        list_merge = []
-        seen_fids: set[str] = set()
+        """列出目录内容（复用 API-4 页码分页器 + _safe_json_dict；Q5 解析 risk_file_name）。"""
         risk_names: list[str] = []
-        max_pages = 500
-        page = 1
-        while True:
-            url = f"{self.BASE_URL}/1/clouddrive/file/sort"
+        last_resp_box: dict[str, Any] = {"resp": {"code": 0, "data": {"list": []}}}
+        page_size = self.get_effective_page_size(1000, max_size=1000)
+        base_url = self.get_effective_base_url(self.BASE_URL)
+        early_box: dict[str, Any] = {"resp": None}
+
+        def _fetch(page: int, size: int) -> tuple[list[Any], Optional[int], Optional[bool]]:
+            url = f"{base_url}/1/clouddrive/file/sort"
             querystring = {
                 "pr": "ucpro",
                 "fr": "pc",
                 "uc_param_str": "",
                 "pdir_fid": pdir_fid if pdir_fid else "0",
                 "_page": page,
-                "_size": "1000",
+                "_size": str(size),
                 "_fetch_total": "1",
                 "_fetch_sub_dirs": "0",
                 "_sort": "file_type:asc,updated_at:desc",
@@ -1292,56 +1288,45 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 "fetch_all_file": 1,
                 "fetch_risk_file_name": 1,
             }
-            response = self._send_request("GET", url, params=querystring, long_op=True).json()
+            raw_http = self._send_request("GET", url, params=querystring, long_op=True)
+            response = self._safe_json_dict(raw_http, context="quark")
+            last_resp_box["resp"] = response
             if response.get("code") != 0:
-                return response
+                early_box["resp"] = response
+                raise StopIteration()
             for rname in self._extract_risk_file_names(response):
                 if rname not in risk_names:
                     risk_names.append(rname)
             data_obj = response.get("data")
             if not isinstance(data_obj, dict) or "list" not in data_obj or not isinstance(data_obj.get("list"), list):
-                return {
-                    "code": 1,
-                    "protocol_drift": True,
-                    "protocol_drift_reason": "missing_data_list",
-                    "message": f"protocol_drift: 夸克网盘第 {page} 页响应缺少 data.list 列表字段",
-                    "data": {"list": []},
-                }
-            batch = data_obj["list"]
-            if not batch:
-                break
-            added_in_page = 0
-            for item in batch:
-                fid_key = str(item.get("fid") or "") if isinstance(item, dict) else ""
-                if fid_key and fid_key in seen_fids:
-                    continue
-                if fid_key:
-                    seen_fids.add(fid_key)
-                list_merge.append(self._normalize_item_file_name(item))
-                added_in_page += 1
-                if max_items > 0 and len(list_merge) >= max_items:
-                    break
-            if max_items > 0 and len(list_merge) >= max_items:
-                list_merge = list_merge[:max_items]
-                break
-            if added_in_page == 0:
-                break
+                raise AdapterProtocolError(
+                    f"protocol_drift: 夸克网盘第 {page} 页响应缺少 data.list 列表字段",
+                    reason="missing_data_list",
+                    code=1,
+                    protocol_drift=True,
+                )
             raw_total = (response.get("metadata") or {}).get("_total")
             try:
                 total = int(raw_total) if raw_total is not None else 0
             except (TypeError, ValueError):
                 total = 0
-            if total > 0 and len(list_merge) >= total:
-                break
-            if total <= 0 and len(batch) < 1000:
-                break
-            if page >= max_pages:
-                return {
-                    "code": 1,
-                    "message": f"夸克网盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
-                    "data": {"list": []},
-                }
-            page += 1
+            return data_obj["list"], total, None
+
+        try:
+            list_merge = self._paginate_by_page(
+                _fetch,
+                convert_item=lambda it: self._normalize_item_file_name(it),
+                page_size=page_size,
+                max_pages=500,
+                max_items=max_items,
+                drive_label="夸克网盘",
+            )
+        except StopIteration:
+            return early_box["resp"]
+        except AdapterProtocolError as exc:
+            return exc.to_error_response()
+
+        response = last_resp_box["resp"]
         if not isinstance(response.get("data"), dict):
             response["data"] = {}
         response["data"]["list"] = list_merge
@@ -1813,210 +1798,8 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                     jar[k] = v.strip()
         return "; ".join(f"{k}={v}" for k, v in jar.items())
 
-    _QUARK_QUALITY_ALIASES: Dict[str, str] = {
-        "4k": "4k",
-        "2160p": "4k",
-        "uhd": "4k",
-        "super": "super",
-        "2k": "super",
-        "1080p": "super",
-        "fhd": "super",
-        "high": "high",
-        "720p": "high",
-        "hd": "high",
-        "low": "low",
-        "480p": "low",
-        "360p": "low",
-        "sd": "low",
-    }
-    _QUARK_QUALITY_FALLBACK: Dict[str, tuple[str, ...]] = {
-        "4k": ("4k", "super", "high", "low"),
-        "super": ("super", "high", "low", "4k"),
-        "high": ("high", "low", "super", "4k"),
-        "low": ("low", "high", "super", "4k"),
-    }
-
     def _can_use_tv_download(self) -> bool:
         return bool(self.device_id and (self.refresh_token or self.access_token))
-
-    def _ensure_tv_access_token(
-        self,
-        *,
-        force_refresh: bool = False,
-        failed_access_token: str | None = None,
-    ) -> tuple[str, str]:
-        device_id = str(self.device_id or "").strip()
-        if not device_id:
-            raise RuntimeError("夸克 TV API 缺少 device_id，请先为账号完成 TV 扫码登录")
-        if force_refresh or not str(self.access_token or "").strip():
-            if not str(self.refresh_token or "").strip():
-                raise RuntimeError("夸克 TV API 缺少 refresh_token，请先为账号完成 TV 扫码登录")
-            expected_old = failed_access_token if force_refresh else ""
-            self._refresh_tv_token_once(expected_old_access_token=expected_old)
-        if not str(self.access_token or "").strip():
-            raise RuntimeError("夸克 TV access_token 获取失败")
-        return device_id, str(self.access_token).strip()
-
-    def _tv_file_api_with_refresh(self, *, method_param: str, fid: str) -> Dict[str, Any]:
-        """调用夸克 TV OpenAPI `/file`（`method=download` 或 `method=streaming`），令牌过期自动续期重试一次。"""
-        device_id, access_token = self._ensure_tv_access_token(force_refresh=False)
-        tv_sess = getattr(self, "_session", None)
-        try:
-            return self._tv_api_request(
-                "GET",
-                "/file",
-                device_id=device_id,
-                access_token=access_token,
-                params={"method": method_param, "fid": fid},
-                session=tv_sess,
-            )
-        except Exception as first_exc:
-            msg = str(first_exc).lower()
-            is_auth_err = any(
-                k in msg
-                for k in (
-                    "401",
-                    "token",
-                    "expired",
-                    "auth",
-                    "login",
-                    "invalid",
-                    "40001",
-                    "40002",
-                    "40100",
-                    "410002",
-                    "未登录",
-                    "令牌",
-                    "失效",
-                    "过期",
-                    "鉴权",
-                )
-            )
-            if not is_auth_err or not str(self.refresh_token or "").strip():
-                raise
-            logger.info("[quark-tv] /file?method=%s 令牌疑似过期，自动续期重试: %s", method_param, first_exc)
-            device_id, access_token = self._ensure_tv_access_token(
-                force_refresh=True,
-                failed_access_token=access_token,
-            )
-            return self._tv_api_request(
-                "GET",
-                "/file",
-                device_id=device_id,
-                access_token=access_token,
-                params={"method": method_param, "fid": fid},
-                session=tv_sess,
-            )
-
-    def tv_get_download_info(self, file_id: str) -> Dict[str, Any]:
-        """通过夸克 TV OpenAPI (`GET /file?method=download&fid=...`) 获取高速无 Cookie 绑定真 302 直链。"""
-        fid = str(file_id or "").strip()
-        if not fid:
-            raise RuntimeError("file_id 不能为空")
-        payload = self._tv_file_api_with_refresh(method_param="download", fid=fid)
-        data = payload.get("data")
-        entry: Dict[str, Any] = {}
-        if isinstance(data, dict):
-            if isinstance(data.get("list"), list) and data["list"]:
-                entry = data["list"][0] if isinstance(data["list"][0], dict) else {}
-            else:
-                entry = data
-        elif isinstance(data, list) and data and isinstance(data[0], dict):
-            entry = data[0]
-        else:
-            entry = payload if isinstance(payload, dict) else {}
-        dl_url = str(entry.get("download_url") or entry.get("url") or payload.get("download_url") or "").strip()
-        if not dl_url:
-            raise RuntimeError(f"夸克 TV API 未返回有效 download_url（fid={fid}）")
-        return {
-            "fid": fid,
-            "url": dl_url,
-            "file_name": self._unescape_file_name(entry.get("file_name") or entry.get("name") or ""),
-            "size": int(entry.get("size") or 0),
-            "headers": {},
-            "mode": "redirect",
-            "api_source": "tv",
-        }
-
-    @classmethod
-    def _normalize_quark_quality(cls, raw: str | None) -> str:
-        text = str(raw or "").strip().lower()
-        return cls._QUARK_QUALITY_ALIASES.get(text, "")
-
-    def tv_get_streaming_info(self, file_id: str, quality: str = "super") -> Dict[str, Any]:
-        """通过夸克 TV OpenAPI (`GET /file?method=streaming&fid=...`) 获取多码率 4K/MP4 或 HLS(m3u8) 真 302 直链。"""
-        fid = str(file_id or "").strip()
-        if not fid:
-            raise RuntimeError("file_id 不能为空")
-        want_q = self._normalize_quark_quality(quality) or "super"
-        payload = self._tv_file_api_with_refresh(method_param="streaming", fid=fid)
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-
-        candidates: Dict[str, Dict[str, Any]] = {}
-        raw_videos = []
-        if isinstance(data, dict):
-            for key in ("video_info", "video_list", "streams", "list"):
-                val = data.get(key)
-                if isinstance(val, list) and val:
-                    raw_videos = val
-                    break
-        for item in raw_videos:
-            if not isinstance(item, dict):
-                continue
-            vinfo = item.get("video_info") if isinstance(item.get("video_info"), dict) else item
-            stream_url = str(vinfo.get("url") or item.get("url") or "").strip()
-            if not stream_url:
-                continue
-            raw_res = str(
-                item.get("resolution")
-                or item.get("resolution_name")
-                or item.get("quality")
-                or vinfo.get("resolution")
-                or ""
-            ).strip().lower()
-            canon = self._normalize_quark_quality(raw_res)
-            if not canon:
-                width = int(vinfo.get("width") or item.get("width") or 0)
-                if width >= 2560:
-                    canon = "4k"
-                elif width >= 1200:
-                    canon = "super"
-                elif width >= 800:
-                    canon = "high"
-                else:
-                    canon = "low"
-            if canon not in candidates:
-                candidates[canon] = {
-                    "url": stream_url,
-                    "quality": canon,
-                    "format": str(vinfo.get("format") or item.get("format") or ("m3u8" if ".m3u8" in stream_url.lower() else "mp4")).lower(),
-                    "size": int(vinfo.get("size") or item.get("size") or 0),
-                    "bitrate": int(vinfo.get("bitrate") or item.get("bitrate") or 0),
-                }
-
-        if not candidates:
-            raise RuntimeError(f"夸克 TV streaming 接口未返回可用转码/直连流（fid={fid}）")
-
-        chosen: Dict[str, Any] | None = None
-        for q_try in self._QUARK_QUALITY_FALLBACK.get(want_q, ("super", "high", "low", "4k")):
-            if q_try in candidates:
-                chosen = candidates[q_try]
-                break
-        if chosen is None:
-            chosen = next(iter(candidates.values()))
-
-        return {
-            "fid": fid,
-            "url": chosen["url"],
-            "file_name": self._unescape_file_name((data or {}).get("file_name") or ""),
-            "size": int(chosen.get("size") or 0),
-            "headers": {},
-            "mode": "redirect",
-            "api_source": "tv_streaming",
-            "quality": chosen["quality"],
-            "format": chosen["format"],
-            "available_qualities": list(candidates.keys()),
-        }
 
     def get_download_info_by_fid(
         self,
@@ -2026,8 +1809,10 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         download_api: str = "",
         quality: str = "",
         allow_raw_fallback: bool = True,
+        m3u8_policy: str = "auto",
+        requested_ext: str = "",
     ) -> Dict[str, Any]:
-        """获取夸克下载直链：支持 TV API (`method=download` 高速真 302 / `method=streaming` 多码率) 与网页 PC API 回退。"""
+        """获取夸克下载直链：支持 TV API (`method=download` 真 302 / `method=streaming` 多码率 + GAP-05 m3u8/plf_invalid) 与网页 PC API 回退。"""
         fid = str(file_id or "").strip()
         if not fid:
             raise RuntimeError("file_id 不能为空")
@@ -2037,18 +1822,24 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         if norm_q:
             if self._can_use_tv_download():
                 try:
-                    return self.tv_get_streaming_info(fid, quality=norm_q)
+                    return self.tv_get_streaming_info(
+                        fid,
+                        quality=norm_q,
+                        m3u8_policy=normalize_m3u8_policy(m3u8_policy),
+                        requested_ext=requested_ext,
+                    )
                 except Exception as stream_exc:
-                    if not allow_raw_fallback:
+                    if not allow_raw_fallback and not isinstance(stream_exc, AlibabaPlfInvalidError):
                         raise QuarkStreamingUnavailableError(
                             f"夸克转码流不可用（q={norm_q} fid={fid}），已按严格仅转码策略拒绝降级下载: {stream_exc}"
                         ) from stream_exc
                     if not str(self.cookie or "").strip() and not self._can_use_tv_download():
                         raise
                     logger.warning(
-                        "[quark] 多码率转码流不可用（q=%s fid=%s），自动降级原画取链: %s",
+                        "[quark] 多码率转码流不可用（q=%s fid=%s plf_invalid=%s），自动降级原画取链: %s",
                         norm_q,
                         fid,
+                        isinstance(stream_exc, AlibabaPlfInvalidError),
                         stream_exc,
                     )
                     fallback_from_streaming = True
@@ -2080,7 +1871,7 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                     res_tv["quality"] = "fallback-raw"
                 return res_tv
             except Exception as tv_exc:
-                if api_pref == "tv" or not str(self.cookie or "").strip():
+                if (api_pref == "tv" and not isinstance(tv_exc, AlibabaPlfInvalidError)) or not str(self.cookie or "").strip():
                     raise
                 logger.warning("[quark] TV API 取直链失败，自动回退网页 PC API fid=%s err=%s", fid, tv_exc)
 
@@ -2119,8 +1910,9 @@ class QuarkAdapter(BaseCloudDriveAdapter):
         download_api: str = "",
         quality: str = "",
         allow_raw_fallback: bool = True,
+        m3u8_policy: str = "auto",
     ) -> Dict[str, Any]:
-        """v2.31.0: 按路径定位夸克文件并返回下载直链与会话头。"""
+        """v2.31.0 / v3.0.0: 按路径定位夸克文件并返回下载直链与会话头。"""
         normalized = re.sub(r"/{2,}", "/", f"/{str(file_path or '').strip()}").rstrip("/")
         if normalized in ("", "/"):
             raise RuntimeError("目标路径为根目录，非可播放文件")
@@ -2147,12 +1939,15 @@ class QuarkAdapter(BaseCloudDriveAdapter):
                 target_item = matched
         if not target_item:
             raise RuntimeError(f"路径不存在：{normalized}")
+        _, req_ext = os.path.splitext(normalized)
         return self.get_download_info_by_fid(
             str(target_item.get("fid") or ""),
             user_agent=user_agent,
             download_api=download_api,
             quality=quality,
             allow_raw_fallback=allow_raw_fallback,
+            m3u8_policy=m3u8_policy,
+            requested_ext=req_ext,
         )
 
     def export_runtime_config(self) -> dict[str, Any]:

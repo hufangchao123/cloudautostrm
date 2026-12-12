@@ -44,9 +44,10 @@ _SOURCE_INDEX: list[tuple[int, str, str, bool]] = []  # (source_id, account_name
 _INDEX_LOADED_AT: float = 0.0
 _TIMERS: dict[int, threading.Timer] = {}
 _PENDING_PATHS: dict[int, set[str]] = {}
+_SETTLE_ATTEMPTS: dict[int, int] = {}
 _SHUTDOWN = threading.Event()
 _DISPATCH_OVERRIDE: Callable[[int, set[str]], None] | None = None
-_STATS = {"matched_events": 0, "dispatched_runs": 0}
+_STATS = {"matched_events": 0, "dispatched_runs": 0, "settle_rechecks": 0}
 
 
 def shutdown_internal_hook(*, wait: bool = False) -> None:
@@ -57,11 +58,32 @@ def shutdown_internal_hook(*, wait: bool = False) -> None:
         timers = list(_TIMERS.values())
         _TIMERS.clear()
         _PENDING_PATHS.clear()
+        _SETTLE_ATTEMPTS.clear()
     for t in timers:
         try:
             t.cancel()
         except Exception as exc:
             logger.debug("cancel internal hook timer on shutdown ignored: %s", exc)
+
+
+def reset_internal_hook_state(*, clear_dispatcher: bool = False) -> None:
+    """复位站内直推停机哨兵与挂起定时器（用于应用重启或跨测试隔离，防止 _SHUTDOWN 遗留毒化后续调度）。"""
+    global _INDEX_LOADED_AT, _SOURCE_INDEX, _DISPATCH_OVERRIDE
+    with _LOCK:
+        timers = list(_TIMERS.values())
+        _TIMERS.clear()
+        _PENDING_PATHS.clear()
+        _SETTLE_ATTEMPTS.clear()
+        _SOURCE_INDEX = []
+        _INDEX_LOADED_AT = 0.0
+        if clear_dispatcher:
+            _DISPATCH_OVERRIDE = None
+    for t in timers:
+        try:
+            t.cancel()
+        except Exception as exc:
+            logger.debug("cancel internal hook timer on reset ignored: %s", exc)
+    _SHUTDOWN.clear()
 
 
 def shutdown_internal_hook_executor(*, wait: bool = False) -> None:
@@ -89,13 +111,16 @@ def invalidate_monitor_source_index() -> None:
                 logger.debug("cancel pending hook timer source_id=%s ignored: %s", sid, exc)
         _TIMERS.clear()
         _PENDING_PATHS.clear()
+        _SETTLE_ATTEMPTS.clear()
 
 
 def set_internal_hook_dispatcher_for_test(fn: Callable[[int, set[str]], None] | None) -> None:
-    """供隔离单测替换实际派发函数。"""
+    """供隔离单测替换实际派发函数（接入新测试派发器时同步清除遗留停机标志）。"""
     global _DISPATCH_OVERRIDE
     with _LOCK:
         _DISPATCH_OVERRIDE = fn
+    if fn is not None:
+        _SHUTDOWN.clear()
 
 
 def _load_source_index_locked(now: float) -> list[tuple[int, str, str, bool]]:
@@ -226,10 +251,85 @@ def on_drive_mutation(
     return matched_ids
 
 
+def reset_settle_recheck_attempts(source_id: int) -> None:
+    """全部文件已停稳后复位该监控源的延迟复检计数。"""
+    with _LOCK:
+        _SETTLE_ATTEMPTS.pop(int(source_id), None)
+
+
+def _flush_settle_recheck(source_id: int, delay_seconds: float, max_attempts: int) -> None:
+    sid = int(source_id)
+    with _LOCK:
+        _TIMERS.pop(sid, None)
+        dispatch = _DISPATCH_OVERRIDE
+        _STATS["settle_rechecks"] += 1
+
+    def _run() -> None:
+        try:
+            if dispatch is not None:
+                dispatch(sid, set())
+                return
+            from app.services.monitor_organize.runner import is_task_running
+            from app.extensions.runtime.monitor_organize_scheduler import run_monitor_source
+
+            with SessionLocal() as db:
+                from app.models.monitor_organize_task import MonitorOrganizeTask
+
+                tids = [int(x) for x in db.scalars(select(MonitorOrganizeTask.id).where(MonitorOrganizeTask.source_id == sid)).all()]
+            if any(is_task_running(tid) for tid in tids):
+                schedule_settle_recheck(sid, delay_seconds=delay_seconds, max_attempts=max_attempts, allow_in_testing=True)
+                return
+            run_monitor_source(sid, trigger="settle_recheck")
+        except Exception as exc:
+            logger.warning("monitor settle_recheck dispatch failed source_id=%s err=%s", sid, exc)
+
+    try:
+        if _SHUTDOWN.is_set():
+            return
+        from app.services.background_jobs import background_job_manager
+
+        background_job_manager.submit_ephemeral(_run, name=f"monitor-settle-recheck-{sid}")
+    except RuntimeError as exc:
+        logger.debug("monitor settle_recheck executor closed: %s", exc)
+
+
+def schedule_settle_recheck(
+    source_id: int,
+    *,
+    delay_seconds: float = 20.0,
+    max_attempts: int = 3,
+    allow_in_testing: bool = False,
+) -> bool:
+    """v3.3.0 WP-6: 复用 `_TIMERS`/`shutdown_internal_hook` 单一定时通道为未停稳文件安排防抖延迟复检。
+
+    在 `XXM_TESTING == "1"` 下默认关闭（除非显式 `allow_in_testing=True`），守住 INV-44 与防单测炸库。
+    """
+    if _SHUTDOWN.is_set():
+        return False
+    if os.getenv("XXM_TESTING") == "1" and not allow_in_testing:
+        return False
+    sid = int(source_id)
+    cap = max(1, int(max_attempts or 3))
+    delay = max(0.05, float(delay_seconds or 20.0))
+    with _LOCK:
+        cur = int(_SETTLE_ATTEMPTS.get(sid, 0))
+        if cur >= cap:
+            return False
+        if sid in _TIMERS:
+            return True
+        _SETTLE_ATTEMPTS[sid] = cur + 1
+        timer = threading.Timer(delay, _flush_settle_recheck, args=(sid, delay, cap))
+        timer.daemon = True
+        _TIMERS[sid] = timer
+        timer.start()
+    return True
+
+
 def get_internal_hook_stats() -> dict[str, Any]:
     with _LOCK:
         return {
             "matched_events": int(_STATS["matched_events"]),
             "dispatched_runs": int(_STATS["dispatched_runs"]),
+            "settle_rechecks": int(_STATS["settle_rechecks"]),
             "pending_sources": sorted(_TIMERS.keys()),
         }

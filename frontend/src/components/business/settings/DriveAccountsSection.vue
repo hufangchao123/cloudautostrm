@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
+import CronPresetInput from '@/components/ui/CronPresetInput.vue'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import { useRouter } from 'vue-router'
+import { fetchSystemOverview } from '@/api/dashboard'
+import { useRouter, useRoute } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { parseServerDate } from '@/lib/datetime'
 import { Badge } from '@/components/ui/badge'
@@ -34,7 +37,6 @@ import {
   FolderOpen,
   Save,
   AlertTriangle,
-  HelpCircle,
   ScrollText,
   ExternalLink,
   X,
@@ -88,6 +90,8 @@ import DriveFileTrashDialog from './DriveFileTrashDialog.vue'
 import DriveBulkImportModal from './DriveBulkImportModal.vue'
 import DriveBatchRoutingModal from './DriveBatchRoutingModal.vue'
 import DriveProtocolDiagnosticModal from './DriveProtocolDiagnosticModal.vue'
+import SecondDriveNextStepModal from './SecondDriveNextStepModal.vue'
+import type { SecondDriveIntentKind } from './SecondDriveIntentWizard.vue'
 import type { BulkDriveProbeStatus, DriveAccountItem, DriveAccountAuthChallenge, DriveAccountLsdirCacheStatus } from '@/types/extensions'
 
 const router = useRouter()
@@ -272,14 +276,29 @@ watch(
 )
 
 // --- Filters & v2.54.0 Multi-Account Scale View/Batch Ops ---
+const route = useRoute()
 const filters = reactive({
   keyword: '',
   drive_type: '',
   status: 'all' as 'all' | 'enabled' | 'disabled',
-  health: 'all' as 'all' | 'active' | 'error' | 'cooldown' | 'unprobed',
+  health: 'all' as 'all' | 'active' | 'abnormal' | 'error' | 'cooldown' | 'unprobed',
   group: '',
   warnings_only: false,
 })
+
+function applyRouteDriveFilter(val: unknown) {
+  if (String(val || '').trim().toLowerCase() === 'abnormal') {
+    filters.status = 'enabled'
+    filters.health = 'abnormal'
+  }
+}
+applyRouteDriveFilter(route.query.filter)
+watch(
+  () => route.query.filter,
+  (val) => {
+    applyRouteDriveFilter(val)
+  },
+)
 
 const viewMode = ref<'cards' | 'table'>('cards')
 const userChoseView = ref(false)
@@ -459,12 +478,14 @@ const filteredAccounts = computed(() =>
       (filters.status === 'enabled' && item.enabled) ||
       (filters.status === 'disabled' && !item.enabled)
     const rt = String(item.runtime_status || '').trim().toLowerCase()
+    const isRealError = Boolean(rt) && rt !== 'active' && rt !== 'unknown'
     const matchesHealth =
       filters.health === 'all' ||
       (filters.health === 'active' && item.enabled && rt === 'active' && !isAccountCooling(item)) ||
+      (filters.health === 'abnormal' && item.enabled && (isRealError || isAccountCooling(item))) ||
       (filters.health === 'error' && (rt === 'error' || rt === 'inactive')) ||
       (filters.health === 'cooldown' && isAccountCooling(item)) ||
-      (filters.health === 'unprobed' && !rt)
+      (filters.health === 'unprobed' && (!rt || rt === 'unknown'))
     const grp = String(item.account_group || item.config?.account_group || '').trim()
     const matchesGroup = !filters.group || grp === filters.group
     const matchesWarning = !filters.warnings_only || isWarning(item)
@@ -674,6 +695,16 @@ function closeSheet() {
   editingAccount.value = null
 }
 
+const nextStepModal = reactive<{
+  open: boolean
+  intent: SecondDriveIntentKind | null
+  accountName: string
+}>({
+  open: false,
+  intent: null,
+  accountName: '',
+})
+
 async function handleSave(payload: {
   name: string
   drive_type: string
@@ -682,6 +713,8 @@ async function handleSave(payload: {
   is_default: boolean
   priority: number
   capacity_warning_threshold: number
+  promote_master_account_id?: number | null
+  second_drive_intent?: SecondDriveIntentKind | null
 }) {
   if (!editingAccount.value && !hasAnyConfigValue(payload.config)) {
     toast.error('请填写当前网盘所需的登录参数')
@@ -748,7 +781,8 @@ async function handleSave(payload: {
         }
       }
     } else {
-      const created = await createMutation.mutateAsync(payload)
+      const { second_drive_intent: nextIntent, ...createPayload } = payload
+      const created = await createMutation.mutateAsync(createPayload)
       closeSheet()
       toast.success('账号已创建，正在探测...')
       try {
@@ -761,6 +795,12 @@ async function handleSave(payload: {
           toast.success('探测完成')
         }
         invalidateAccounts()
+        void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
+        if (nextIntent === 'cross_primary' || nextIntent === 'cross_cas_backup') {
+          nextStepModal.intent = nextIntent
+          nextStepModal.accountName = created.name || payload.name
+          nextStepModal.open = true
+        }
       } catch (e) {
         const challenge = parseAuthChallenge(e)
         if (challenge) {
@@ -819,6 +859,7 @@ async function confirmDelete() {
     deleteDialogOpen.value = false
     deletingAccount.value = null
     invalidateAccounts()
+    void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
   } catch (e) {
     toast.error(extractErrorMessage(e, '删除失败'))
   } finally {
@@ -883,6 +924,7 @@ async function handleStartOpenToken(account: DriveAccountItem) {
     await startDriveAccountOpenToken(account.id)
     toast.success(`账号「${account.name}」已获取 302 令牌并同步 dl302`)
     invalidateAccounts()
+    void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
   } catch (e) {
     const challenge = parseAuthChallenge(e)
     if (challenge) {
@@ -917,6 +959,7 @@ async function handleProbe(account: DriveAccountItem) {
       })
     }
     invalidateAccounts()
+    void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
   } catch (e) {
     const challenge = parseAuthChallenge(e)
     if (challenge) {
@@ -945,6 +988,7 @@ async function handleToggleStatus(account: DriveAccountItem) {
     await setDriveAccountStatus(account.id, newEnabled, { silentToast: true })
     toast.success(newEnabled ? '已启用' : '已禁用')
     invalidateAccounts()
+    void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
   } catch (e) {
     const challenge = parseAuthChallenge(e)
     if (challenge) {
@@ -1076,6 +1120,7 @@ async function handleBatchAction(action: 'enable' | 'disable' | 'probe' | 'refre
     toast.success(`已批量${action === 'enable' ? '启用' : '停用'} ${res.updated_count || 0} 个账号`)
     selectedIds.value = []
     invalidateAccounts()
+    void fetchSystemOverview({ hours: 24, refresh: true }).catch(() => undefined)
   } catch (e) {
     toast.error(extractErrorMessage(e, '批量操作失败'))
   } finally {
@@ -1298,6 +1343,7 @@ async function saveScheduler() {
       >
         <option value="all">全部健康态</option>
         <option value="active">在线正常</option>
+        <option value="abnormal">全部异常（离线 / 冷却）</option>
         <option value="error">异常 / 离线</option>
         <option value="cooldown">冷却 / 达日限额</option>
         <option value="unprobed">未探测</option>
@@ -1428,20 +1474,9 @@ async function saveScheduler() {
           </button>
           启用调度
         </label>
-        <div class="flex items-center gap-2">
-          <span class="flex items-center gap-1 text-sm text-[hsl(var(--muted-foreground))]">
-            Crontab
-            <a
-              href="http://tool.lu/crontab"
-              target="_blank"
-              rel="noopener noreferrer"
-              title="crontab 表达式在线工具（新页面打开）"
-              class="transition-colors hover:text-[hsl(var(--primary))]"
-            >
-              <HelpCircle class="h-3.5 w-3.5" />
-            </a>
-          </span>
-          <Input v-model="schedulerForm.crontab" placeholder="0 4 * * *" class="w-40" />
+        <div class="w-full space-y-1.5">
+          <span class="block text-xs font-medium text-[hsl(var(--muted-foreground))]">探测周期</span>
+          <CronPresetInput v-model="schedulerForm.crontab" placeholder="0 4 * * *" compact />
         </div>
         <div class="flex items-center gap-2">
           <span class="text-sm text-[hsl(var(--muted-foreground))]">时区</span>
@@ -1582,7 +1617,7 @@ async function saveScheduler() {
                   class="rounded px-1.5 py-0.5"
                   :class="(account.dl2_weight ?? 100) === 0 ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-sky-500/10 text-sky-700 dark:text-sky-300'"
                 >
-                  {{ (account.dl2_weight ?? 100) === 0 ? '仅备胎' : `W${account.dl2_weight ?? 100}` }}
+                  {{ (account.dl2_weight ?? 100) === 0 ? '备用兜底' : `W${account.dl2_weight ?? 100}` }}
                 </span>
                 <span v-if="(account.dl2_max_qps || 0) > 0" class="rounded bg-[hsl(var(--muted))] px-1.5 py-0.5">
                   ≤{{ account.dl2_max_qps }} QPS
@@ -1743,9 +1778,9 @@ async function saveScheduler() {
                       ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                       : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                   "
-                  title="302 /dl2/ 多账号播放负载均衡权重（0 = 仅故障备胎）"
+                  title="302 /dl2/ 多账号播放负载均衡权重（0 = 不主动播，仅作备用兜底）"
                 >
-                  {{ Number(account.config.dl2_weight) === 0 ? '仅备胎' : `W${account.config.dl2_weight}` }}
+                  {{ Number(account.config.dl2_weight) === 0 ? '备用兜底' : `W${account.config.dl2_weight}` }}
                 </span>
               </div>
               <div class="truncate text-xs text-[hsl(var(--muted-foreground))]">
@@ -1895,20 +1930,66 @@ async function saveScheduler() {
             <span v-if="account.probe_fail_count" class="text-amber-600 dark:text-amber-400">失败 {{ account.probe_fail_count }} 次</span>
           </div>
 
-          <!-- last error (BUG-034 / F-063: 异常或离线状态透出真实原因并支持一键查看诊断日志) -->
+          <!-- 异常/冷却白话恢复条（v3.3.2 P1-4：区分凭据失效 / 短期冷却 / 日配额耗尽，禁渲染假恢复按钮） -->
           <div
-            v-if="(getStatusMeta(account).label === '异常' || getStatusMeta(account).label === '离线') && account.last_error"
-            class="mt-2 flex items-center justify-between gap-2 rounded-lg border border-rose-500/25 bg-rose-500/5 px-2.5 py-1.5 text-xs text-rose-500"
+            v-if="account.enabled && (getStatusMeta(account).label === '异常' || getStatusMeta(account).label === '离线')"
+            class="mt-2 space-y-1.5 rounded-lg border border-rose-500/25 bg-rose-500/5 px-2.5 py-2 text-xs text-rose-600 dark:text-rose-400"
           >
-            <span class="truncate" :title="account.last_error">{{ account.last_error }}</span>
-            <button
-              v-if="canReadTask"
-              type="button"
-              class="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
-              @click="openDiagLogs(account)"
+            <div class="flex items-center justify-between gap-2">
+              <span class="truncate" :title="account.last_error || '凭据可能已过期或网络异常'">
+                {{ account.last_error || '凭据可能已过期，建议重新扫码登录或探活检查' }}
+              </span>
+              <button
+                v-if="canReadTask && account.last_error"
+                type="button"
+                class="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                @click="openDiagLogs(account)"
+              >
+                查看原因
+              </button>
+            </div>
+            <div v-if="canWrite" class="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                class="h-6 px-2 text-[11px]"
+                @click="openAuth(account, supportsQrcodeAuth(account.drive_type) && account.drive_type !== 'cloud189', false)"
+              >
+                {{ supportsQrcodeAuth(account.drive_type) ? '扫码重新登录' : '重新认证' }}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                class="h-6 px-2 text-[11px]"
+                :disabled="probingIds.has(account.id)"
+                @click="handleProbe(account)"
+              >
+                {{ probingIds.has(account.id) ? '探活中...' : '立即探活恢复' }}
+              </Button>
+            </div>
+          </div>
+          <div
+            v-else-if="account.enabled && account.dl2_quota_exhausted"
+            class="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+          >
+            今日 302 播放配额已达上限，将于次日自动重置（期间自动切其他可用账号，无需手动探活）。
+          </div>
+          <div
+            v-else-if="account.enabled && (account.dl2_in_cooldown || formatCooldownLabel(account.cooldown_until))"
+            class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+          >
+            <span>
+              {{ account.dl2_in_cooldown ? `触发短期播放冷却（剩余 ${account.dl2_cooldown_remaining_s || 0}s）` : formatCooldownLabel(account.cooldown_until) }}
+            </span>
+            <Button
+              v-if="canWrite"
+              size="sm"
+              variant="outline"
+              class="h-6 px-2 text-[11px]"
+              :disabled="probingIds.has(account.id)"
+              @click="handleProbe(account)"
             >
-              查看原因
-            </button>
+              {{ probingIds.has(account.id) ? '探活中...' : '立即探活恢复' }}
+            </Button>
           </div>
 
           <!-- Actions（UX-03：精简高频按钮，低频维护项收纳至「更多」展开条，避免 115 卡片按钮过载） -->
@@ -2064,9 +2145,17 @@ async function saveScheduler() {
       :open="sheetOpen"
       :edit-account="editingAccount"
       :drive-types="driveTypesList"
+      :accounts="accounts || []"
       :submitting="submitting"
       @close="closeSheet"
       @save="handleSave"
+    />
+
+    <SecondDriveNextStepModal
+      :open="nextStepModal.open"
+      :intent="nextStepModal.intent"
+      :account-name="nextStepModal.accountName"
+      @close="nextStepModal.open = false"
     />
 
     <!-- Protocol Diagnostic Snapshot Modal -->
@@ -2097,7 +2186,7 @@ async function saveScheduler() {
         <AlertDialogHeader>
           <AlertDialogTitle>确认删除</AlertDialogTitle>
           <AlertDialogDescription>
-            删除后不可恢复：该账号的配置、容量快照与相关状态信息将被永久移除。
+            删除后不可恢复：该账号的配置、容量快照与相关状态信息将被彻底移除。
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div v-if="deletingAccount" class="space-y-2 rounded-lg border border-[hsl(var(--border))] p-3 text-sm">
@@ -2154,15 +2243,13 @@ async function saveScheduler() {
     </AlertDialog>
 
     <!-- F-063: 网盘账号日志居中宽弹窗（最近 30 条 + 筛选 + 底部跳转运行日志中心） -->
-    <Teleport to="body">
-      <div
-        v-if="diagDialog.open"
-        role="dialog"
-        aria-modal="true"
-        class="fixed inset-0 z-[82] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="diagDialog.open = false"
-      >
-        <div class="modal-surface relative flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(diagDialog.open)"
+      hide-header
+      width="max-w-3xl"
+      z-class="z-[82]"
+      @close="diagDialog.open = false"
+    >
           <!-- 弹窗头 -->
           <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
             <div class="min-w-0">
@@ -2310,9 +2397,7 @@ async function saveScheduler() {
             </Button>
             <Button size="sm" variant="ghost" @click="diagDialog.open = false">关闭</Button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
 
     <!-- F-078: Cloud Drive File Browser & Audited Recycle Bin -->
     <DriveFileTrashDialog
@@ -2344,6 +2429,7 @@ async function saveScheduler() {
     <DriveBatchRoutingModal
       :open="batchRoutingOpen"
       :account-ids="selectedIds"
+      :accounts="accounts || []"
       @close="batchRoutingOpen = false"
       @updated="selectedIds = []; invalidateAccounts()"
     />
@@ -2354,7 +2440,7 @@ async function saveScheduler() {
         <AlertDialogHeader>
           <AlertDialogTitle class="flex items-center gap-2">
             <AlertTriangle class="h-4 w-4 text-amber-500" />
-            刷新 lsdir 缓存
+            刷新网盘目录缓存
           </AlertDialogTitle>
           <AlertDialogDescription>
             是否同时重扫静态媒体库目录？默认只刷新动态目录；只有确认后才会强制重新扫描静态大库。

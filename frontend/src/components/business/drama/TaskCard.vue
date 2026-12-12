@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
 import type { TaskItem } from '@/types/tasks'
 import type { ResolvedTaskAccount } from '@/utils/taskAccount'
 import { getDriveTypeLabel } from '@/utils/driveType'
@@ -10,7 +11,7 @@ import { useToast } from '@/composables/useToast'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { useAuthStore } from '@/stores/auth'
 import { useQueryClient } from '@tanstack/vue-query'
-import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, X, RefreshCw, Zap, Clock, Sparkles } from 'lucide-vue-next'
+import { Play, Pencil, Copy, Trash2, Power, Link2, FolderClosed, History, ShieldAlert, Camera, Search, Loader2, Eye, RefreshCw, Zap, Clock, Sparkles, MoreHorizontal } from 'lucide-vue-next'
 
 const props = defineProps<{
   task: TaskItem
@@ -32,6 +33,46 @@ const emit = defineEmits<{
   'view-logs': [task: TaskItem]
   'quality-flushed': [task: TaskItem]
 }>()
+
+const moreMenuOpen = ref(false)
+const moreMenuRef = ref<HTMLElement | null>(null)
+
+function closeMoreMenu() {
+  if (!moreMenuOpen.value) return
+  moreMenuOpen.value = false
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('pointerdown', handleMoreMenuOutsideClick)
+    window.removeEventListener('keydown', handleMoreMenuEsc)
+  }
+}
+
+function handleMoreMenuOutsideClick(ev: PointerEvent) {
+  if (moreMenuRef.value && !moreMenuRef.value.contains(ev.target as Node)) {
+    closeMoreMenu()
+  }
+}
+
+function handleMoreMenuEsc(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    closeMoreMenu()
+  }
+}
+
+function toggleMoreMenu() {
+  if (moreMenuOpen.value) {
+    closeMoreMenu()
+    return
+  }
+  moreMenuOpen.value = true
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointerdown', handleMoreMenuOutsideClick)
+    window.addEventListener('keydown', handleMoreMenuEsc)
+  }
+}
+
+onBeforeUnmount(() => {
+  closeMoreMenu()
+})
 
 function truncate(str: string | undefined | null, len = 40) {
   if (!str) return '-'
@@ -200,10 +241,18 @@ const lastExecTitle = computed(() => {
   return lines.join('\n')
 })
 
+const isZeroLinkAutoAccount = computed(
+  () =>
+    !String(props.task.shareurl || '').trim()
+    && !String(props.task.account_name || '').trim()
+    && !props.account?.accountName,
+)
+
 const accountLabel = computed(() => {
   const acc = props.account
   if (!acc) return ''
   if (acc.accountName) return acc.isAuto ? `${acc.accountName}（自动）` : acc.accountName
+  if (isZeroLinkAutoAccount.value) return '按全局网盘顺位匹配'
   return '未识别账号'
 })
 
@@ -222,6 +271,8 @@ const preferredAccountsTitle = computed(() =>
 const syncCount = computed(() => (props.task.sync_task_uids || []).length)
 const autoSearchEnabled = computed(() => Boolean(props.task.extra?.auto_search?.enabled))
 const isZeroLinkPending = computed(() => !String(props.task.shareurl || '').trim())
+const isDynamicSearchTask = computed(() => Boolean((props.task.extra as any)?.dynamic_search_each_run))
+const hasMagnetFallback = computed(() => Boolean((props.task.extra as any)?.magnet_fallback_enabled))
 const searchingNow = ref(false)
 const flushingQuality = ref(false)
 const planningTransfer = ref(false)
@@ -444,12 +495,20 @@ async function handleAutoSearchNow() {
 
     <!-- 网盘与账号 -->
     <div v-if="account" class="drama-card__account">
-      <span class="pill pill--primary">{{ getDriveTypeLabel(account.driveType) }}</span>
-      <span
-        v-if="accountLabel && accountLabel !== getDriveTypeLabel(account.driveType)"
-        class="truncate"
-        :title="accountLabel"
-      >{{ accountLabel }}</span>
+      <template v-if="isZeroLinkAutoAccount">
+        <span class="pill pill--info">自动选号</span>
+        <span class="truncate text-[hsl(var(--muted-foreground))]" title="零链接任务执行时将按全局网盘顺位自动匹配账号">
+          按全局网盘顺位匹配
+        </span>
+      </template>
+      <template v-else>
+        <span class="pill pill--primary">{{ getDriveTypeLabel(account.driveType) }}</span>
+        <span
+          v-if="accountLabel && accountLabel !== getDriveTypeLabel(account.driveType)"
+          class="truncate"
+          :title="accountLabel"
+        >{{ accountLabel }}</span>
+      </template>
       <span
         v-if="preferredAccounts.length > 1"
         class="pill pill--info shrink-0"
@@ -464,7 +523,16 @@ async function handleAutoSearchNow() {
 
     <!-- 来源与保存路径 -->
     <div class="drama-card__meta">
-      <div class="drama-card__meta-row" :title="task.shareurl || '零链接自动追剧：将由系统自动搜源回填'">
+      <div
+        v-if="isDynamicSearchTask"
+        class="drama-card__meta-row"
+        title="已启用动态按缺集搜源：已追平 0 请求快速跳过，缺集自动跨盘匹配真源"
+      >
+        <Link2 class="h-3.5 w-3.5 shrink-0" />
+        <span class="pill pill--info shrink-0">动态搜源追更</span>
+        <span v-if="hasMagnetFallback" class="pill pill--accent shrink-0">115 磁力兜底</span>
+      </div>
+      <div v-else class="drama-card__meta-row" :title="task.shareurl || '零链接自动追剧：将由系统自动搜源回填'">
         <Link2 class="h-3.5 w-3.5 shrink-0" />
         <span class="truncate">{{ task.shareurl ? truncate(task.shareurl, 36) : '零链接（等待自动搜源回填）' }}</span>
         <span v-if="autoSearchEnabled || isZeroLinkPending" class="pill pill--info shrink-0" title="已开启全网盘自动搜源追更">自动搜源</span>
@@ -521,34 +589,7 @@ async function handleAutoSearchNow() {
           <Zap v-else class="h-3.5 w-3.5" />
           <span class="max-md:text-[10px] max-md:leading-none">立刻转存</span>
         </button>
-        <!-- F-064 / F-073 / R2-124: 立即执行一次全网盘自动搜源回填/换链 -->
-        <button
-          v-if="canWriteTask && (autoSearchEnabled || isZeroLinkPending)"
-          type="button"
-          class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
-          aria-label="立即自动搜源换链"
-          title="立即自动搜源回填/换链"
-          :disabled="searchingNow"
-          @click="handleAutoSearchNow"
-        >
-          <Loader2 v-if="searchingNow" class="h-3.5 w-3.5 animate-spin" />
-          <Search v-else class="h-3.5 w-3.5" />
-          <span class="max-md:text-[10px] max-md:leading-none">换链</span>
-        </button>
-        <!-- F-087 / R2-124: 只读转存预演 -->
-        <button
-          v-if="!isZeroLinkPending"
-          type="button"
-          class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
-          aria-label="转存预演"
-          title="转存预演（先看会转存什么）"
-          :disabled="planningTransfer"
-          @click="handlePlanTransfer"
-        >
-          <Loader2 v-if="planningTransfer" class="h-3.5 w-3.5 animate-spin" />
-          <Eye v-else class="h-3.5 w-3.5" />
-          <span class="max-md:text-[10px] max-md:leading-none">转存预演</span>
-        </button>
+        <!-- 高频主动作：运行 / 转存预演 / 暂停启用 / 编辑 -->
         <button
           v-if="canRunTask"
           type="button"
@@ -559,6 +600,18 @@ async function handleAutoSearchNow() {
         >
           <Play class="h-3.5 w-3.5" />
           <span class="max-md:text-[10px] max-md:leading-none">运行</span>
+        </button>
+        <button
+          type="button"
+          class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
+          aria-label="转存预演"
+          :title="isZeroLinkPending ? '只读候选搜源预演（不修改任务、不创建离线任务）' : '转存预演（先看会转存什么）'"
+          :disabled="planningTransfer"
+          @click="handlePlanTransfer"
+        >
+          <Loader2 v-if="planningTransfer" class="h-3.5 w-3.5 animate-spin" />
+          <Eye v-else class="h-3.5 w-3.5" />
+          <span class="max-md:text-[10px] max-md:leading-none">转存预演</span>
         </button>
         <button
           v-if="canWriteTask"
@@ -576,17 +629,6 @@ async function handleAutoSearchNow() {
           v-if="canWriteTask"
           type="button"
           class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
-          aria-label="克隆副本"
-          title="克隆副本"
-          @click="emit('clone', task)"
-        >
-          <Copy class="h-3.5 w-3.5" />
-          <span class="max-md:text-[10px] max-md:leading-none">克隆</span>
-        </button>
-        <button
-          v-if="canWriteTask"
-          type="button"
-          class="icon-action w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
           aria-label="编辑任务"
           title="编辑"
           @click="emit('edit', task)"
@@ -594,17 +636,57 @@ async function handleAutoSearchNow() {
           <Pencil class="h-3.5 w-3.5" />
           <span class="max-md:text-[10px] max-md:leading-none">编辑</span>
         </button>
-        <button
-          v-if="canWriteTask"
-          type="button"
-          class="icon-action icon-action--danger w-auto gap-1 px-2 text-[11px] max-md:h-auto max-md:flex-col max-md:gap-0.5 max-md:px-1.5 max-md:py-1"
-          aria-label="删除任务"
-          title="删除"
-          @click="emit('delete', task)"
-        >
-          <Trash2 class="h-3.5 w-3.5" />
-          <span class="max-md:text-[10px] max-md:leading-none">删除</span>
-        </button>
+        <!-- v3.2.0: 低频/高危动作收纳进轻量 ⋯ 更多菜单（克隆 / 换链 / 删除） -->
+        <div v-if="canWriteTask" ref="moreMenuRef" class="relative">
+          <button
+            type="button"
+            class="icon-action w-auto px-2 text-[11px] min-h-[30px] min-w-[30px] max-md:min-h-[34px] max-md:min-w-[34px]"
+            aria-label="更多操作"
+            aria-haspopup="menu"
+            :aria-expanded="moreMenuOpen"
+            title="更多操作（克隆 / 换链 / 删除）"
+            @click.stop="toggleMoreMenu"
+          >
+            <MoreHorizontal class="h-3.5 w-3.5" />
+          </button>
+          <div
+            v-if="moreMenuOpen"
+            role="menu"
+            class="absolute bottom-full right-0 z-30 mb-1.5 min-w-[136px] rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--popover))] p-1 text-xs shadow-xl backdrop-blur-md"
+            @click.stop
+          >
+            <button
+              v-if="autoSearchEnabled || isZeroLinkPending"
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[hsl(var(--foreground))] transition hover:bg-[hsl(var(--accent))] cursor-pointer disabled:opacity-50"
+              :disabled="searchingNow"
+              @click="closeMoreMenu(); handleAutoSearchNow()"
+            >
+              <Loader2 v-if="searchingNow" class="h-3.5 w-3.5 animate-spin" />
+              <Search v-else class="h-3.5 w-3.5" />
+              <span>自动搜源换链</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[hsl(var(--foreground))] transition hover:bg-[hsl(var(--accent))] cursor-pointer"
+              @click="closeMoreMenu(); emit('clone', task)"
+            >
+              <Copy class="h-3.5 w-3.5" />
+              <span>克隆副本</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-400 cursor-pointer"
+              @click="closeMoreMenu(); emit('delete', task)"
+            >
+              <Trash2 class="h-3.5 w-3.5" />
+              <span>删除任务</span>
+            </button>
+          </div>
+        </div>
       </div>
     </footer>
 
@@ -634,31 +716,18 @@ async function handleAutoSearchNow() {
       />
     </div>
 
-    <!-- F-087 转存预演结果轻量弹窗 -->
-    <Teleport to="body">
-      <div
-        v-if="transferPlanResult"
-        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="transferPlanResult = null"
-      >
-        <div class="modal-surface w-full max-w-xl rounded-[24px] p-5 space-y-3 text-xs sm:rounded-[28px]">
-          <div class="flex items-start justify-between gap-2">
-            <div>
-              <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">
-                转存预演：{{ transferPlanResult.taskname }}
-              </h4>
-              <p class="mt-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-                {{ transferPlanResult.message }}
-              </p>
-            </div>
-            <button
-              type="button"
-              class="rounded-lg p-1 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))]"
-              @click="transferPlanResult = null"
-            >
-              <X class="h-4 w-4" />
-            </button>
-          </div>
+    <!-- F-087 转存预演结果轻量弹窗（BaseModal 统一收口） -->
+    <BaseModal
+      :open="Boolean(transferPlanResult)"
+      :title="transferPlanResult ? `转存预演：${transferPlanResult.taskname}` : '转存预演'"
+      :subtitle="transferPlanResult?.message"
+      :icon="Eye"
+      size="md"
+      z-class="z-[85]"
+      body-class="p-5 space-y-3 text-xs"
+      @close="transferPlanResult = null"
+    >
+      <template v-if="transferPlanResult">
           <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <div class="rounded-xl bg-[hsl(var(--muted)/0.45)] p-2.5">
               <div class="text-[11px] text-[hsl(var(--muted-foreground))]">本次将转存</div>
@@ -772,9 +841,8 @@ async function handleAutoSearchNow() {
               </div>
             </div>
           </div>
-        </div>
-      </div>
-    </Teleport>
+      </template>
+    </BaseModal>
   </article>
 </template>
 

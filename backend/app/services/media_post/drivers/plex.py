@@ -1,6 +1,7 @@
 import os
 import logging
-import requests
+
+from app.services.media_post.drivers.safe_http import safe_media_request
 
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ class Plex:
         """获取Plex服务器信息"""
         headers = {"Accept": "application/json", "X-Plex-Token": self.token}
         try:
-            response = requests.get(f"{self.url}/", headers=headers, timeout=15)
+            response = safe_media_request("GET", f"{self.url}/", headers=headers, timeout=15)
             if response.status_code == 200:
                 info = response.json()["MediaContainer"]
                 logger.info("Plex媒体库: %s v%s", info.get("friendlyName", ""), info.get("version", ""))
@@ -66,7 +67,8 @@ class Plex:
                         == location["path"]
                     ):
                         refresh_url = f"{self.url.rstrip('/')}/library/sections/{library['key']}/refresh"
-                        refresh_response = requests.get(
+                        refresh_response = safe_media_request(
+                            "GET",
                             refresh_url,
                             params={"path": folder_path},
                             headers=headers,
@@ -87,7 +89,7 @@ class Plex:
         url = f"{self.url}/library/sections"
         headers = {"Accept": "application/json", "X-Plex-Token": self.token}
         try:
-            response = requests.get(url, headers=headers, timeout=15)
+            response = safe_media_request("GET", url, headers=headers, timeout=15)
             if response.status_code == 200:
                 libraries = response.json()["MediaContainer"].get("Directory", [])
                 return libraries

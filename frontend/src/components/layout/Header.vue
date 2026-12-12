@@ -5,7 +5,9 @@ import {
   ArrowUpCircle,
   BookOpen,
   ChevronDown,
+  CornerDownLeft,
   ExternalLink,
+  Film,
   HelpCircle,
   LogOut,
   Moon,
@@ -21,6 +23,8 @@ import { useOnboarding } from '@/composables/useOnboarding'
 import { useToast } from '@/composables/useToast'
 import { checkLatestVersion, getHealth, type VersionCheckOut } from '@/api/health'
 import { TASK_READ } from '@/constants/permissions'
+import { filterQuickCommands, type QuickCommandEntry } from '@/constants/quickCommands'
+import { useTasksQuery } from '@/hooks/queries/tasks'
 import { hasPermission } from '@/lib/permission'
 import {
   filterVisibleNavItems,
@@ -47,10 +51,68 @@ const openGroupId = ref<string | null>(null)
 const userMenuOpen = ref(false)
 const compactSearchOpen = ref(false)
 
-// --- Global quick search ---
+// --- Global quick search (Omnibox v3.3.2 UX-INV-3) ---
 const searchQuery = ref('')
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const compactSearchInputRef = ref<HTMLInputElement | null>(null)
+const omniboxFocused = ref(false)
+const omniboxOpen = ref(false)
+const activeIndex = ref(-1)
+
+const { data: omniboxTasks } = useTasksQuery(
+  () => authStore.isAuthenticated && canReadLogs.value && omniboxFocused.value,
+)
+
+const omniboxCommandHits = computed<QuickCommandEntry[]>(() => {
+  const q = searchQuery.value.trim()
+  if (!q) return []
+  return filterQuickCommands(q, authStore.permissions).slice(0, 4)
+})
+
+const omniboxTaskHits = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q || !canReadLogs.value) return []
+  const list = omniboxTasks.value || []
+  return list
+    .filter((t) => String(t.taskname || '').toLowerCase().includes(q))
+    .slice(0, 3)
+})
+
+type OmniboxOption =
+  | { kind: 'command'; key: string; label: string; desc: string; to: string; icon: QuickCommandEntry['icon'] }
+  | { kind: 'task'; key: string; label: string; desc: string; taskname: string }
+  | { kind: 'discover'; key: string; label: string; query: string }
+
+const omniboxFlatOptions = computed<OmniboxOption[]>(() => {
+  const q = searchQuery.value.trim()
+  if (!q) return []
+  const opts: OmniboxOption[] = []
+  for (const cmd of omniboxCommandHits.value) {
+    opts.push({ kind: 'command', key: `cmd:${cmd.id}`, label: cmd.label, desc: cmd.desc, to: cmd.to, icon: cmd.icon })
+  }
+  for (const t of omniboxTaskHits.value) {
+    opts.push({
+      kind: 'task',
+      key: `task:${t.id}`,
+      label: t.taskname,
+      desc: t.savepath || '我的追剧任务',
+      taskname: t.taskname,
+    })
+  }
+  if (canReadLogs.value) {
+    opts.push({
+      kind: 'discover',
+      key: 'discover:fallback',
+      label: `去影视发现搜索「${q}」`,
+      query: q,
+    })
+  }
+  return opts
+})
+
+watch(searchQuery, () => {
+  activeIndex.value = -1
+})
 
 // --- User, build version & GitHub release check ---
 const userName = computed(() => authStore.user?.username || '用户')
@@ -114,6 +176,8 @@ function closeAllMenus() {
   openGroupId.value = null
   userMenuOpen.value = false
   compactSearchOpen.value = false
+  omniboxOpen.value = false
+  activeIndex.value = -1
 }
 
 function isDirectNavItem(item: AppNavItem): boolean {
@@ -150,16 +214,73 @@ function navigateChild(path?: string) {
   router.push(path)
 }
 
+function handleOmniboxFocus() {
+  omniboxFocused.value = true
+  omniboxOpen.value = true
+}
+
+function selectOmniboxOption(opt: OmniboxOption) {
+  closeAllMenus()
+  searchInputRef.value?.blur()
+  compactSearchInputRef.value?.blur()
+  if (opt.kind === 'command') {
+    void router.push(opt.to)
+  } else if (opt.kind === 'task') {
+    void router.push({ path: '/tasks', query: { q: opt.taskname } })
+  } else if (canReadLogs.value) {
+    void router.push({ path: '/discover', query: { q: opt.query } })
+  }
+}
+
 function submitGlobalSearch() {
   const q = searchQuery.value.trim()
   closeAllMenus()
-  if (!q) {
-    router.push('/discover')
-    return
-  }
-  router.push({ path: '/discover', query: { q } })
   searchInputRef.value?.blur()
   compactSearchInputRef.value?.blur()
+  if (!canReadLogs.value) {
+    return
+  }
+  if (!q) {
+    void router.push('/discover')
+    return
+  }
+  void router.push({ path: '/discover', query: { q } })
+}
+
+function handleOmniboxKeydown(e: KeyboardEvent) {
+  // UX-INV-3: 严禁劫持中文/日文等 IME 输入法选词回车
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    omniboxOpen.value = false
+    activeIndex.value = -1
+    return
+  }
+  const opts = omniboxFlatOptions.value
+  if (e.key === 'ArrowDown') {
+    if (opts.length > 0) {
+      e.preventDefault()
+      omniboxOpen.value = true
+      activeIndex.value = activeIndex.value < opts.length - 1 ? activeIndex.value + 1 : 0
+    }
+    return
+  }
+  if (e.key === 'ArrowUp') {
+    if (opts.length > 0) {
+      e.preventDefault()
+      omniboxOpen.value = true
+      activeIndex.value = activeIndex.value > 0 ? activeIndex.value - 1 : opts.length - 1
+    }
+    return
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    if (activeIndex.value >= 0 && opts[activeIndex.value]) {
+      selectOmniboxOption(opts[activeIndex.value])
+      return
+    }
+    submitGlobalSearch()
+  }
 }
 
 function toggleCompactSearch() {
@@ -374,21 +495,87 @@ onBeforeUnmount(() => {
         <div class="hidden xl:block" data-tour="global-search">
           <div class="group relative">
             <Search
-              class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))] transition-colors group-focus-within:text-[var(--apple-gold)]"
+              class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))] transition-colors group-focus-within:text-[var(--apple-gold)]"
             />
             <input
               ref="searchInputRef"
               v-model="searchQuery"
               type="text"
-              placeholder="搜索影视 / TMDB..."
-              class="h-11 w-40 rounded-full border-0 bg-[var(--apple-recessed)] pl-9 pr-8 text-[13px] text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground)/0.75)] transition-all duration-200 focus:w-52 focus:bg-[var(--apple-pill-active)] focus:outline-none focus:ring-2 focus:ring-[var(--apple-gold-ring)]"
-              @keydown.enter="submitGlobalSearch"
+              data-testid="header-omnibox-input"
+              :aria-label="canReadLogs ? '全局搜索功能、追剧任务或片名' : '搜索站内功能与设置'"
+              :placeholder="canReadLogs ? '搜功能、追剧或片名…' : '搜功能与设置…'"
+              class="h-11 w-48 rounded-full border-0 bg-[var(--apple-recessed)] pl-8 pr-6 text-[13px] text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground)/0.75)] transition-all duration-200 focus:w-64 focus:bg-[var(--apple-pill-active)] focus:outline-none focus:ring-2 focus:ring-[var(--apple-gold-ring)]"
+              @focus="handleOmniboxFocus"
+              @keydown="handleOmniboxKeydown"
             />
             <kbd
-              class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 font-mono text-[10.5px] text-[hsl(var(--muted-foreground))]"
+              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 font-mono text-[10.5px] text-[hsl(var(--muted-foreground))]"
             >
               /
             </kbd>
+
+            <!-- Omnibox 混合联想下拉 -->
+            <div
+              v-if="omniboxOpen && searchQuery.trim() && omniboxFlatOptions.length > 0"
+              data-testid="header-omnibox-dropdown"
+              class="cinema-dropdown absolute right-0 top-[calc(100%+10px)] z-50 w-80 overflow-hidden p-1.5"
+            >
+              <template v-if="omniboxCommandHits.length > 0">
+                <div class="px-2.5 pt-1 pb-1 text-[10.5px] font-semibold tracking-wider text-[hsl(var(--muted-foreground))]">
+                  站内功能与设置
+                </div>
+                <button
+                  v-for="(cmd, idx) in omniboxCommandHits"
+                  :key="`cmd:${cmd.id}`"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition cursor-pointer"
+                  :class="activeIndex === idx ? 'bg-[var(--apple-gold-soft)] text-[hsl(var(--foreground))]' : 'text-[hsl(var(--foreground))] hover:bg-[var(--apple-recessed)]'"
+                  @mousedown.prevent="selectOmniboxOption(omniboxFlatOptions[idx])"
+                >
+                  <component :is="cmd.icon" :size="14" class="shrink-0 text-[hsl(var(--primary))]" />
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate font-medium">{{ cmd.label }}</div>
+                    <div class="truncate text-[10.5px] text-[hsl(var(--muted-foreground))]">{{ cmd.desc }}</div>
+                  </div>
+                </button>
+              </template>
+
+              <template v-if="omniboxTaskHits.length > 0">
+                <div class="mt-1 px-2.5 pt-1 pb-1 text-[10.5px] font-semibold tracking-wider text-[hsl(var(--muted-foreground))]">
+                  我的追剧任务
+                </div>
+                <button
+                  v-for="(t, tidx) in omniboxTaskHits"
+                  :key="`task:${t.id}`"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition cursor-pointer"
+                  :class="activeIndex === omniboxCommandHits.length + tidx ? 'bg-[var(--apple-gold-soft)] text-[hsl(var(--foreground))]' : 'text-[hsl(var(--foreground))] hover:bg-[var(--apple-recessed)]'"
+                  @mousedown.prevent="selectOmniboxOption(omniboxFlatOptions[omniboxCommandHits.length + tidx])"
+                >
+                  <Film :size="14" class="shrink-0 text-[var(--apple-gold)]" />
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate font-medium">{{ t.taskname }}</div>
+                    <div class="truncate text-[10.5px] text-[hsl(var(--muted-foreground))]">{{ t.savepath || '查看追剧任务' }}</div>
+                  </div>
+                </button>
+              </template>
+
+              <template v-if="canReadLogs">
+                <div class="my-1 h-px bg-[hsl(var(--border)/0.7)]" />
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium transition cursor-pointer"
+                  :class="activeIndex === omniboxFlatOptions.length - 1 ? 'bg-[var(--apple-gold-soft)] text-[hsl(var(--foreground))]' : 'text-[hsl(var(--primary))] hover:bg-[var(--apple-recessed)]'"
+                  @mousedown.prevent="selectOmniboxOption(omniboxFlatOptions[omniboxFlatOptions.length - 1])"
+                >
+                  <span class="flex items-center gap-2 truncate">
+                    <Search :size="13" class="shrink-0" />
+                    <span class="truncate">去影视发现搜索「{{ searchQuery.trim() }}」</span>
+                  </span>
+                  <CornerDownLeft :size="12" class="shrink-0 opacity-65" />
+                </button>
+              </template>
+            </div>
           </div>
         </div>
 
@@ -397,7 +584,8 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="cinema-ghost-ico"
-            title="全局影视搜索 (/)"
+            :aria-label="canReadLogs ? '打开全局搜索' : '搜索功能与设置'"
+            title="全局搜索 (/)"
             @click="toggleCompactSearch"
           >
             <Search :size="17" />
@@ -405,7 +593,7 @@ onBeforeUnmount(() => {
 
           <div
             v-if="compactSearchOpen"
-            class="cinema-dropdown fixed inset-x-3 top-[72px] z-50 p-2.5 sm:absolute sm:inset-x-auto sm:right-0 sm:top-[calc(100%+12px)] sm:w-[300px]"
+            class="cinema-dropdown fixed inset-x-3 top-[72px] z-50 p-2.5 sm:absolute sm:inset-x-auto sm:right-0 sm:top-[calc(100%+12px)] sm:w-[320px]"
           >
             <div class="relative flex items-center gap-1.5">
               <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
@@ -413,16 +601,34 @@ onBeforeUnmount(() => {
                 ref="compactSearchInputRef"
                 v-model="searchQuery"
                 type="text"
-                placeholder="输入片名回车搜索 TMDB..."
+                :aria-label="canReadLogs ? '全局搜索功能、追剧任务或片名' : '搜索站内功能与设置'"
+                :placeholder="canReadLogs ? '搜功能、追剧任务或片名…' : '搜站内功能与设置…'"
                 class="h-10 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] pl-9 pr-8 text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground)/0.75)] focus:border-[var(--apple-gold)] focus:outline-none"
-                @keydown.enter="submitGlobalSearch"
+                @focus="handleOmniboxFocus"
+                @keydown="handleOmniboxKeydown"
               />
               <button
                 type="button"
+                aria-label="关闭搜索框"
                 class="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] cursor-pointer"
                 @click="compactSearchOpen = false"
               >
                 <X :size="14" />
+              </button>
+            </div>
+            <div v-if="searchQuery.trim() && omniboxFlatOptions.length > 0" class="mt-2 max-h-64 overflow-y-auto space-y-0.5">
+              <button
+                v-for="(opt, oidx) in omniboxFlatOptions"
+                :key="opt.key"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition cursor-pointer"
+                :class="activeIndex === oidx ? 'bg-[var(--apple-gold-soft)] text-[hsl(var(--foreground))]' : 'text-[hsl(var(--foreground))] hover:bg-[var(--apple-recessed)]'"
+                @mousedown.prevent="selectOmniboxOption(opt)"
+              >
+                <Search v-if="opt.kind === 'discover'" :size="13" class="shrink-0 text-[hsl(var(--primary))]" />
+                <Film v-else-if="opt.kind === 'task'" :size="13" class="shrink-0 text-[var(--apple-gold)]" />
+                <component :is="opt.icon" v-else :size="13" class="shrink-0 text-[hsl(var(--primary))]" />
+                <span class="truncate">{{ opt.label }}</span>
               </button>
             </div>
           </div>

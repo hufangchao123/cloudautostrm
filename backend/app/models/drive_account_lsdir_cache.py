@@ -14,6 +14,8 @@ class DriveAccountLsdirCache(Base):
         UniqueConstraint("account_id", "full_path", name="uq_drive_account_lsdir_cache_account_path"),
         Index("ix_drive_account_lsdir_cache_account_parent", "account_id", "parent_fid"),
         Index("ix_drive_account_lsdir_cache_account_fid", "account_id", "fid"),
+        Index("ix_lsdir_cache_is_dir_name", "is_dir", "name"),
+        Index("ix_lsdir_cache_acc_dir_scanned", "account_id", "is_dir", "scanned_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

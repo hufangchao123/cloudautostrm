@@ -20,6 +20,12 @@ from typing import Any, Iterable
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import validate_safe_regex
+from app.services.media_parser.info_path import extract_parent_season_year as _mp_extract_parent_season_year
+from app.services.media_parser.words_bridge import (
+    apply_mpv2_offset_word,
+    extract_embedded_meta_tag,
+    validate_mpv2_offset_rule,
+)
 from app.services.system_config_store import read_config_raw, write_config_raw
 
 logger = logging.getLogger(__name__)
@@ -33,42 +39,6 @@ GLOBAL_RULE_TYPES: tuple[str, ...] = (
     "ep_offset",
 )
 
-# 显式 TMDB 标记：{tmdb-12345} / {tmdbid-12345} / [tmdb=12345] / {tmdb-tv-12345} / {tmdb-movie-12345}
-_RE_EXPLICIT_TMDB = re.compile(
-    r"[\{\[\(（]\s*tmdb(?:id)?[\s\-_:=]+(?:(?P<mtype>tv|movie)[\s\-_:=]+)?(?P<tid>\d{1,10})\s*[\}\]\）\)]",
-    re.I,
-)
-_RE_PARENT_SEASON = re.compile(
-    r"^(?:season[\s._\-]*(\d{1,2})|s(\d{1,2})|第\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*季|specials?)$",
-    re.I,
-)
-_RE_EMBEDDED_PARENT_SEASON = re.compile(
-    r"(?:^|[\s._\-/])(?:season[\s._\-]*(\d{1,2})|(?<![A-Za-z0-9])s(\d{1,2})(?![Ee\d])|第\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*季)(?=$|[\s._\-/])",
-    re.I,
-)
-_RE_PARENT_YEAR = re.compile(r"[\(（\[【\s._\-]((?:19|20)\d{2})(?:[\)）\]】\s._\-]|$)")
-_CN_SEASON_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-
-
-def _parse_cn_or_int_season(raw: str | None) -> int | None:
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    if s.isdigit():
-        return int(s)
-    total = 0
-    cur = 0
-    for ch in s:
-        if ch == "十":
-            total += (cur or 1) * 10
-            cur = 0
-        elif ch in _CN_SEASON_DIGITS:
-            cur = _CN_SEASON_DIGITS[ch]
-        else:
-            return None
-    total += cur
-    return total if total > 0 else None
-
 
 @dataclass(slots=True)
 class IdentifyWordsOutcome:
@@ -80,65 +50,23 @@ class IdentifyWordsOutcome:
     bound_media_type: str | None = None
     bound_season: int | None = None
     episode_offset: int = 0
+    episode_override: int | None = None
+    episode_group_id: str | None = None
     matched_rules: list[str] = field(default_factory=list)
+    pending_mpv2_rules: list[tuple[str, str]] = field(default_factory=list)
 
 
 def extract_explicit_tmdb_tag(file_name: str = "", parent_dir: str = "") -> tuple[int | None, str | None, str]:
-    """从文件名或父目录中提取显式 `{tmdb-12345}` / `[tmdbid=12345]` / `{tmdb-tv-12345}` 强锁定标记。
-
-    优先级：文件名 > 父目录最内层段 → 外层段。
-    """
-    candidates: list[str] = []
-    if file_name:
-        candidates.append(str(file_name))
-    if parent_dir:
-        segs = [s.strip() for s in str(parent_dir).replace("\\", "/").split("/") if s.strip()]
-        candidates.extend(reversed(segs))
-    for text in candidates:
-        m = _RE_EXPLICIT_TMDB.search(text)
-        if not m:
-            continue
-        raw_tid = str(m.group("tid") or "")
-        if not raw_tid.isdigit():
-            continue
-        tid = int(raw_tid)
-        if tid <= 0:
-            continue
-        raw_mt = str(m.group("mtype") or "").strip().lower()
-        mtype = raw_mt if raw_mt in ("tv", "movie") else None
-        return tid, mtype, m.group(0)
-    return None, None, ""
+    """从文件名或父目录提取显式 `{[tmdbid=...]}` / `{tmdb-12345}` 强锁定标记（委托 media_parser）。"""
+    tag = extract_embedded_meta_tag(file_name=file_name, parent_dir=parent_dir)
+    if tag is None or tag.tmdb_id is None:
+        return None, None, ""
+    return tag.tmdb_id, tag.media_type, tag.raw_tag
 
 
 def extract_parent_season_year(parent_dir: str = "", directory_title: str = "") -> tuple[int | None, int | None]:
-    """从多级父目录（如 `/宝珠 (2026)/Season 1`、`/庆余年 第二季`）中提取季号与发行年份。"""
-    season_found: int | None = None
-    year_found: int | None = None
-    for raw in (parent_dir, directory_title):
-        if not raw:
-            continue
-        segs = [s.strip() for s in str(raw).replace("\\", "/").split("/") if s.strip()]
-        for seg in reversed(segs):
-            if season_found is None:
-                ms = _RE_PARENT_SEASON.match(seg)
-                if ms:
-                    if seg.lower().startswith("special"):
-                        season_found = 0
-                    else:
-                        g = ms.group(1) or ms.group(2) or ms.group(3)
-                        season_found = _parse_cn_or_int_season(g)
-                    continue
-                ms_emb = _RE_EMBEDDED_PARENT_SEASON.search(seg)
-                if ms_emb:
-                    g = ms_emb.group(1) or ms_emb.group(2) or ms_emb.group(3)
-                    season_found = _parse_cn_or_int_season(g)
-            if year_found is None:
-                my = _RE_PARENT_YEAR.search(f" {seg} ")
-                if my:
-                    yr = int(my.group(1))
-                    if 1900 <= yr <= 2099:
-                        year_found = yr
-    return season_found, year_found
+    """从多级父目录提取显式单季号与发行年份（委托 media_parser，跳过多季合集范围）。"""
+    return _mp_extract_parent_season_year(parent_dir, directory_title)
 
 
 def _is_safe_regex(pattern: str) -> bool:
@@ -174,7 +102,10 @@ def normalize_global_identify_words(raw: Any) -> list[dict[str, Any]]:
         if not pattern:
             continue
         if rule_type in ("ignore", "regex_replace", "tmdb_bind", "ep_offset"):
-            if not _is_safe_regex(pattern):
+            if rule_type == "ep_offset" and ">>" in pattern:
+                if not validate_mpv2_offset_rule(pattern):
+                    continue
+            elif not _is_safe_regex(pattern):
                 continue
         rid = str(item.get("id") or "").strip() or f"iw_{uuid.uuid4().hex[:10]}"
         enabled = bool(item.get("enabled", True))
@@ -200,13 +131,18 @@ def normalize_global_identify_words(raw: Any) -> list[dict[str, Any]]:
                     season = sv
             except (TypeError, ValueError):
                 season = None
+        episode_group_id: str | None = None
+        if rule_type == "tmdb_bind":
+            raw_gid = str(item.get("episode_group_id") or "").strip()
+            if raw_gid and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_gid):
+                episode_group_id = raw_gid
         ep_offset = 0
         if rule_type == "ep_offset":
             try:
                 ep_offset = max(-5000, min(5000, int(item.get("episode_offset") or 0)))
             except (TypeError, ValueError):
                 ep_offset = 0
-            if ep_offset == 0:
+            if ep_offset == 0 and ">>" not in pattern:
                 continue
         note = str(item.get("note") or "").strip()[:120]
         out.append(
@@ -219,6 +155,7 @@ def normalize_global_identify_words(raw: Any) -> list[dict[str, Any]]:
                 "tmdb_id": tmdb_id,
                 "media_type": media_type,
                 "season": season,
+                "episode_group_id": episode_group_id,
                 "episode_offset": ep_offset,
                 "note": note,
             }
@@ -300,6 +237,18 @@ def apply_global_identify_words(
                 cur_parent = new_parent
                 label = note or f"{rtype}:{pattern}"
                 outcome.matched_rules.append(label)
+        elif rtype == "ep_offset" and ">>" in pattern:
+            haystack = f"{cur_parent}/{cur_file}" if cur_parent else cur_file
+            if "<>" in pattern:
+                mp_res = apply_mpv2_offset_word(haystack, pattern)
+                if mp_res.matched:
+                    if mp_res.new_episode is not None:
+                        outcome.episode_override = mp_res.new_episode
+                    if mp_res.new_season is not None:
+                        outcome.bound_season = mp_res.new_season
+                    outcome.matched_rules.append(f"MPv2 定位偏移（{note or pattern}）")
+            else:
+                outcome.pending_mpv2_rules.append((pattern, note))
         elif rtype in ("tmdb_bind", "ep_offset"):
             if not _is_safe_regex(pattern):
                 continue
@@ -319,6 +268,9 @@ def apply_global_identify_words(
                     outcome.bound_media_type = mt if mt in ("tv", "movie") else None
                     if rule.get("season") is not None:
                         outcome.bound_season = int(rule["season"])
+                    raw_gid = str(rule.get("episode_group_id") or "").strip()
+                    if raw_gid and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_gid):
+                        outcome.episode_group_id = raw_gid
                     season_suffix = f" S{int(outcome.bound_season):02d}" if outcome.bound_season is not None else ""
                     outcome.matched_rules.append(
                         f"识别词强绑 TMDB:{outcome.bound_tmdb_id}{season_suffix}"
@@ -334,6 +286,29 @@ def apply_global_identify_words(
     outcome.file_name = cur_file
     outcome.parent_dir = cur_parent
     return outcome
+
+
+def apply_pending_mpv2_offset_words(
+    outcome: IdentifyWordsOutcome,
+    *,
+    current_ep: int | None,
+) -> tuple[int | None, int | None]:
+    """对无 `<>` 的条件型 MPv2 偏移词（如 `千年血战篇-相克谭 >> EP+26`）代入基础集号延迟求值。"""
+    if current_ep is None or not outcome.pending_mpv2_rules:
+        return None, None
+    haystack = f"{outcome.parent_dir}/{outcome.file_name}" if outcome.parent_dir else outcome.file_name
+    for pattern, note in outcome.pending_mpv2_rules:
+        mp_res = apply_mpv2_offset_word(haystack, pattern, current_ep=current_ep)
+        if mp_res.matched:
+            if mp_res.new_episode is not None:
+                outcome.episode_override = mp_res.new_episode
+            if mp_res.new_season is not None:
+                outcome.bound_season = mp_res.new_season
+            label = f"MPv2 条件偏移（{note or pattern}）"
+            if label not in outcome.matched_rules:
+                outcome.matched_rules.append(label)
+            return mp_res.new_episode, mp_res.new_season
+    return None, None
 
 
 __all__ = [

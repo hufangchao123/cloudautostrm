@@ -74,7 +74,6 @@ from app.services.dl302_strm import (
     submit_strm_sync_job,
 )
 from app.services.dl302_settings import get_or_create_dl302_setting, list_supported_dl302_drivers, load_dl302_config, update_dl302_setting
-from app.thirdparty.dl302_grpc_client import reload_dl302  # noqa: F401
 
 
 router = APIRouter()
@@ -141,17 +140,9 @@ def patch_dl302_config(
     db.commit()
     db.refresh(item)
     config = load_dl302_config(item)
-    from app.services.playback_sync import notify_playback_sync
+    from app.services.playback_sync import sync_dl302_config_change
 
-    # B-M3: 仅在 proxy_targets / intranet_cidrs / strm_root_dir 实际变更时才重载 :8097 反代，避免改其他选项踢断在播流
-    proxy_reload_needed = any(
-        (key in payload.model_fields_set) and (previous_config.get(key) != config.get(key))
-        for key in ("proxy_targets", "intranet_cidrs", "strm_root_dir")
-    )
-    notify_playback_sync(
-        reload_reverse_proxy=proxy_reload_needed,
-        clear_dl2_cache=("dl2_url_token" in payload.model_fields_set),
-    )
+    sync_dl302_config_change(previous_config, config, set(payload.model_fields_set))
     # CAS 生成目录改动必须在 STRM 重建之前收尾：旧目录的残留缓存行会被 STRM 生成按前缀读到，
     # 新目录则要等刷新落库后才有内容，刷新完成时 _trigger_dl302_strm_after_scan 会再自动重建一次。
     cas_root_change = handle_dl302_cas_root_dir_change(
@@ -1206,19 +1197,7 @@ def post_dl302_cas_task_cancel(
     return DL302CASTaskOut(**task)
 
 
-class DL302CasTaskPurgeIn(BaseModel):
-    account_id: int | None = None
-    statuses: list[str] | None = Field(default=None, description="默认清理全部终态（failed/done/success/cancelled），也可指定子集")
-
-
-class DL302CasLegacyMigrateIn(BaseModel):
-    dry_run: bool = True
-    limit: int = Field(default=50, ge=1, le=200)
-
-
-class DL302CasAssetCleanupIn(BaseModel):
-    dry_run: bool = True
-    include_remote_replicas: bool = False
+from app.schemas.dl302_cas import CasAutomationConfigIn, CasAutomationRunIn, DL302CasAssetCleanupIn, DL302CasAssetDeleteIn, DL302CasLegacyMigrateIn, DL302CasRemoveAccountIn, DL302CasTaskPurgeIn
 
 
 def _run_with_short_db(request: Request, fn, *, commit: bool = False):
@@ -1262,6 +1241,30 @@ def get_dl302_cas_assets(
     return core_client.list_cas_assets(filter_mode=filter_mode, q=q, limit=limit)
 
 
+def _dispatch_cas_write(request: Request, current: CurrentUser, *, dry_run: bool, call_fn, audit_action: str, target_id: str, detail_fn) -> dict[str, object]:
+    from app.services import core_client
+
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    try:
+        if core_client.get_core_mode() == "inprocess" and callable(overrides.get(get_db)):
+            res = _run_with_short_db(request, call_fn, commit=False)
+        else:
+            res = call_fn(None)
+    except ValueError as exc:
+        raise bad_request("DL302_CAS_ASSET_PARAM_INVALID", str(exc)) from exc
+    if not dry_run:
+        _run_with_short_db(
+            request,
+            lambda db: audit.write_audit_log(
+                db, actor_user_id=current.user.id, action=audit_action, target_type="dl302_cas",
+                target_id=target_id, ip=get_client_ip(request), user_agent=request.headers.get("user-agent"),
+                success=True, detail=detail_fn(res),
+            ),
+            commit=True,
+        )
+    return res
+
+
 @router.post("/cas/assets/cleanup", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
 def post_dl302_cas_assets_cleanup(
     request: Request,
@@ -1272,40 +1275,46 @@ def post_dl302_cas_assets_cleanup(
     from app.services import core_client
 
     body = payload or DL302CasAssetCleanupIn()
-    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
-    if core_client.get_core_mode() == "inprocess" and callable(overrides.get(get_db)):
-        res = _run_with_short_db(
-            request,
-            lambda db: core_client.cleanup_orphan_cas_manifests(
-                db,
-                dry_run=bool(body.dry_run),
-                include_remote_replicas=bool(body.include_remote_replicas),
-            ),
-            commit=False,
-        )
-    else:
-        res = core_client.cleanup_orphan_cas_manifests(
-            None,
-            dry_run=bool(body.dry_run),
-            include_remote_replicas=bool(body.include_remote_replicas),
-        )
-    if not body.dry_run:
-        _run_with_short_db(
-            request,
-            lambda db: audit.write_audit_log(
-                db,
-                actor_user_id=current.user.id,
-                action="dl302.cas.purge",
-                target_type="dl302_cas",
-                target_id="orphan_manifests",
-                ip=get_client_ip(request),
-                user_agent=request.headers.get("user-agent"),
-                success=True,
-                detail=f"deleted_orphans={res.get('deleted', 0)} include_remote={bool(body.include_remote_replicas)}",
-            ),
-            commit=True,
-        )
-    return res
+    return _dispatch_cas_write(
+        request, current, dry_run=bool(body.dry_run),
+        call_fn=lambda db: core_client.cleanup_orphan_cas_manifests(db, dry_run=bool(body.dry_run), include_remote_replicas=bool(body.include_remote_replicas)),
+        audit_action="dl302.cas.purge", target_id="orphan_manifests",
+        detail_fn=lambda r: f"deleted_orphans={r.get('deleted', 0)} include_remote={bool(body.include_remote_replicas)}",
+    )
+
+
+@router.post("/cas/assets/delete", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
+def post_dl302_cas_asset_delete(
+    request: Request,
+    payload: DL302CasAssetDeleteIn,
+    current: CurrentUser = Depends(get_current_user_scoped),
+) -> dict[str, object]:
+    """WP-3B: 预览或单条删除指定 `.cas` 清单与备源台账（可选回收 `/cas/` 秒传副本，绝不触碰主盘原片）。"""
+    from app.services import core_client
+
+    return _dispatch_cas_write(
+        request, current, dry_run=bool(payload.dry_run),
+        call_fn=lambda db: core_client.delete_cas_asset(db, store_rel_path=payload.store_rel_path, delete_remote_replicas=bool(payload.delete_remote_replicas), dry_run=bool(payload.dry_run)),
+        audit_action="dl302.cas.delete", target_id=payload.store_rel_path[:120],
+        detail_fn=lambda r: f"manifest={r.get('deleted_manifest')} replicas={r.get('replicas_marked_deleted', 0)} remote_deleted={r.get('remote_deleted', 0)}",
+    )
+
+
+@router.post("/cas/assets/remove-account", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
+def post_dl302_cas_remove_account(
+    request: Request,
+    payload: DL302CasRemoveAccountIn,
+    current: CurrentUser = Depends(get_current_user_scoped),
+) -> dict[str, object]:
+    """WP-3B: 预览或按目标备盘一键剥离全部 `.cas` 中该备盘源与台账（可选回收 `/cas/` 副本，绝不动主盘原片）。"""
+    from app.services import core_client
+
+    return _dispatch_cas_write(
+        request, current, dry_run=bool(payload.dry_run),
+        call_fn=lambda db: core_client.remove_cas_backup_account(db, account_id=int(payload.account_id), delete_remote_replicas=bool(payload.delete_remote_replicas), dry_run=bool(payload.dry_run)),
+        audit_action="dl302.cas.remove_account", target_id=f"account:{int(payload.account_id)}",
+        detail_fn=lambda r: f"updated={r.get('manifests_updated', 0)} removed={r.get('manifests_removed', 0)} remote_deleted={r.get('remote_deleted', 0)}",
+    )
 
 
 @router.post("/cas/migrate-legacy", dependencies=[Depends(require_permissions_scoped(TASK_WRITE))])
@@ -1465,28 +1474,6 @@ def post_dl302_strm_backfill_nfo(
     )
     db.commit()
     return res
-
-
-class CasAutomationConfigIn(BaseModel):
-    enabled: bool = False
-    event_trigger_enabled: bool = False
-    debounce_seconds: int = Field(default=60, ge=10, le=600)
-    schedule_enabled: bool = False
-    schedule_hour: int = Field(default=3, ge=0, le=23)
-    schedule_minute: int = Field(default=30, ge=0, le=59)
-    fast_compute_only: bool = True
-    max_files_per_run: int = Field(default=20, ge=1, le=500)
-    max_bytes_per_run_gb: int = Field(default=50, ge=1, le=1000)
-    quiet_window_enabled: bool = False
-    quiet_window_start: str = "01:00"
-    quiet_window_end: str = "06:30"
-    account_ids: list[int] = Field(default_factory=list)
-    target_account_ids: list[int] = Field(default_factory=list)
-
-
-class CasAutomationRunIn(BaseModel):
-    account_id: int | None = None
-    force_ignore_quiet: bool = True
 
 
 @router.get("/cas/automation", dependencies=[Depends(require_permissions(TASK_READ))])

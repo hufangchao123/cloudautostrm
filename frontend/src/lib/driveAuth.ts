@@ -34,6 +34,28 @@ export function normalizeDriveType(driveType?: string | null) {
   return String(driveType || '').trim().toLowerCase()
 }
 
+/**
+ * 构造新建网盘账号的表单初始配置（仅用于新建账号入口，绝不修改存量老账号配置）。
+ * 对 115 网盘主账号（非 sub_player 播放子号），默认预选推荐的「标准定时增量（每 5 分钟）」监听 115 站外变动。
+ */
+export function buildNewDriveAccountConfig(
+  driveType?: string | null,
+  defaultConfig?: Record<string, any> | null,
+  options?: { accountRole?: string | null },
+): Record<string, any> {
+  const cfg = JSON.parse(JSON.stringify(defaultConfig ?? {})) as Record<string, any>
+  const dt = normalizeDriveType(driveType)
+  const role = String(options?.accountRole || 'standalone').trim().toLowerCase()
+  if (dt === '115' && role !== 'sub_player' && !cfg.life_realtime_enabled) {
+    cfg.life_delta_enabled = true
+    if (!String(cfg.life_delta_interval_minutes ?? '').trim()) {
+      cfg.life_delta_interval_minutes = '5'
+    }
+    cfg.life_realtime_enabled = false
+  }
+  return cfg
+}
+
 export function supportsTvQrcodeAuth(driveType?: string | null) {
   return TV_QRCODE_DRIVES.includes(normalizeDriveType(driveType))
 }
@@ -59,7 +81,13 @@ export function supportsQrcodeClientType(driveType?: string | null) {
   return normalizeDriveType(driveType) === '115'
 }
 
-export function qrcodeGuideText(driveType?: string | null): string {
+/** v3.3.0: 夸克 / UC 支持「网页扫码（Cookie）」与「TV 扫码（TV 令牌）」双通道切换 */
+export function supportsDualWebTvQrcode(driveType?: string | null) {
+  const dt = normalizeDriveType(driveType)
+  return dt === 'quark' || dt === 'uc'
+}
+
+export function qrcodeGuideText(driveType?: string | null, channel: 'web' | 'tv' = 'web'): string {
   switch (normalizeDriveType(driveType)) {
     case '115':
       return '请使用手机 115 App 扫描二维码（可按需选择登录端型，避免踢出其他终端）。'
@@ -68,9 +96,13 @@ export function qrcodeGuideText(driveType?: string | null): string {
     case 'aliyun':
       return '请使用手机阿里云盘 App 扫描二维码，确认后将自动填入 Refresh Token。'
     case 'quark':
-      return '请使用手机夸克 App 扫描二维码，确认后将自动获取并填入网页 Cookie（支持容量查询、目录整理与 302/STRM）。'
+      return channel === 'tv'
+        ? '请使用手机夸克 App 扫描 TV 二维码，确认后自动填入 TV 刷新令牌（真 302 与 4K 转码必选，绝不覆盖已有网页 Cookie）。'
+        : '请使用手机夸克 App 扫描二维码，确认后将自动获取并填入网页 Cookie（扫盘 / 整理 / 转存必选）。'
     case 'uc':
-      return '请使用手机 UC 浏览器 / UC 网盘 App 扫描二维码，确认后将自动获取并填入网页 Cookie（支持容量查询、目录整理与 302/STRM）。'
+      return channel === 'tv'
+        ? '请使用手机 UC 浏览器 / UC 网盘 App 扫描 TV 二维码，确认后自动填入 TV 刷新令牌（真 302 与 4K 转码必选，绝不覆盖已有网页 Cookie）。'
+        : '请使用手机 UC 浏览器 / UC 网盘 App 扫描二维码，确认后将自动获取并填入网页 Cookie（扫盘 / 整理 / 转存必选）。'
     default:
       return '请使用手机扫描二维码完成登录。'
   }

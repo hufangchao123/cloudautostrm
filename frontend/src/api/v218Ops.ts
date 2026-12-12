@@ -1,20 +1,7 @@
 /**
  * v2.18.0 新增运维与安全 API 封装（T5 一键体检 / T6 调度日历 / T7 播放质量 / T8 凭据健康 / T9 Web Push）
- * 类型锚定 OpenAPI 生成的 @/types/api.gen（T12）。
  */
 import { http } from '@/api/http'
-import type { paths } from '@/types/api.gen'
-
-export type OpenApiSelfcheckRunResponse =
-  paths['/api/selfcheck/run']['post']['responses'][202]['content']['application/json']
-export type OpenApiSchedulerCalendarResponse =
-  paths['/api/system/scheduler-calendar']['get']['responses'][200]['content']['application/json']
-export type OpenApiPlaybackQualitySummaryResponse =
-  paths['/api/playback/quality-summary']['get']['responses'][200]['content']['application/json']
-export type OpenApiCredentialsHealthResponse =
-  paths['/api/credentials/health']['get']['responses'][200]['content']['application/json']
-export type OpenApiPushVapidResponse =
-  paths['/api/push/vapid-public-key']['get']['responses'][200]['content']['application/json']
 
 // ---------------- T5: Selfcheck ----------------
 export interface SelfcheckCheckItem {
@@ -101,6 +88,7 @@ export interface SchedulerCalendarJob {
   name: string
   category: string
   module: string
+  job_tier?: 'light' | 'heavy'
   trigger: string
   func: string
   next_run_time: string | null
@@ -183,8 +171,14 @@ export interface PlaybackQualitySummary {
   works: PlaybackQualityWorkItem[]
 }
 
-export async function fetchPlaybackQualitySummary(hours: string | number = '24') {
-  const { data } = await http.get<PlaybackQualitySummary>('/playback/quality-summary', { params: { hours } })
+export async function fetchPlaybackQualitySummary(
+  hours: string | number = '24',
+  options?: { signal?: AbortSignal },
+) {
+  const { data } = await http.get<PlaybackQualitySummary>('/playback/quality-summary', {
+    params: { hours },
+    signal: options?.signal,
+  })
   return data
 }
 

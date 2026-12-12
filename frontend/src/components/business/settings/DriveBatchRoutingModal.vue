@@ -1,16 +1,23 @@
 <script setup lang="ts">
-import { onBeforeUnmount, reactive, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { computed, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SlidersHorizontal, X } from 'lucide-vue-next'
 import { batchDriveAccountAction } from '@/api/extensions'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
+import type { DriveAccountItem, DriveAccountRole, MasterPlaybackPolicy, OffloadMode } from '@/types/extensions'
 
-const props = defineProps<{
-  open: boolean
-  accountIds: number[]
-}>()
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    accountIds: number[]
+    accounts?: DriveAccountItem[]
+  }>(),
+  { accounts: () => [] },
+)
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -18,6 +25,11 @@ const emit = defineEmits<{
 }>()
 
 const { toast } = useToast()
+const router = useRouter()
+function goStrmOrphanReconcile() {
+  emit('close')
+  router?.push({ path: '/settings', query: { section: 'dl302' } })
+}
 const submitting = ref(false)
 const form = reactive({
   account_group: '',
@@ -28,17 +40,39 @@ const form = reactive({
   dl2_daily_redirect_limit: '' as string | number,
   proxy_url: '',
   clear_proxy: false,
+  apply_role: false,
+  account_role: 'standalone' as DriveAccountRole,
+  master_account_id: '' as string | number,
+  master_playback_policy: 'master_fallback_only' as MasterPlaybackPolicy,
+  offload_mode: 'auto' as OffloadMode,
+  replica_cache_dir: '/_cloudautostrm_play_cache',
+  replica_quota_gb: '' as string | number,
 })
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open) emit('close')
-}
+const masterCandidates = computed(() => {
+  const selectedSet = new Set(props.accountIds)
+  const selectedAccounts = (props.accounts || []).filter((a) => selectedSet.has(a.id))
+  const driveTypes = new Set(selectedAccounts.map((a) => String(a.drive_type || '').toLowerCase()).filter(Boolean))
+  return (props.accounts || []).filter((a) => {
+    if (selectedSet.has(a.id)) return false
+    if (String(a.account_role || 'standalone') !== 'master') return false
+    if (driveTypes.size === 1 && !driveTypes.has(String(a.drive_type || '').toLowerCase())) return false
+    return true
+  })
+})
+
+const hasStandaloneToSubTransition = computed(() => {
+  if (!form.apply_role || form.account_role !== 'sub_player') return false
+  const selectedSet = new Set(props.accountIds)
+  return (props.accounts || []).some(
+    (a) => selectedSet.has(a.id) && String(a.account_role || 'standalone') !== 'sub_player',
+  )
+})
 
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      window.addEventListener('keydown', handleKeydown)
       form.account_group = ''
       form.apply_group = false
       form.priority = ''
@@ -47,13 +81,17 @@ watch(
       form.dl2_daily_redirect_limit = ''
       form.proxy_url = ''
       form.clear_proxy = false
-    } else {
-      window.removeEventListener('keydown', handleKeydown)
+      form.apply_role = false
+      form.account_role = 'standalone'
+      form.master_account_id = ''
+      form.master_playback_policy = 'master_fallback_only'
+      form.offload_mode = 'auto'
+      form.replica_cache_dir = '/_cloudautostrm_play_cache'
+      form.replica_quota_gb = ''
     }
   },
   { immediate: true },
 )
-onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
 
 async function handleSubmit() {
   if (!props.accountIds.length) return
@@ -93,6 +131,27 @@ async function handleSubmit() {
     payload.proxy_url = form.proxy_url.trim()
     hasAny = true
   }
+  if (form.apply_role) {
+    payload.account_role = form.account_role
+    if (form.account_role === 'sub_player') {
+      const mid = Math.round(Number(form.master_account_id))
+      if (!Number.isFinite(mid) || mid <= 0) {
+        toast.error('批量设为播放子号时必须选择一个同网盘主库号')
+        return
+      }
+      payload.master_account_id = mid
+      payload.offload_mode = form.offload_mode
+      if (form.replica_cache_dir.trim()) {
+        payload.replica_cache_dir = form.replica_cache_dir.trim()
+      }
+      if (String(form.replica_quota_gb ?? '').trim() !== '') {
+        payload.replica_quota_gb = Math.max(0, Math.min(1000000, Math.round(Number(form.replica_quota_gb))))
+      }
+    } else if (form.account_role === 'master') {
+      payload.master_playback_policy = form.master_playback_policy
+    }
+    hasAny = true
+  }
   if (!hasAny) {
     toast.error('请至少填写或勾选 1 项要批量修改的配置')
     return
@@ -112,16 +171,13 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-      role="dialog"
-      aria-modal="true"
-      aria-label="批量修改 302 权重、限额与独立代理"
-      @click.self="emit('close')"
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-xl"
+      z-class="z-50"
+      @close="emit('close')"
     >
-      <div class="modal-surface flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
           <div class="flex items-center gap-2.5">
             <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]">
@@ -157,7 +213,7 @@ async function handleSubmit() {
             </label>
             <label class="block space-y-1">
               <span class="font-medium text-[hsl(var(--foreground))]">302 播放权重 (0–100)</span>
-              <Input v-model="form.dl2_weight" type="number" min="0" max="100" placeholder="留空不改（0=备胎）" class="h-9 text-xs" />
+              <Input v-model="form.dl2_weight" type="number" min="0" max="100" placeholder="留空不改（0=备用兜底）" class="h-9 text-xs" />
             </label>
             <label class="block space-y-1">
               <span class="font-medium text-[hsl(var(--foreground))]">单号播放 QPS 上限 (0=不限)</span>
@@ -184,6 +240,70 @@ async function handleSubmit() {
               class="h-9 font-mono text-xs"
             />
           </div>
+
+          <div class="rounded-xl border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.3)] p-3 space-y-2.5">
+            <label class="inline-flex items-center gap-2 font-medium text-[hsl(var(--foreground))] cursor-pointer">
+              <input v-model="form.apply_role" type="checkbox" class="rounded" />
+              批量设置主 / 子号分流角色
+            </label>
+            <div v-if="form.apply_role" class="space-y-2.5">
+              <div class="grid gap-2 sm:grid-cols-3">
+                <select
+                  v-model="form.account_role"
+                  class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                >
+                  <option value="standalone">独立账号</option>
+                  <option value="master">主库号 (Master)</option>
+                  <option value="sub_player">播放子号 (Sub)</option>
+                </select>
+                <select
+                  v-if="form.account_role === 'master'"
+                  v-model="form.master_playback_policy"
+                  class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))] sm:col-span-2"
+                >
+                  <option value="master_fallback_only">子号优先、主号兜底（默认）</option>
+                  <option value="master_storage_only">仅存片、严禁播主号</option>
+                  <option value="master_active">主子并行分流</option>
+                </select>
+                <select
+                  v-if="form.account_role === 'sub_player'"
+                  v-model="form.master_account_id"
+                  class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))] sm:col-span-2"
+                >
+                  <option value="">选择绑定的同网盘主库号...</option>
+                  <option v-for="m in masterCandidates" :key="m.id" :value="String(m.id)">
+                    {{ m.name }}（{{ m.drive_type }} · #{{ m.id }}）
+                  </option>
+                </select>
+              </div>
+              <div v-if="form.account_role === 'sub_player'" class="grid gap-2 sm:grid-cols-3">
+                <select
+                  v-model="form.offload_mode"
+                  class="h-8 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                >
+                  <option value="auto">自动最优</option>
+                  <option value="post_ingest_mirror">入库分批镜像</option>
+                  <option value="jit">按需单文件 JIT</option>
+                  <option value="mirror_only">仅复用副本</option>
+                </select>
+                <Input v-model="form.replica_cache_dir" placeholder="/_cloudautostrm_play_cache" class="h-8 font-mono text-xs" />
+                <Input v-model="form.replica_quota_gb" type="number" min="0" max="1000000" placeholder="配额 GB（0=不限，留空不改）" class="h-8 text-xs" />
+              </div>
+              <div
+                v-if="hasStandaloneToSubTransition"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+              >
+                <span>所选包含既有独立/主库账号，切换为「播放子号」后将停止生成 STRM。应用完成后建议执行一次<strong>孤儿 STRM 对账清理</strong>。</span>
+                <button
+                  type="button"
+                  class="shrink-0 rounded-md border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium hover:bg-amber-500/25 cursor-pointer"
+                  @click="goStrmOrphanReconcile"
+                >
+                  前往孤儿 STRM 对账清理 →
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="modal-footer flex items-center justify-end gap-2 px-5 py-3.5 sm:px-6">
@@ -192,7 +312,5 @@ async function handleSubmit() {
             {{ submitting ? '应用中...' : `应用到 ${accountIds.length} 个账号` }}
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

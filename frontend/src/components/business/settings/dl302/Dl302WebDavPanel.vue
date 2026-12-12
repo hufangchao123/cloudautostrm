@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import {
   CheckCircle2,
   Copy,
@@ -34,7 +36,7 @@ import { useToast } from '@/composables/useToast'
 import { parseServerDate } from '@/lib/datetime'
 import { useDl302Context } from './useDl302State'
 
-const { canWrite } = useDl302Context()
+const { canWrite, registerSubPanelDirty } = useDl302Context()
 const { toast } = useToast()
 const { confirm: confirmDialog } = useConfirmDialog()
 
@@ -90,7 +92,39 @@ async function loadConfig() {
   }
 }
 
-async function handleSaveGlobal() {
+function resetGlobalForm() {
+  const c = configData.value
+  if (!c) return
+  globalForm.enabled = Boolean(c.enabled)
+  globalForm.public_base_url = c.public_base_url || ''
+  globalForm.default_allow_proxy_fallback = Boolean(c.default_allow_proxy_fallback)
+  globalForm.max_auth_failures_per_minute = Number(c.max_auth_failures_per_minute || 12)
+}
+
+const isGlobalFormDirty = computed(() => {
+  const c = configData.value
+  if (!c) return false
+  return (
+    Boolean(globalForm.enabled) !== Boolean(c.enabled) ||
+    globalForm.public_base_url.trim() !== String(c.public_base_url || '').trim() ||
+    Boolean(globalForm.default_allow_proxy_fallback) !== Boolean(c.default_allow_proxy_fallback) ||
+    Number(globalForm.max_auth_failures_per_minute || 12) !== Number(c.max_auth_failures_per_minute || 12)
+  )
+})
+
+const unregisterSubPanelDirty = registerSubPanelDirty({
+  isDirty: () => isGlobalFormDirty.value,
+  discard: resetGlobalForm,
+})
+
+const webdavConnectUrl = computed(() => {
+  const configured = globalForm.public_base_url.trim().replace(/\/+$/, '')
+  if (configured) return `${configured}/dav/`
+  const origin = typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '') : ''
+  return `${origin}/dav/`
+})
+
+async function handleSaveGlobal(options?: { silent?: boolean }): Promise<boolean> {
   savingGlobal.value = true
   try {
     const res = await updateWebDavConfig({
@@ -100,9 +134,14 @@ async function handleSaveGlobal() {
       max_auth_failures_per_minute: Number(globalForm.max_auth_failures_per_minute) || 12,
     })
     configData.value = res
-    toast.success('WebDAV 全局配置已保存')
+    resetGlobalForm()
+    if (!options?.silent) {
+      toast.success('WebDAV 全局配置已保存')
+    }
+    return true
   } catch (err) {
     toast.error(errMsg(err, '保存 WebDAV 配置失败'))
+    return false
   } finally {
     savingGlobal.value = false
   }
@@ -205,6 +244,11 @@ async function handleDeleteAccount(item: WebDavAccountItem) {
 async function handleSelfTest() {
   testing.value = true
   try {
+    if (canWrite.value && isGlobalFormDirty.value) {
+      const saved = await handleSaveGlobal({ silent: true })
+      if (!saved) return
+      toast.info('检测到未保存改动，已自动保存后开始自检')
+    }
     selfTestResult.value = await runWebDavSelfTest()
     if (selfTestResult.value.ok) {
       toast.success('WebDAV 自检全部通过')
@@ -219,16 +263,20 @@ async function handleSelfTest() {
 }
 
 async function copyText(text: string, label: string) {
-  try {
-    await navigator.clipboard.writeText(text)
+  const ok = await copyToClipboard(text)
+  if (ok) {
     toast.success(`已复制${label}`)
-  } catch {
+  } else {
     toast.error('复制失败，请手动选中复制')
   }
 }
 
 onMounted(() => {
   void loadConfig()
+})
+
+onBeforeUnmount(() => {
+  unregisterSubPanelDirty()
 })
 </script>
 
@@ -241,7 +289,10 @@ onMounted(() => {
       :icon="Globe"
     >
       <template #actions>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <Button v-if="canWrite && isGlobalFormDirty" variant="ghost" size="sm" class="h-8 text-xs" @click="resetGlobalForm">
+            放弃改动
+          </Button>
           <Button variant="outline" size="sm" class="h-8 text-xs" :disabled="loading" @click="loadConfig">
             <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
             刷新
@@ -250,7 +301,7 @@ onMounted(() => {
             <Shield class="mr-1 h-3.5 w-3.5" />
             {{ testing ? '自检中...' : '一键客户端自检' }}
           </Button>
-          <Button v-if="canWrite" size="sm" class="h-8 text-xs" :disabled="savingGlobal" @click="handleSaveGlobal">
+          <Button v-if="canWrite" size="sm" class="h-8 text-xs" :disabled="savingGlobal" @click="handleSaveGlobal()">
             <Save class="mr-1 h-3.5 w-3.5" />
             {{ savingGlobal ? '保存中...' : '保存配置' }}
           </Button>
@@ -299,6 +350,18 @@ onMounted(() => {
               :disabled="!canWrite"
             />
           </div>
+        </div>
+
+        <!-- 开启 WebDAV 且子账号为 0 时的引导条 -->
+        <div
+          v-if="globalForm.enabled && !(configData?.accounts?.length)"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <span>WebDAV 已开启，但尚未创建任何只读子账号（客户端需使用子账号账密连接 <code>/dav/</code>）。</span>
+          <Button v-if="canWrite" size="sm" class="h-7 px-2.5 text-xs" @click="openCreateModal">
+            <Plus class="mr-1 h-3.5 w-3.5" />
+            新建首个只读子账号
+          </Button>
         </div>
 
         <!-- 一键自检结果 -->
@@ -374,12 +437,23 @@ onMounted(() => {
             </div>
           </div>
 
-          <div v-if="canWrite" class="flex items-center gap-1.5">
-            <Button variant="outline" size="sm" class="h-8 px-2.5 text-xs" @click="openEditModal(acc)">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-8 px-2.5 text-xs"
+              :title="webdavConnectUrl"
+              @click="copyText(webdavConnectUrl, 'WebDAV 连接地址')"
+            >
+              <Copy class="mr-1 h-3.5 w-3.5" />
+              复制 WebDAV 连接地址
+            </Button>
+            <Button v-if="canWrite" variant="outline" size="sm" class="h-8 px-2.5 text-xs" @click="openEditModal(acc)">
               <Pencil class="mr-1 h-3.5 w-3.5" />
               编辑
             </Button>
             <Button
+              v-if="canWrite"
               variant="outline"
               size="sm"
               class="h-8 px-2.5 text-xs text-rose-600 hover:text-rose-700"
@@ -445,13 +519,14 @@ onMounted(() => {
     </SettingCard>
 
     <!-- 子账号新增/编辑弹窗（Teleport 至 body 避免被页面吸顶栏遮挡） -->
-    <Teleport to="body">
-      <div
-        v-if="modalOpen"
-        class="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
-        @click.self="modalOpen = false"
-      >
-        <div class="modal-surface max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-[24px] sm:rounded-[28px] p-5 space-y-4">
+    <BaseModal
+      :open="Boolean(modalOpen)"
+      hide-header
+      width="max-w-lg"
+      z-class="z-[90]"
+      content-class="overflow-y-auto p-5 space-y-4"
+      @close="modalOpen = false"
+    >
           <div class="flex items-center justify-between gap-2">
             <div class="text-base font-semibold text-[hsl(var(--foreground))]">
               {{ editingId ? '编辑 WebDAV 只读子账号' : '新建 WebDAV 只读子账号' }}
@@ -527,8 +602,6 @@ onMounted(() => {
               {{ savingAccount ? '保存中...' : '保存子账号' }}
             </Button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
   </div>
 </template>

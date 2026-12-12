@@ -106,49 +106,13 @@ class Strategy:
     only_paths: tuple[str, ...] = ()
 
 
-class SyncCancelled(Exception):
-    def __init__(self, message: str = "cancelled"):
-        super().__init__(message)
-        self.message = message
-
-
-class _CancelChecker:
-    def __init__(self, sync_execution_id: int):
-        self.sync_execution_id = int(sync_execution_id)
-        self._cancelled = False
-        self._message: str | None = None
-        self._last_check_ts = 0.0
-
-    @property
-    def message(self) -> str | None:
-        return self._message
-
-    def is_cancelled(self) -> bool:
-        if self._cancelled:
-            return True
-        now_ts = _now_ts()
-        if now_ts - self._last_check_ts < 0.8:
-            return False
-        self._last_check_ts = now_ts
-        with SessionLocal() as rdb:
-            row = (
-                rdb.execute(
-                    select(SyncExecution.cancel_requested_at, SyncExecution.cancel_message).where(SyncExecution.id == self.sync_execution_id)
-                )
-                .first()
-            )
-        if not row:
-            return False
-        cancel_requested_at, cancel_message = row
-        if cancel_requested_at is None:
-            return False
-        self._cancelled = True
-        self._message = str(cancel_message).strip() if cancel_message else None
-        return True
-
-    def raise_if_cancelled(self) -> None:
-        if self.is_cancelled():
-            raise SyncCancelled(self._message or "cancelled")
+from app.services.transfer_pipeline_common import (
+    SyncCancelChecker as _CancelChecker,
+    SyncCancelled,
+    read_with_short_session,
+    write_sync_logs_v2_safe,
+    write_with_short_session,
+)
 
 
 def _now_ts() -> float:
@@ -241,26 +205,15 @@ class SyncExecutor:
 
     @staticmethod
     def _read_with_session(loader):
-        with SessionLocal() as db:
-            return loader(db)
+        return read_with_short_session(loader, session_factory=SessionLocal)
 
     @staticmethod
     def _write_with_session(writer):
-        with SessionLocal() as db:
-            result = writer(db)
-            db.commit()
-            return result
+        return write_with_short_session(writer, attempts=1, session_factory=SessionLocal)
 
     @staticmethod
     def _write_sync_logs_v2_safe(sync_execution_id: int, run_log: str | None) -> None:
-        try:
-            from app.services.execution_logs_v2 import persist_sync_execution_logs_v2
-
-            with SessionLocal() as w:
-                persist_sync_execution_logs_v2(w, sync_execution_id=sync_execution_id, run_log=run_log)
-                w.commit()
-        except Exception as exc:
-            logger.debug("同步日志拆表 v2 写入跳过 sync_execution_id=%s err=%s", sync_execution_id, exc)
+        write_sync_logs_v2_safe(sync_execution_id, run_log, session_factory=SessionLocal)
 
     def _get_openlist_client(self):
         if self._openlist_client is None:
@@ -464,7 +417,7 @@ class SyncExecutor:
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("sync execution created sync_task_id=%s sync_execution_id=%s", int(task.id), int(execution.id))
 
-        cancel_checker = _CancelChecker(int(execution.id))
+        cancel_checker = _CancelChecker(int(execution.id), session_factory=SessionLocal)
         stats: dict[str, Any] = dict(initial_stats)
 
         def persist_execution_state(*, stats_payload: dict[str, Any] | None = None, message: str | None = None) -> None:

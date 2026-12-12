@@ -4,9 +4,11 @@
 定义所有网盘适配器必须实现的接口
 """
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import hashlib
 import logging
+import math
 import random
 import re
 import threading
@@ -54,6 +56,190 @@ def reset_global_rate_limit_slots() -> None:
     account_health_gatekeeper.reset()
 
 
+_DEFAULT_NAIVE_TZ = timezone(timedelta(hours=8))
+_HTML_RISK_PREFIXES = ("<!doctype", "<html", "<head", "<script", "<body", "<?xml")
+
+
+class AdapterProtocolError(RuntimeError):
+    """网盘上游协议异常（HTML 风控页、非 JSON、`data: null` 或缺少核心字段）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "protocol_error",
+        code: int = 1,
+        protocol_drift: bool = False,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = str(reason or "protocol_error")
+        self.code = int(code or 1)
+        self.protocol_drift = bool(protocol_drift)
+        self.status_code = status_code
+
+    def to_error_response(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "code": self.code,
+            "message": str(self),
+            "data": {"list": []},
+        }
+        if self.protocol_drift:
+            out["protocol_drift"] = True
+            out["protocol_drift_reason"] = self.reason
+        return out
+
+
+class PaginationLimitError(AdapterProtocolError):
+    """分页达到上限仍有余量时的 Fail-Closed 异常，绝不返回截断列表。"""
+
+
+def parse_remote_timestamp_ms(
+    raw: Any,
+    *,
+    naive_tz: timezone | None = None,
+) -> int:
+    """API-4: 统一解析远端时间戳/日期字符串为 UTC 毫秒；拒收 <=0，无时区默认按 UTC+8 转 UTC。"""
+    if raw is None or isinstance(raw, bool):
+        return 0
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(raw) or raw <= 0:
+            return 0
+        return int(raw * 1000) if raw < 1_000_000_000_000 else int(raw)
+    text = str(raw).strip()
+    if not text:
+        return 0
+    if text.startswith("-") and text[1:].replace(".", "", 1).isdigit():
+        return 0
+    if text.replace(".", "", 1).isdigit():
+        try:
+            num = float(text)
+        except ValueError as exc:
+            logger.debug("parse_remote_timestamp_ms numeric skip raw=%r: %s", text, exc)
+            return 0
+        if not math.isfinite(num) or num <= 0:
+            return 0
+        return int(num * 1000) if num < 1_000_000_000_000 else int(num)
+    eff_tz = naive_tz or _DEFAULT_NAIVE_TZ
+    iso_norm = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    for candidate in (iso_norm, iso_norm.replace(" ", "T", 1)):
+        try:
+            dt = datetime.fromisoformat(candidate)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=eff_tz)
+            ms = int(dt.astimezone(timezone.utc).timestamp() * 1000)
+            return ms if ms > 0 else 0
+        except ValueError as exc:
+            logger.debug("parse_remote_timestamp_ms iso skip candidate=%r: %s", candidate, exc)
+            continue
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            part = text[:19] if "%H" in fmt else text[:10]
+            dt = datetime.strptime(part, fmt).replace(tzinfo=eff_tz)
+            ms = int(dt.astimezone(timezone.utc).timestamp() * 1000)
+            return ms if ms > 0 else 0
+        except ValueError as exc:
+            logger.debug("parse_remote_timestamp_ms strptime skip fmt=%s raw=%r: %s", fmt, text[:19], exc)
+            continue
+    return 0
+
+
+def parse_remote_timestamp_s(
+    raw: Any,
+    *,
+    naive_tz: timezone | None = None,
+) -> int:
+    """API-4: 统一解析远端时间戳为 UTC 秒（复用 parse_remote_timestamp_ms）。"""
+    ms = parse_remote_timestamp_ms(raw, naive_tz=naive_tz)
+    return ms // 1000 if ms > 0 else 0
+
+
+def _lookup_dotted_key(obj: dict[str, Any], dotted_key: str) -> tuple[bool, Any]:
+    cur: Any = obj
+    for seg in dotted_key.split("."):
+        if not isinstance(cur, dict) or seg not in cur:
+            return False, None
+        cur = cur[seg]
+    return True, cur
+
+
+def safe_json_dict(
+    resp: Any,
+    *,
+    required_keys: Sequence[str] = (),
+    context: str = "",
+) -> dict[str, Any]:
+    """API-4: 统一 JSON 字典解析与结构护栏（拦 HTML 风控页、data: null、缺核心键，禁伪造 code=0）。"""
+    label = f"[{context}] " if context else ""
+    status_code = getattr(resp, "status_code", None)
+    if isinstance(resp, dict):
+        data = resp
+    else:
+        headers = getattr(resp, "headers", None) or {}
+        ctype = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
+        raw_text = ""
+        try:
+            raw_text = str(getattr(resp, "text", "") or "")
+        except Exception as exc:
+            logger.debug("%sread response.text skipped: %s", label, exc)
+        stripped = raw_text.lstrip("\ufeff \t\r\n")
+        stripped_lower = stripped.lower()
+        if (stripped_lower and stripped_lower.startswith(_HTML_RISK_PREFIXES)) or (
+            "text/html" in ctype and not stripped.startswith("{")
+        ):
+            raise AdapterProtocolError(
+                f"{label}上游返回 HTML/XML 非 JSON 响应（可能触发风控或会话失效，HTTP {status_code or 0}）",
+                reason="html_risk_page",
+                code=int(status_code or 502),
+                protocol_drift=False,
+                status_code=status_code,
+            )
+        try:
+            if raw_text.startswith("\ufeff"):
+                import json as _json
+
+                data = _json.loads(stripped)
+            else:
+                data = resp.json()
+        except Exception as exc:
+            snippet = raw_text[:200].replace("\r", " ").replace("\n", " ") or "(empty)"
+            raise AdapterProtocolError(
+                f"{label}响应 JSON 解析失败 (HTTP {status_code or 0}): {snippet}",
+                reason="invalid_json",
+                code=int(status_code or 500),
+                protocol_drift=False,
+                status_code=status_code,
+            ) from exc
+
+    if not isinstance(data, dict):
+        raise AdapterProtocolError(
+            f"{label}响应顶层结构异常，期望 dict 实际为 {type(data).__name__}",
+            reason="non_dict_json",
+            code=1,
+            protocol_drift=True,
+            status_code=status_code,
+        )
+    for req_key in required_keys:
+        found, val = _lookup_dotted_key(data, str(req_key))
+        if not found:
+            raise AdapterProtocolError(
+                f"{label}protocol_drift: 响应缺少核心字段 {req_key}",
+                reason=f"missing_key:{req_key}",
+                code=1,
+                protocol_drift=True,
+                status_code=status_code,
+            )
+        if val is None:
+            raise AdapterProtocolError(
+                f"{label}protocol_drift: 响应核心字段 {req_key} 为 null",
+                reason=f"null_key:{req_key}",
+                code=1,
+                protocol_drift=True,
+                status_code=status_code,
+            )
+    return data
+
+
 class BaseCloudDriveAdapter(ABC):
     """云盘适配器抽象基类"""
 
@@ -72,6 +258,8 @@ class BaseCloudDriveAdapter(ABC):
     # delete_semantics: "recycle" | "permanent" | "unknown"
     delete_semantics: str = "unknown"
     supports_recycle: bool = False
+    # v3.1.0: 临时加密分享创建与撤链能力位（子类按真实支持度覆盖；阿里云盘保持 False）
+    supports_create_share: bool = False
     default_config: dict[str, Any] = {"cookie": ""}
     config_fields: list[dict[str, Any]] = [
         {
@@ -105,6 +293,11 @@ class BaseCloudDriveAdapter(ABC):
             str(self.DRIVE_TYPE or "").strip().lower(),
             _FALLBACK_DRIVE_RATE_LIMIT,
         )
+        ov_interval_ms = self.get_protocol_override("min_interval_ms")
+        if isinstance(ov_interval_ms, int) and ov_interval_ms >= 50:
+            ov_sec = ov_interval_ms / 1000.0
+            min_iv = max(min_iv, ov_sec)
+            max_iv = max(max_iv, min_iv)
         self._rate_limit_min_interval = min_iv
         self._rate_limit_max_interval = max_iv
         cookie_text = str(self.cookie or "").strip()
@@ -119,6 +312,8 @@ class BaseCloudDriveAdapter(ABC):
             self._rate_limit_lock = threading.Lock()
             self._global_last_request_box = [0.0]
         self._last_request_at = self._global_last_request_box[0]
+        self._cookie_persist_lock = threading.Lock()
+        self._last_cookie_persist_mono: float | None = None
 
         self.savepath_fid: Dict[str, str] = {"/": "0"}
 
@@ -152,19 +347,424 @@ class BaseCloudDriveAdapter(ABC):
         self._last_request_at = now
         self._global_last_request_box[0] = now
 
-    def _apply_proxy_to_session(self, sess_obj: Any, *, pool_connections: int = 16, pool_maxsize: int = 32) -> None:
+    def _apply_proxy_to_session(self, sess_obj: Any, *, pool_connections: int = 16, pool_maxsize: int = 32) -> Any:
         """M-09: 统一为适配器持久 Session 装配连接池与单账号独立代理（如已配置）。"""
         if sess_obj is None or not hasattr(sess_obj, "mount"):
-            return
-        from app.core.net_safety import normalize_account_proxy_url
+            return sess_obj
         from app.extensions.runtime.drive_op import configure_session_pool
 
         configure_session_pool(sess_obj, pool_connections=pool_connections, pool_maxsize=pool_maxsize)
-        raw_proxy = str((self.config or {}).get("proxy_url") or "").strip()
-        norm_proxy = normalize_account_proxy_url(raw_proxy) if raw_proxy else ""
-        if norm_proxy:
+        proxies = self._build_proxy_dict()
+        if proxies:
             sess_obj.trust_env = False
-            sess_obj.proxies = {"http": norm_proxy, "https": norm_proxy}
+            sess_obj.proxies = proxies
+        return sess_obj
+
+    def get_protocol_override(self, field: str, default: Any = None) -> Any:
+        """API-5: 读取当前网盘生效的非敏感协议参数热覆写（运行态缓存，零 DB 锁）。"""
+        from app.services.lsdir_engine.profiles import get_drive_protocol_override
+
+        ov = get_drive_protocol_override(getattr(self, "DRIVE_TYPE", ""))
+        val = ov.get(field)
+        return default if val is None else val
+
+    def get_effective_user_agent(self, default: str) -> str:
+        val = self.get_protocol_override("user_agent")
+        return str(val).strip() if isinstance(val, str) and val.strip() else default
+
+    def get_effective_base_url(self, default: str) -> str:
+        val = self.get_protocol_override("base_url")
+        return str(val).strip().rstrip("/") if isinstance(val, str) and val.strip() else str(default or "").rstrip("/")
+
+    def get_effective_page_size(self, default: int, *, min_size: int = 1, max_size: int = 5000) -> int:
+        val = self.get_protocol_override("page_size")
+        if isinstance(val, int) and not isinstance(val, bool):
+            return max(min_size, min(max_size, val))
+        return max(min_size, min(max_size, int(default)))
+
+    def _get_account_proxy_url(self) -> str:
+        from app.core.net_safety import normalize_account_proxy_url
+
+        raw_proxy = str((getattr(self, "config", None) or {}).get("proxy_url") or "").strip()
+        return normalize_account_proxy_url(raw_proxy) if raw_proxy else ""
+
+    @classmethod
+    def build_proxy_dict_from_url(cls, proxy_url: str | None) -> dict[str, str] | None:
+        from app.core.net_safety import normalize_account_proxy_url
+
+        raw = str(proxy_url or "").strip()
+        norm = normalize_account_proxy_url(raw) if raw else ""
+        return {"http": norm, "https": norm} if norm else None
+
+    def _build_proxy_dict(self, proxy_url: str | None = None) -> dict[str, str] | None:
+        if proxy_url is not None:
+            return self.build_proxy_dict_from_url(proxy_url)
+        norm = self._get_account_proxy_url()
+        return {"http": norm, "https": norm} if norm else None
+
+    @classmethod
+    def create_proxy_session(cls, proxy_url: str | None = None) -> Any:
+        import requests
+
+        sess = requests.Session()
+        proxies = cls.build_proxy_dict_from_url(proxy_url)
+        if proxies:
+            sess.trust_env = False
+            sess.proxies = proxies
+        return sess
+
+    @classmethod
+    def request_with_proxy(
+        cls,
+        method: str,
+        url: str,
+        *,
+        proxy_url: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """API-4: 供无实例扫码登录等类方法统一发起可选代理请求，杜绝裸 requests 漏配代理。"""
+        import requests
+
+        proxies = cls.build_proxy_dict_from_url(proxy_url)
+        with requests.Session() as sess:
+            if proxies:
+                sess.trust_env = False
+                sess.proxies = proxies
+            return sess.request(method, url, **kwargs)
+
+    def _capture_rotating_cookies(
+        self,
+        response: Any,
+        *,
+        cookie_keys: Sequence[str] = ("__puus", "__pus"),
+        min_persist_interval_sec: float = 60.0,
+    ) -> bool:
+        """WP-2: 捕获响应 Set-Cookie 中轮转的新 __puus/__pus，仅值真实变化且节流 >=60s 才落库。"""
+        if response is None:
+            return False
+        target_keys = {str(k).strip() for k in cookie_keys if str(k).strip()}
+        if not target_keys:
+            return False
+        incoming: dict[str, str] = {}
+        resp_cookies = getattr(response, "cookies", None)
+        if resp_cookies is not None:
+            try:
+                if isinstance(resp_cookies, dict):
+                    for k, v in resp_cookies.items():
+                        if k in target_keys and v:
+                            incoming[str(k)] = str(v).strip()
+                else:
+                    for c in resp_cookies:
+                        cname = str(getattr(c, "name", "") or "").strip()
+                        cval = str(getattr(c, "value", "") or "").strip()
+                        if cname in target_keys and cval:
+                            incoming[cname] = cval
+            except Exception as exc:
+                logger.debug("[%s] read response.cookies skipped: %s", self.DRIVE_TYPE, exc)
+        headers = getattr(response, "headers", None) or {}
+        raw_set_cookies: list[str] = []
+        raw_obj = getattr(response, "raw", None)
+        raw_headers = getattr(raw_obj, "headers", None) if raw_obj is not None else None
+        if raw_headers is not None and hasattr(raw_headers, "getlist"):
+            try:
+                raw_set_cookies.extend(str(x) for x in raw_headers.getlist("Set-Cookie") if x)
+            except Exception as exc:
+                logger.debug("[%s] getlist Set-Cookie skipped: %s", self.DRIVE_TYPE, exc)
+        if not raw_set_cookies:
+            sc = headers.get("Set-Cookie") or headers.get("set-cookie") or ""
+            if isinstance(sc, (list, tuple)):
+                raw_set_cookies.extend(str(x) for x in sc if x)
+            elif sc:
+                raw_set_cookies.append(str(sc))
+        for header_val in raw_set_cookies:
+            for key in target_keys:
+                m = re.search(rf"(?:^|,\s*|\s){re.escape(key)}=([^;\s,]+)", header_val)
+                if m:
+                    val = m.group(1).strip()
+                    if val and val.lower() not in ("deleted", "none", "null"):
+                        incoming[key] = val
+        if not incoming:
+            return False
+
+        lock = getattr(self, "_cookie_persist_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._cookie_persist_lock = lock
+        with lock:
+            current_cookie = str(getattr(self, "cookie", "") or "").strip()
+            ordered_keys: list[str] = []
+            merged: dict[str, str] = {}
+            for chunk in current_cookie.split(";"):
+                chunk = chunk.strip()
+                if not chunk or "=" not in chunk:
+                    continue
+                k, v = chunk.split("=", 1)
+                k = k.strip()
+                if k:
+                    if k not in merged:
+                        ordered_keys.append(k)
+                    merged[k] = v.strip()
+            changed = False
+            for k, new_v in incoming.items():
+                if merged.get(k) != new_v:
+                    if k not in merged:
+                        ordered_keys.append(k)
+                    merged[k] = new_v
+                    changed = True
+            if not changed:
+                return False
+            updated_cookie = "; ".join(f"{k}={merged[k]}" for k in ordered_keys if merged.get(k))
+            self.cookie = updated_cookie
+            if isinstance(getattr(self, "config", None), dict):
+                self.config["cookie"] = updated_cookie
+            if isinstance(getattr(self, "_cookies_dict", None), dict):
+                self._cookies_dict.update(incoming)
+            now = time.monotonic()
+            last_mono = getattr(self, "_last_cookie_persist_mono", None)
+            if last_mono is not None and (now - last_mono) < float(min_persist_interval_sec):
+                return False
+            self._last_cookie_persist_mono = now
+
+        acc_name = str(getattr(self, "account_name", "") or getattr(self, "_account_name", "") or "").strip() or None
+        try:
+            from app.extensions.runtime.adapter_credential_store import persist_adapter_runtime_config
+
+            return bool(persist_adapter_runtime_config(self.DRIVE_TYPE, acc_name, self.export_runtime_config()))
+        except Exception as exc:
+            logger.debug("[%s] rotating cookie persist skipped: %s", self.DRIVE_TYPE, exc)
+            return False
+
+    def _request_with_account_proxy(
+        self,
+        method: str,
+        url: str,
+        *,
+        session: Any = None,
+        proxy_url: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """API-4: 统一继承账号 proxy_url 的 HTTP 请求原语，消除临时请求绕过代理宿主机 IP 泄露。"""
+        import requests
+
+        proxies = self._build_proxy_dict(proxy_url)
+        if session is not None:
+            if proxies and not getattr(session, "proxies", None):
+                kwargs.setdefault("proxies", proxies)
+            return session.request(method, url, **kwargs)
+        with requests.Session() as sess:
+            if proxies:
+                sess.trust_env = False
+                sess.proxies = proxies
+            return sess.request(method, url, **kwargs)
+
+    def _safe_json_dict(
+        self,
+        resp: Any,
+        *,
+        required_keys: Sequence[str] = (),
+        context: str = "",
+    ) -> dict[str, Any]:
+        return safe_json_dict(
+            resp,
+            required_keys=required_keys,
+            context=context or str(getattr(self, "DRIVE_TYPE", "") or ""),
+        )
+
+    @staticmethod
+    def parse_remote_timestamp_ms(raw: Any, *, naive_tz: timezone | None = None) -> int:
+        return parse_remote_timestamp_ms(raw, naive_tz=naive_tz)
+
+    @staticmethod
+    def parse_remote_timestamp_s(raw: Any, *, naive_tz: timezone | None = None) -> int:
+        return parse_remote_timestamp_s(raw, naive_tz=naive_tz)
+
+    @staticmethod
+    def _collect_page_rows(
+        raw_items: Sequence[Any],
+        *,
+        convert_item: Callable[[Any], Optional[dict[str, Any]]],
+        fid_getter: Callable[[dict[str, Any]], str],
+        seen_fids: set[str],
+        merged: list[dict[str, Any]],
+        max_items: int,
+    ) -> tuple[int, int]:
+        added_in_page = 0
+        filtered_in_page = 0
+        for item in raw_items:
+            row = convert_item(item)
+            if row is None:
+                filtered_in_page += 1
+                continue
+            fid_key = str(fid_getter(row) or "")
+            if fid_key and fid_key in seen_fids:
+                continue
+            if fid_key:
+                seen_fids.add(fid_key)
+            merged.append(row)
+            added_in_page += 1
+            if max_items > 0 and len(merged) >= max_items:
+                break
+        return added_in_page, filtered_in_page
+
+    def _paginate_by_page(
+        self,
+        fetch_page: Callable[[int, int], tuple[list[Any], Optional[int], Optional[bool]]],
+        *,
+        convert_item: Callable[[Any], Optional[dict[str, Any]]],
+        fid_getter: Callable[[dict[str, Any]], str] = lambda row: str(row.get("fid") or ""),
+        page_size: int = 100,
+        start_page: int = 1,
+        max_pages: int = 500,
+        max_items: int = 0,
+        drive_label: str = "",
+        on_after_page: Optional[Callable[[], None]] = None,
+    ) -> list[dict[str, Any]]:
+        """API-4: 页码派通用分页器（内置 seen_fids / added_in_page==0 / 满页 Fail-Closed）。"""
+        merged: list[dict[str, Any]] = []
+        seen_fids: set[str] = set()
+        eff_max_pages = max(1, int(max_pages))
+        eff_size = max(1, int(page_size))
+        label = drive_label or str(getattr(self, "DRIVE_NAME", "") or getattr(self, "DRIVE_TYPE", ""))
+        for idx in range(eff_max_pages):
+            page = start_page + idx
+            raw_items, total_hint, has_more = fetch_page(page, eff_size)
+            if not raw_items:
+                break
+            added, filtered = self._collect_page_rows(
+                raw_items,
+                convert_item=convert_item,
+                fid_getter=fid_getter,
+                seen_fids=seen_fids,
+                merged=merged,
+                max_items=max_items,
+            )
+            if max_items > 0 and len(merged) >= max_items:
+                return merged[:max_items]
+            if added == 0 and filtered == 0:
+                break
+            if has_more is False:
+                break
+            if total_hint is not None and total_hint > 0 and len(merged) >= total_hint:
+                break
+            if has_more is None and (total_hint is None or total_hint <= 0) and len(raw_items) < eff_size:
+                break
+            if idx + 1 >= eff_max_pages:
+                raise PaginationLimitError(
+                    f"{label}目录分页达到上限({eff_max_pages}页)仍有余量，拒绝返回截断列表",
+                    reason="pagination_limit_exceeded",
+                    code=1,
+                )
+            if on_after_page is not None:
+                on_after_page()
+        return merged[:max_items] if max_items > 0 else merged
+
+    def _paginate_by_offset(
+        self,
+        fetch_page: Callable[[int, int], tuple[list[Any], Optional[int], Optional[bool]]],
+        *,
+        convert_item: Callable[[Any], Optional[dict[str, Any]]],
+        fid_getter: Callable[[dict[str, Any]], str] = lambda row: str(row.get("fid") or ""),
+        limit: int = 1000,
+        start_offset: int = 0,
+        max_pages: int = 500,
+        max_items: int = 0,
+        drive_label: str = "",
+    ) -> list[dict[str, Any]]:
+        """API-4: offset 派通用分页器（内置 seen_fids / added_in_page==0 / 满页 Fail-Closed）。"""
+        merged: list[dict[str, Any]] = []
+        seen_fids: set[str] = set()
+        offset = max(0, int(start_offset))
+        eff_limit = max(1, int(limit))
+        eff_max_pages = max(1, int(max_pages))
+        label = drive_label or str(getattr(self, "DRIVE_NAME", "") or getattr(self, "DRIVE_TYPE", ""))
+        for idx in range(eff_max_pages):
+            raw_items, total_hint, has_more = fetch_page(offset, eff_limit)
+            if not raw_items:
+                break
+            added, filtered = self._collect_page_rows(
+                raw_items,
+                convert_item=convert_item,
+                fid_getter=fid_getter,
+                seen_fids=seen_fids,
+                merged=merged,
+                max_items=max_items,
+            )
+            if max_items > 0 and len(merged) >= max_items:
+                return merged[:max_items]
+            if added == 0 and filtered == 0:
+                break
+            offset += len(raw_items)
+            if has_more is False:
+                break
+            if total_hint is not None and total_hint > 0 and len(merged) >= total_hint:
+                break
+            if has_more is None and len(raw_items) < eff_limit and (total_hint is None or total_hint <= 0 or offset >= total_hint):
+                break
+            if idx + 1 >= eff_max_pages:
+                raise PaginationLimitError(
+                    f"{label}目录分页达到上限({eff_max_pages}页)仍有余量，拒绝返回截断列表",
+                    reason="pagination_limit_exceeded",
+                    code=1,
+                )
+        return merged[:max_items] if max_items > 0 else merged
+
+    def _paginate_by_cursor(
+        self,
+        fetch_page: Callable[[str, int], tuple[list[Any], Optional[str], Optional[int], Optional[bool]]],
+        *,
+        convert_item: Callable[[Any], Optional[dict[str, Any]]],
+        fid_getter: Callable[[dict[str, Any]], str] = lambda row: str(row.get("fid") or ""),
+        initial_cursor: str = "",
+        end_cursors: Sequence[str] = ("", "-1"),
+        allow_repeat_cursor: bool = False,
+        max_pages: int = 1000,
+        max_items: int = 0,
+        drive_label: str = "",
+    ) -> list[dict[str, Any]]:
+        """API-4: 游标派通用分页器（内置 seen_fids / seen_cursors / added_in_page==0 / 满页 Fail-Closed）。"""
+        merged: list[dict[str, Any]] = []
+        seen_fids: set[str] = set()
+        seen_cursors: set[str] = set()
+        end_set = set(str(c) for c in end_cursors)
+        cursor = str(initial_cursor)
+        eff_max_pages = max(1, int(max_pages))
+        label = drive_label or str(getattr(self, "DRIVE_NAME", "") or getattr(self, "DRIVE_TYPE", ""))
+        for page_idx in range(1, eff_max_pages + 1):
+            if cursor and not allow_repeat_cursor:
+                seen_cursors.add(cursor)
+            raw_items, next_cursor, total_hint, has_more = fetch_page(cursor, page_idx)
+            if not raw_items:
+                break
+            added, filtered = self._collect_page_rows(
+                raw_items,
+                convert_item=convert_item,
+                fid_getter=fid_getter,
+                seen_fids=seen_fids,
+                merged=merged,
+                max_items=max_items,
+            )
+            if max_items > 0 and len(merged) >= max_items:
+                return merged[:max_items]
+            if added == 0 and filtered == 0:
+                break
+            if has_more is False:
+                break
+            next_str = "" if next_cursor is None else str(next_cursor).strip()
+            if next_str in end_set:
+                if next_str == "-1" or has_more is not True:
+                    break
+            if not next_str and total_hint is not None and total_hint > 0 and len(merged) >= total_hint:
+                break
+            if next_str and not allow_repeat_cursor and next_str in seen_cursors:
+                break
+            if page_idx >= eff_max_pages:
+                raise PaginationLimitError(
+                    f"{label}目录分页达到上限({eff_max_pages}页)仍有余量，拒绝返回截断列表",
+                    reason="pagination_limit_exceeded",
+                    code=500,
+                )
+            cursor = next_str
+        return merged[:max_items] if max_items > 0 else merged
 
     def _request_with_retry(
         self,
@@ -325,6 +925,13 @@ class BaseCloudDriveAdapter(ABC):
         "dl2_max_qps",
         "dl2_daily_redirect_limit",
         "account_group",
+        "account_role",
+        "master_account_id",
+        "master_playback_policy",
+        "offload_mode",
+        "replica_cache_dir",
+        "replica_quota_gb",
+        "storage_space",
         "recycle_password",
         "default_transfer_dir",
         "default_library_root",
@@ -861,3 +1468,17 @@ class BaseCloudDriveAdapter(ABC):
                 return best_aligned
             return ["" for _ in ordered_names]
         return []
+
+    def create_share(
+        self,
+        fids: List[str],
+        *,
+        expire_days: int = 1,
+        password: str = "",
+    ) -> Dict[str, Any]:
+        """创建短效加密临时分享（供多账号子号 JIT / 分批镜像转存，子类按需实现）。"""
+        raise NotImplementedError(f"{self.DRIVE_TYPE} 不支持创建临时分享")
+
+    def delete_share(self, share_id: str) -> Dict[str, Any]:
+        """撤销已创建的临时分享（子类按需实现）。"""
+        raise NotImplementedError(f"{self.DRIVE_TYPE} 不支持撤销临时分享")

@@ -3,18 +3,17 @@
  * 302 播放遥测看板（KPI + 趋势图 + 热点榜 + 明细）。
  * 原挂在「订阅与播放」页，现收敛到「播放与 302 → 播放统计」Tab，订阅中心只保留订阅类能力。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { BarChart3, Flame, RefreshCw } from 'lucide-vue-next'
 
+import { http } from '@/api/http'
 import {
-  fetchPlaybackRecords,
-  fetchPlaybackStats,
   purgePlaybackRecords,
-  triggerPlaybackLogIngest,
   type PlaybackRecord,
   type PlaybackStats,
 } from '@/api/extensionsHub'
 import { Button } from '@/components/ui/button'
+import { Skeleton } from '@/components/ui/skeleton'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
@@ -48,43 +47,101 @@ const hotMaxPlays = computed(() => Math.max(1, ...hotItems.value.map((h) => h.pl
 const clientEntries = computed(() => Object.entries(playbackStats.value?.by_client || {}))
 const driveEntries = computed(() => Object.entries(playbackStats.value?.by_drive || {}))
 
-async function load() {
+let reqSeq = 0
+let activeAbort: AbortController | null = null
+
+function abortInFlight() {
+  if (activeAbort) {
+    activeAbort.abort()
+    activeAbort = null
+  }
+}
+
+function isCanceledError(error: unknown): boolean {
+  const err = error as any
+  return Boolean(err?.code === 'ERR_CANCELED' || err?.name === 'AbortError' || err?.name === 'CanceledError')
+}
+
+async function loadAll() {
+  abortInFlight()
+  const seq = ++reqSeq
+  const controller = new AbortController()
+  activeAbort = controller
   loading.value = true
   try {
-    const [rec, st] = await Promise.all([
-      fetchPlaybackRecords({ page: playbackPage.value, pageSize: playbackPageSize.value }),
-      fetchPlaybackStats(playbackWindowHours.value, 10),
+    const [recRes, statsRes] = await Promise.all([
+      http.get<{ total: number; page: number; page_size: number; items: PlaybackRecord[] }>('/playback/records', {
+        params: { only_errors: false, page: playbackPage.value, page_size: playbackPageSize.value },
+        signal: controller.signal,
+      }),
+      http.get<PlaybackStats>('/playback/stats', {
+        params: { hours: playbackWindowHours.value, top_n: 10 },
+        signal: controller.signal,
+      }),
     ])
-    playbackRecords.value = rec.items
-    playbackTotal.value = rec.total
-    playbackStats.value = st
+    if (seq !== reqSeq || controller.signal.aborted) return
+    playbackRecords.value = recRes.data.items
+    playbackTotal.value = recRes.data.total
+    playbackStats.value = statsRes.data
   } catch (error) {
+    if (seq !== reqSeq || controller.signal.aborted || isCanceledError(error)) return
     toast.error(extractErrorMessage(error, '加载播放遥测失败'))
   } finally {
-    loading.value = false
+    if (activeAbort === controller) activeAbort = null
+    if (seq === reqSeq) loading.value = false
   }
+}
+
+async function loadRecordsOnly() {
+  abortInFlight()
+  const seq = ++reqSeq
+  const controller = new AbortController()
+  activeAbort = controller
+  loading.value = true
+  try {
+    const recRes = await http.get<{ total: number; page: number; page_size: number; items: PlaybackRecord[] }>('/playback/records', {
+      params: { only_errors: false, page: playbackPage.value, page_size: playbackPageSize.value },
+      signal: controller.signal,
+    })
+    if (seq !== reqSeq || controller.signal.aborted) return
+    playbackRecords.value = recRes.data.items
+    playbackTotal.value = recRes.data.total
+  } catch (error) {
+    if (seq !== reqSeq || controller.signal.aborted || isCanceledError(error)) return
+    toast.error(extractErrorMessage(error, '加载播放记录失败'))
+  } finally {
+    if (activeAbort === controller) activeAbort = null
+    if (seq === reqSeq) loading.value = false
+  }
+}
+
+function formatPlaybackLatency(r: PlaybackRecord): string {
+  const mode = String(r.proxy_mode || '').toLowerCase()
+  const totalMs = Math.max(0, Number(r.total_ms || 0))
+  if (mode.includes('proxy')) {
+    const rawStream = Number(r.stream_ms ?? 0)
+    const rawTtfb =
+      typeof r.ttfb_ms === 'number' && Number.isFinite(r.ttfb_ms)
+        ? Math.max(0, Math.round(r.ttfb_ms))
+        : rawStream > 0
+          ? Math.max(0, totalMs - Math.round(rawStream))
+          : Math.max(0, Number(r.resolve_ms || 0) + Number(r.link_ms || 0))
+    const streamMs = rawStream > 0 ? rawStream : Math.max(0, totalMs - rawTtfb)
+    return `首包 ${rawTtfb} ms · 传流 ${(streamMs / 1000).toFixed(1)}s`
+  }
+  return `${totalMs} ms`
 }
 
 function changePlaybackWindow(hours: number) {
   playbackWindowHours.value = hours
   playbackPage.value = 1
-  void load()
+  void loadAll()
 }
 
 function goPlaybackPage(nextPage: number) {
   const maxPage = Math.max(1, Math.ceil(playbackTotal.value / playbackPageSize.value))
   playbackPage.value = Math.max(1, Math.min(maxPage, nextPage))
-  void load()
-}
-
-async function handleIngestPlaybackLogs() {
-  try {
-    const res = await triggerPlaybackLogIngest()
-    toast.success(`采集完成：新增 ${res.ingested} 条播放记录`)
-    await load()
-  } catch (e) {
-    toast.error(extractErrorMessage(e, '采集 302 日志失败'))
-  }
+  void loadRecordsOnly()
 }
 
 async function handlePurgePlaybackRecords() {
@@ -99,21 +156,26 @@ async function handlePurgePlaybackRecords() {
     const res = await purgePlaybackRecords(30)
     toast.success(`已清理 ${res.deleted} 条历史播放记录`)
     playbackPage.value = 1
-    await load()
+    await loadAll()
   } catch (error) {
     toast.error(extractErrorMessage(error, '清理失败'))
   }
 }
 
-onMounted(load)
+onMounted(loadAll)
+
+onBeforeUnmount(() => {
+  reqSeq += 1
+  abortInFlight()
+})
 </script>
 
 <template>
   <div class="space-y-4">
     <p class="text-xs text-[hsl(var(--muted-foreground))]">
-      汇总指定时间窗内通过本站 302 直链/反代播放的总次数、趋势与热门影片；点击「采集 302 日志」可立即补采最新播放记录，详细首帧延迟请切至「播放质量」。
+      汇总指定时间窗内通过本站 302 直链/反代播放的总次数、趋势与热门影片；数据由 Go 播放引擎实时自动记录，详细首包起播耗时请切至「播放质量」。
     </p>
-    <!-- 工具条：时间窗口 + 采集 / 清理 / 刷新 -->
+    <!-- 工具条：时间窗口 + 清理 / 刷新 -->
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="inline-flex rounded-full border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--card)/0.7)] p-0.5 text-xs">
         <button
@@ -128,20 +190,20 @@ onMounted(load)
         </button>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Button v-if="canWrite" variant="outline" size="sm" :disabled="loading" @click="handleIngestPlaybackLogs">
-          采集 302 日志
-        </Button>
         <Button v-if="canWrite" variant="outline" size="sm" :disabled="loading" @click="handlePurgePlaybackRecords">
           清理 30 天前
         </Button>
-        <Button variant="outline" size="sm" :disabled="loading" @click="load">
+        <Button variant="outline" size="sm" :disabled="loading" @click="loadAll">
           <RefreshCw class="mr-1.5 h-4 w-4" :class="loading ? 'animate-spin' : ''" />
           刷新
         </Button>
       </div>
     </div>
 
-    <div v-if="playbackStats" class="grid grid-cols-2 gap-2 sm:grid-cols-5">
+    <div v-if="loading && !playbackStats" class="grid grid-cols-2 gap-2 sm:grid-cols-5">
+      <Skeleton v-for="i in 5" :key="i" class="h-16 rounded-lg" />
+    </div>
+    <div v-else-if="playbackStats" class="grid grid-cols-2 gap-2 sm:grid-cols-5">
       <div class="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2">
         <div class="text-[11px] text-[hsl(var(--muted-foreground))]">窗口播放次数</div>
         <div class="mt-0.5 text-base font-semibold">{{ playbackStats.total }}</div>
@@ -260,7 +322,12 @@ onMounted(load)
     </div>
 
     <div class="overflow-x-auto overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-      <div v-if="!playbackRecords.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无 302 播放记录</div>
+      <div v-if="loading && !playbackRecords.length" class="space-y-2 p-4">
+        <Skeleton class="h-6 w-full" />
+        <Skeleton class="h-6 w-full" />
+        <Skeleton class="h-6 w-3/4" />
+      </div>
+      <div v-else-if="!playbackRecords.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">暂无 302 播放记录</div>
       <table v-else class="mp-table w-full text-xs">
         <thead class="bg-[hsl(var(--muted))]/60 text-left text-[hsl(var(--muted-foreground))]">
           <tr>
@@ -268,7 +335,7 @@ onMounted(load)
             <th class="px-3 py-2">路由 / 影片</th>
             <th class="px-3 py-2">模式 / 网盘</th>
             <th class="px-3 py-2">命中</th>
-            <th class="px-3 py-2">总耗时</th>
+            <th class="px-3 py-2">起播 / 传流耗时</th>
             <th class="px-3 py-2">状态 / 错误</th>
           </tr>
         </thead>
@@ -278,7 +345,7 @@ onMounted(load)
             <td class="max-w-[260px] truncate px-3 py-2 font-mono">{{ r.media_title || r.file_path || r.route }}</td>
             <td class="px-3 py-2">{{ r.proxy_mode }} / {{ r.seed_source_drive || '—' }}</td>
             <td class="px-3 py-2"><span class="pill" :class="r.cache_hit ? 'pill--success' : 'pill--muted'">{{ r.cache_hit ? 'HIT' : 'MISS' }}</span></td>
-            <td class="px-3 py-2">{{ r.total_ms }} ms</td>
+            <td class="px-3 py-2 font-mono text-[11px] whitespace-nowrap">{{ formatPlaybackLatency(r) }}</td>
             <td class="px-3 py-2">{{ r.error_stage ? `${r.error_stage}: ${r.error_reason || ''}` : r.status_code }}</td>
           </tr>
         </tbody>

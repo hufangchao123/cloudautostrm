@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, reactive, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { reactive, ref, watch } from 'vue'
 import { AlertTriangle, Filter, FolderOpen, Loader2, Save, ShieldAlert, X } from 'lucide-vue-next'
 import { fetchOfflineTasks, type OfflineCapableAccount } from '@/api/opsCenter'
 import {
@@ -154,42 +155,28 @@ async function handleRun(dryRun: boolean) {
   }
 }
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open && !dirPicker.open) {
-    emit('close')
-  }
-}
-
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      window.addEventListener('keydown', handleKeydown)
       void loadConfig()
     } else {
-      window.removeEventListener('keydown', handleKeydown)
       confirmCleanArmed.value = false
     }
   },
   { immediate: true },
 )
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown)
-})
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-      role="dialog"
-      aria-modal="true"
-      aria-label="115 离线广告文件智能过滤"
-      @click.self="emit('close')"
-    >
-      <div class="modal-surface flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+  <BaseModal
+    :open="open"
+    hide-header
+    width="max-w-2xl"
+    z-class="z-50"
+    aria-label="115 离线广告文件智能过滤"
+    @close="emit('close')"
+  >
         <!-- 顶栏 -->
         <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
           <div class="flex min-w-0 items-center gap-3">
@@ -371,8 +358,7 @@ onBeforeUnmount(() => {
             {{ saving ? '保存中...' : '保存过滤规则' }}
           </Button>
         </div>
-      </div>
-    </div>
+  </BaseModal>
 
     <Cloud115DirPickerDialog
       :open="dirPicker.open"
@@ -383,5 +369,4 @@ onBeforeUnmount(() => {
       @update:open="(v: boolean) => { dirPicker.open = v }"
       @select="(p: string) => { adForm.testDir = p }"
     />
-  </Teleport>
 </template>

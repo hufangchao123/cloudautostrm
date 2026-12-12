@@ -91,6 +91,7 @@ export type ProxyTarget = {
   rewrite_playback_info?: boolean
   bypass_intranet?: boolean
   bypass_cidrs?: string[]
+  block_download_endpoints?: boolean
   enabled: boolean
 }
 
@@ -149,6 +150,9 @@ export type DL302Config = {
   dl2_strm_drives?: string[]
   dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip'
   dl2_prefer_cached_account?: boolean
+  dl2_default_master_policy?: 'master_fallback_only' | 'master_storage_only' | 'master_active'
+  dl2_sticky_scope?: 'auto' | 'client_ip' | 'client_ip_path' | 'device_id'
+  dl2_jit_timeout_sec?: number
   quark_download_api?: 'auto' | 'tv' | 'web'
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy'
   pan123_transport?: 'redirect' | 'proxy' | 'wan_proxy'
@@ -157,6 +161,7 @@ export type DL302Config = {
   quark_lan_default_quality?: '4k' | 'super' | 'high' | 'low'
   quark_wan_default_quality?: '4k' | 'super' | 'high' | 'low'
   quark_streaming_fallback?: 'fallback_raw' | 'strict'
+  quark_m3u8_policy?: 'auto' | 'allow' | 'fallback_raw'
   dl2_url_token?: string
   proxy_targets: ProxyTarget[]
   strm_rebuild_job_id?: string | null

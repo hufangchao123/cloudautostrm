@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import base64
 import ipaddress
 import json
 import logging
 import re
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
@@ -27,6 +29,36 @@ from app.services.drive_accounts import list_drive_accounts, resolve_drive_accou
 logger = logging.getLogger(__name__)
 
 _BTIH_RE = re.compile(r"btih:([a-zA-Z0-9]{32,40})", re.IGNORECASE)
+
+_OFFLINE_PENDING_LOCK = threading.Lock()
+_HAS_PENDING_OFFLINE: bool | None = None
+_OFFLINE_DIRTY_GEN: int = 0
+
+
+def has_pending_offline_hint() -> bool | None:
+    with _OFFLINE_PENDING_LOCK:
+        return _HAS_PENDING_OFFLINE
+
+
+def _set_pending_offline_hint(value: bool | None) -> None:
+    global _HAS_PENDING_OFFLINE
+    with _OFFLINE_PENDING_LOCK:
+        _HAS_PENDING_OFFLINE = value
+
+
+def mark_pending_offline_tasks_dirty() -> None:
+    """标记离线任务状态已变更（代数单调递增，防并发 poll 写回陈旧 False 负缓存）。"""
+    global _HAS_PENDING_OFFLINE, _OFFLINE_DIRTY_GEN
+    with _OFFLINE_PENDING_LOCK:
+        _OFFLINE_DIRTY_GEN += 1
+        _HAS_PENDING_OFFLINE = True
+
+
+def reset_pending_offline_hint_for_tests() -> None:
+    global _HAS_PENDING_OFFLINE, _OFFLINE_DIRTY_GEN
+    with _OFFLINE_PENDING_LOCK:
+        _OFFLINE_DIRTY_GEN += 1
+        _HAS_PENDING_OFFLINE = None
 
 
 def _now_iso() -> str:
@@ -216,7 +248,16 @@ def build_offline_adapter(account: DriveAccount) -> Any:
 
 def extract_info_hash(magnet_url: str) -> str:
     m = _BTIH_RE.search(str(magnet_url or ""))
-    return m.group(1).lower() if m else ""
+    if not m:
+        return ""
+    raw = m.group(1).strip()
+    if len(raw) == 32:
+        try:
+            return base64.b32decode(raw.upper()).hex().lower()
+        except Exception as exc:
+            logger.debug("extract_info_hash base32 decode failed raw=%r: %s", raw, exc)
+            return raw.lower()
+    return raw.lower()
 
 
 # 兼容旧私有符号别名
@@ -325,6 +366,7 @@ def submit_offline_task(db: Session, task: Task, *, trigger: str = "manual") -> 
         extra = _load_extra(task)
         extra["offline_state"] = state
         _save_extra(task, extra)
+        mark_pending_offline_tasks_dirty()
         operation_logs.write_operation_log(
             db,
             module="offline_download",
@@ -345,6 +387,7 @@ def submit_offline_task(db: Session, task: Task, *, trigger: str = "manual") -> 
         extra = _load_extra(task)
         extra["offline_state"] = state
         _save_extra(task, extra)
+        mark_pending_offline_tasks_dirty()
         operation_logs.write_operation_log(
             db,
             module="offline_download",
@@ -363,6 +406,8 @@ def submit_offline_task(db: Session, task: Task, *, trigger: str = "manual") -> 
 
 def poll_offline_tasks(db: Session, *, trigger: str = "scheduler") -> dict[str, Any]:
     """轮询所有进行中的离线下载任务，更新进度并在完成后自动唤醒对应监控源整理。"""
+    with _OFFLINE_PENDING_LOCK:
+        gen_start = _OFFLINE_DIRTY_GEN
     tasks = (
         db.execute(
             select(Task)
@@ -376,7 +421,9 @@ def poll_offline_tasks(db: Session, *, trigger: str = "scheduler") -> dict[str, 
     completed = 0
     failed = 0
     organize_woken = 0
+    still_active = False
     details: list[dict[str, Any]] = []
+    pending_bus_events: list[dict[str, Any]] = []
 
     for task in tasks:
         state = get_offline_state(task)
@@ -408,7 +455,7 @@ def poll_offline_tasks(db: Session, *, trigger: str = "scheduler") -> dict[str, 
                     from app.services.offline_ad_filter import filter_offline_directory, get_ad_filter_config
 
                     ad_rules = get_ad_filter_config(db)
-                    if ad_rules.get("enabled"):
+                    if ad_rules.get("enabled") or bool(_load_extra(task).get("ad_filter_enabled")):
                         ad_filter_summary = filter_offline_directory(
                             adapter,
                             task.savepath or "/离线下载",
@@ -431,20 +478,25 @@ def poll_offline_tasks(db: Session, *, trigger: str = "scheduler") -> dict[str, 
                         state["linked_organize_triggered"] = True
                         state["linked_source_id"] = handoff.get("source_id")
                         organize_woken += 1
-                # v2.50.0 (M-14): 离线下载完成后经统一变更协调中枢广播，唤醒全部匹配的监控源并刷新目录缓存
-                try:
-                    from app.services.cache_freshness_coordinator import notify_mutation
-
-                    notify_mutation(
-                        account,
-                        [str(task.savepath or "/离线下载").strip() or "/离线下载"],
-                        write_through_done=False,
-                        invalidate_adapter_cache=True,
-                        source=f"offline_download:completed:{task.id}",
-                        wake_monitor=True,
-                    )
-                except Exception as hook_exc:
-                    logger.debug("offline completed unified hub notify skipped task=%s err=%s", task.id, hook_exc)
+                # v2.66.0 (WP2-C2): 收集完成事件，待 db.commit() 释放 SQLite 写锁后再统一发射 StorageMutationEvent
+                off_path = str(task.savepath or "/离线下载").strip() or "/离线下载"
+                has_linked = bool(handoff.get("triggered"))
+                pending_bus_events.append(
+                    {
+                        "task_id": int(task.id),
+                        "source": "offline_download:linked" if has_linked else "offline_download:unmatched",
+                        "ops": ["create"],
+                        "paths": [off_path],
+                        "account_id": int(account.id),
+                        "account_name": str(account.name or ""),
+                        "drive_type": str(account.drive_type or ""),
+                        "write_through_done": False,
+                        "flush_cache_first": not has_linked,
+                        "rebuild_strm": not has_linked,
+                        "refresh_media": not has_linked,
+                        "wake_monitor": not has_linked,
+                    }
+                )
                 operation_logs.write_operation_log(
                     db,
                     module="offline_download",
@@ -472,6 +524,7 @@ def poll_offline_tasks(db: Session, *, trigger: str = "scheduler") -> dict[str, 
             else:
                 state["status"] = "downloading"
                 state["error"] = None
+                still_active = True
 
             extra = _load_extra(task)
             extra["offline_state"] = state
@@ -481,12 +534,25 @@ def poll_offline_tasks(db: Session, *, trigger: str = "scheduler") -> dict[str, 
             err_msg = humanize_adapter_error(exc)
             state["last_polled_at"] = _now_iso()
             state["error"] = err_msg
+            still_active = True
             extra = _load_extra(task)
             extra["offline_state"] = state
             _save_extra(task, extra)
             details.append({"task_id": int(task.id), "taskname": task.taskname, "status": "error", "error": err_msg})
 
     db.commit()
+    if pending_bus_events:
+        from app.services.storage_mutation_bus import emit_simple_mutation
+
+        for ev_kw in pending_bus_events:
+            tid_ev = ev_kw.pop("task_id", 0)
+            try:
+                emit_simple_mutation(**ev_kw)
+            except Exception as hook_exc:
+                logger.debug("offline completed mutation bus notify skipped task=%s err=%s", tid_ev, hook_exc)
+    with _OFFLINE_PENDING_LOCK:
+        if still_active or _OFFLINE_DIRTY_GEN == gen_start:
+            _HAS_PENDING_OFFLINE = still_active
     return {
         "ok": True,
         "checked": checked,

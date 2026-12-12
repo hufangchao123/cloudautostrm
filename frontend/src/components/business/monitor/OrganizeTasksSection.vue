@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ChevronDown, ChevronRight, ChevronUp, Copy, Folder, FolderOpen, History, ListChecks, Loader2, Pencil, Play, Plus, Radar, RefreshCw, RotateCcw, Search, Sparkles, Trash2, TriangleAlert, X, Zap } from 'lucide-vue-next'
 import { browseStorageDir, fetchStorageSources } from '@/api/organizeHub'
@@ -24,11 +24,20 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
-import { useConfirm } from '@/composables/useConfirm'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
 import { useNamingCenterAdvancedQuery } from '@/hooks/queries/settings'
-import { DRIVE_ACCOUNT_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { DRIVE_ACCOUNT_READ, TASK_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
+import { fetchDramaQualityPolicy } from '@/api/systemSettings'
+import {
+  buildUpgradeAlignPayload,
+  findMismatchedWashOrganizeTasks,
+  findUpgradeTasksWithQualityTokens,
+  isDramaWashActive,
+} from '@/lib/washLinkage'
+import type { DramaQualityPolicyConfig } from '@/types/systemSettings'
 import { formatBytes } from '@/lib/capacity'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import {
@@ -36,7 +45,6 @@ import {
   actionTypeText,
   formatTime,
   mediaTypeText,
-  modeText,
   normalizeDirLayout,
   normalizePostActions,
   pollText,
@@ -44,6 +52,7 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import {
   MONITOR_MODE_META,
+  MONITOR_MODE_SIMPLE_OPTIONS,
   getMonitorModeMeta,
   isCloud115OfflineDir,
   type MonitorConflictPolicy,
@@ -66,12 +75,12 @@ import {
   fetchRedundantSettings,
   type RedundantAccountSettingsResult,
 } from '@/api/opsCenter'
-import ConfirmDialog from './ConfirmDialog.vue'
 import MonitorModal from './MonitorModal.vue'
 import OrganizeRunDrawer from './OrganizeRunDrawer.vue'
 
 const auth = useAuthStore()
 const router = useRouter()
+const canRead = computed(() => auth.permissions.includes(TASK_READ))
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const canRun = computed(() => auth.permissions.includes(TASK_RUN))
 const canReadDriveAccounts = computed(() => auth.permissions.includes(DRIVE_ACCOUNT_READ))
@@ -98,7 +107,26 @@ const SOURCE_TYPE_OPTIONS: { value: MonitorSourceType; label: string }[] = [
   { value: 'local', label: '本地目录' },
 ]
 
-const MONITOR_MODE_OPTIONS = MONITOR_MODE_META
+const monitorModeSelectOptions = computed(() => {
+  const cur = taskDialog.sourceForm.monitor_mode || 'auto'
+  if (cur === 'auto' || cur === 'full_poll') return MONITOR_MODE_SIMPLE_OPTIONS
+  // 115 勾选「含 115 离线下载」使用 recent_poll，其余存量显式枚举保留回显选项
+  const legacy = MONITOR_MODE_META.find((m) => m.value === cur)
+  return legacy ? [...MONITOR_MODE_SIMPLE_OPTIONS, legacy] : MONITOR_MODE_SIMPLE_OPTIONS
+})
+
+const isInline115Account = computed(() => {
+  if (taskDialog.sourceForm.source_type === 'local') return false
+  const acc = availableDriveAccounts.value.find((item) => item.name === taskDialog.sourceForm.account_name)
+  return String(acc?.drive_type || '').trim().toLowerCase() === '115'
+})
+
+const has115OfflineDownloads = computed({
+  get: () => taskDialog.sourceForm.monitor_mode === 'recent_poll' || taskDialog.sourceForm.source_type === 'offline' || isCloud115OfflineDir(taskDialog.sourceForm.dir_path),
+  set: (checked: boolean) => {
+    taskDialog.sourceForm.monitor_mode = checked ? 'recent_poll' : 'auto'
+  },
+})
 
 function inferInlineDriveMismatchWarning(sourceType: MonitorSourceType, accountName: string, mode: MonitorMode): string {
   if (mode === 'auto' || mode === 'full_poll' || mode === 'recent_poll') return ''
@@ -106,7 +134,7 @@ function inferInlineDriveMismatchWarning(sourceType: MonitorSourceType, accountN
     return '当前选的是网盘账号，不支持本地实时监听，保存后运行时会自动回落为该网盘最优策略。'
   }
   if (sourceType === 'local' && mode !== 'local_watch') {
-    return '当前选的是本地目录，建议改用「自动按网盘择优」或「本地实时监听」。'
+    return '当前选的是本地目录，建议改用「智能增量（推荐）」。'
   }
   const acc = availableDriveAccounts.value.find((item) => item.name === accountName)
   const dt = String(acc?.drive_type || '').trim().toLowerCase()
@@ -115,13 +143,13 @@ function inferInlineDriveMismatchWarning(sourceType: MonitorSourceType, accountN
     return `当前账号是 ${acc?.name || dt}（非 115），不支持 115 生活事件，运行时会自动回落为该网盘最优策略。`
   }
   if (mode === 'life_event' && dt === '115' && (sourceType === 'offline' || isCloud115OfflineDir(taskDialog.sourceForm.dir_path))) {
-    return '115 离线下载不会生成生活事件，用「115 生活事件」监控离线目录会导致 115 App 离线漏检（需等 6 小时兜底），建议改选「自动按网盘择优」或「倒序轮询 + 站内直推」。'
+    return '115 离线下载不会生成生活事件，用「115 生活事件」监控离线目录会导致 115 App 离线漏检，建议勾选「此目录含 115 离线下载」或改选「智能增量（推荐）」。'
   }
   if (mode === 'fast_listall' && dt !== 'baidu') {
     return `当前账号是 ${acc?.name || dt}（非百度网盘），不支持百度 listall，运行时会自动回落为该网盘最优策略。`
   }
   if (mode === 'mtime_prune' && !['cloud189', 'cloud139', 'aliyun'].includes(dt)) {
-    return `当前账号是 ${acc?.name || dt}，其目录修改时间不一定可靠，建议保持「自动按网盘择优」。`
+    return `当前账号是 ${acc?.name || dt}，其目录修改时间不一定可靠，建议保持「智能增量（推荐）」。`
   }
   return ''
 }
@@ -138,42 +166,42 @@ function inferInlineAutoStrategyText(sourceType: MonitorSourceType, accountName:
   if (dt === '115') {
     if (sourceType === 'offline' || isCloud115OfflineDir(taskDialog.sourceForm.dir_path)) {
       return {
-        label: '倒序轮询 + 站内直推（115 离线目录避开生活事件）',
-        hint: '115 离线下载不会生成生活事件；离线目录自动改走轻量目录轮询 + 离线完成即时直推唤醒，避免漏检或等 6 小时对账。',
+        label: '站内直推 + 定时兜底（115 离线目录避开生活事件）',
+        hint: '115 离线下载不会生成生活事件；离线目录自动改走站内直推 + 定时兜底，避免漏检或等 6 小时对账。',
       }
     }
     return {
       label: '115 生活事件 + 站内直推',
-      hint: '通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次列目录（注：115 离线下载不产生生活事件，离线目录请用「离线磁力目录」类型或选倒序轮询）。',
+      hint: '通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次列目录（若目录含 115 离线下载，请勾选下方复选框）。',
     }
   }
   if (dt === 'cloud189' || dt === 'cloud139' || dt === 'aliyun') {
     return {
       label: '目录时间剪枝 + 站内直推',
-      hint: '自动跳过未变动子目录节省 70%+ API 配额；已配开放平台 Token 的阿里云盘额外启用 openFile/search 无变更短路。',
+      hint: '自动跳过未变动子目录节省 70%+ API 配额；已配开放平台 Token 的阿里云盘额外启用 openFile/search 定向无变更短路。',
     }
   }
   if (dt === 'baidu') {
     const cleanDir = String(taskDialog.sourceForm.dir_path || '').trim().replace(/\/+$/, '') || '/'
     if (cleanDir === '/') {
       return {
-        label: '倒序轮询 + 站内直推（根目录跳过 listall）',
-        hint: '监控目录为百度根目录 / 时为防全盘触顶自动回退倒序轮询；指向具体子目录（如 /待整理）即可启用 xpan listall 极速拉取。',
+        label: '站内直推 + 定时兜底（根目录跳过 listall）',
+        hint: '监控目录为百度根目录 / 时为防全盘触顶自动回退站内直推 + 定时兜底；指向具体子目录（如 /待整理）即可启用 listall 水位增量拉取。',
       }
     }
     return {
-      label: '百度 listall 极速 + 站内直推',
-      hint: '非根目录监控源优先走 xpan listall 按时间倒序批量拉取子树，触顶自动 Fail-Closed 回退标准遍历。',
+      label: '百度 listall 水位增量 + 站内直推',
+      hint: '非根目录监控源优先走 xpan listall 按时间水位早停拉取，每 6 小时全量对账防漏。',
     }
   }
   if (dt === 'quark' || dt === 'uc' || dt === '123pan' || dt === 'pan123' || dt === 'xunlei' || dt === 'guangya') {
     return {
-      label: '倒序轮询 + 站内直推',
-      hint: '该网盘无官方事件推送；站内追剧转存/离线完成后 8 秒自动直推唤醒整理，定时轮询仅作外部上传兜底。',
+      label: '站内直推 + 定时兜底',
+      hint: '该网盘无官方事件推送；站内追剧转存/离线完成后 8 秒自动直推定向快扫，定时轮询仅作外部上传兜底。',
     }
   }
   return {
-    label: '自动按网盘择优',
+    label: '智能增量（推荐）',
     hint: '创建后由后端按所选网盘协议自动启用最优增量监控策略。',
   }
 }
@@ -445,23 +473,7 @@ function confirmDiscardTaskDialog() {
   taskDialog.visible = false
 }
 
-function handleTaskModalKeydown(e: KeyboardEvent) {
-  if (e.key !== 'Escape') return
-  if (taskDirtyConfirmOpen.value) {
-    taskDirtyConfirmOpen.value = false
-    return
-  }
-  if (taskDirPicker.open) {
-    taskDirPicker.open = false
-    return
-  }
-  if (taskDialog.visible) {
-    e.preventDefault()
-    requestCloseTaskDialog()
-  }
-}
-
-const confirm = useConfirm()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const ACTION_TYPE_OPTIONS: { value: 'move' | 'rename'; label: string }[] = [
   { value: 'move', label: '移动到目标库' },
@@ -556,7 +568,52 @@ const tasks = ref<OrganizeTaskItem[]>([])
 const sources = ref<MonitorSourceItem[]>([])
 const tasksLoading = ref(false)
 const taskKeyword = ref('')
-const taskModeFilter = ref<'all' | 'dry_run' | 'apply'>('all')
+const dramaQualityPolicy = ref<DramaQualityPolicyConfig | null>(null)
+const aligningWashTasks = ref(false)
+
+const dramaWashActive = computed(() => isDramaWashActive(dramaQualityPolicy.value))
+const mismatchedWashTasks = computed(() =>
+  dramaWashActive.value ? findMismatchedWashOrganizeTasks(tasks.value) : [],
+)
+const upgradeQualityTokenTasks = computed(() =>
+  dramaWashActive.value ? findUpgradeTasksWithQualityTokens(tasks.value) : [],
+)
+
+async function loadDramaQualityPolicySafe() {
+  if (!canRead.value) return
+  try {
+    dramaQualityPolicy.value = await fetchDramaQualityPolicy()
+  } catch {
+    // 静默忽略权限或网络抖动，避免刷屏弹窗
+  }
+}
+
+async function handleAlignWashTasks() {
+  if (!canWrite.value || aligningWashTasks.value || !mismatchedWashTasks.value.length) return
+  aligningWashTasks.value = true
+  try {
+    const targets = [...mismatchedWashTasks.value]
+    await Promise.all(targets.map((t) => updateOrganizeTask(t.id, buildUpgradeAlignPayload(t))))
+    await loadTasks()
+    toast.success(`已将 ${targets.length} 个监控整理任务一键升级为智能洗版`)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '一键升级智能洗版失败'))
+  } finally {
+    aligningWashTasks.value = false
+  }
+}
+
+const applyConfirmModal = reactive({
+  open: false,
+  submitting: false,
+  task: null as OrganizeTaskItem | null,
+})
+
+const applyConfirmNeedsReplaceWarn = computed(() => {
+  const row = applyConfirmModal.task
+  if (!row) return false
+  return !row.last_run_at && row.conflict_policy === 'replace'
+})
 
 const taskDialog = reactive({
   visible: false,
@@ -577,8 +634,8 @@ const taskDialog = reactive({
     name: '',
     source_id: null as number | null,
     target_root: '',
-    mode: 'dry_run' as 'dry_run' | 'apply',
-    conflict_policy: 'skip' as MonitorConflictPolicy,
+    mode: 'apply' as 'dry_run' | 'apply',
+    conflict_policy: 'redundant' as MonitorConflictPolicy,
     redundant_root: '/冗余',
     redundant_layout: 'month' as 'month' | 'task' | 'flat',
     redundant_keep_days: 0,
@@ -599,7 +656,7 @@ const taskDialog = reactive({
     dedupe_policy: 'off' as MonitorDedupePolicy,
     move_sidecars: false,
     sidecar_exts: '',
-    post_actions: [] as MonitorPostAction[],
+    post_actions: ['strm', 'refresh'] as MonitorPostAction[],
     no_new_dirs: false,
     use_tmdb: true,
     max_works_per_run: 0,
@@ -657,7 +714,7 @@ async function loadRedundantSettingsSafe() {
   }
 }
 const showWashRulesPanel = computed(
-  () => taskDialog.form.dedupe_policy === 'keep_best' || taskDialog.form.conflict_policy === 'upgrade',
+  () => taskDialog.form.conflict_policy === 'upgrade',
 )
 
 const WASH_RESOLUTION_LABELS: Record<string, string> = {
@@ -872,7 +929,6 @@ const storageFilterOptions = computed(() => {
 const filteredTasks = computed(() => {
   const keyword = taskKeyword.value.trim().toLowerCase()
   return tasks.value.filter((row) => {
-    if (taskModeFilter.value !== 'all' && row.mode !== taskModeFilter.value) return false
     if (taskStorageFilter.value !== 'all') {
       const src = sourceById(row.source_id)
       if (taskStorageFilter.value === '__LOCAL__') {
@@ -933,6 +989,13 @@ watch(
   },
 )
 
+watch(
+  () => taskDialog.form.conflict_policy,
+  (nextPol) => {
+    taskDialog.form.dedupe_policy = nextPol === 'upgrade' ? 'keep_best' : 'off'
+  },
+)
+
 function openTaskDialog(row?: OrganizeTaskItem) {
   void loadRedundantSettingsSafe()
   taskDialog.isEdit = Boolean(row)
@@ -959,8 +1022,10 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.form.name = row?.name || ''
   taskDialog.form.source_id = row?.source_id ?? null
   taskDialog.form.target_root = row?.target_root || accDefaults.libraryRoot || ''
-  taskDialog.form.mode = row?.mode === 'apply' ? 'apply' : 'dry_run'
-  taskDialog.form.conflict_policy = (row?.conflict_policy as MonitorConflictPolicy) || 'skip'
+  taskDialog.form.mode = 'apply'
+  taskDialog.form.conflict_policy = row
+    ? ((row.conflict_policy as MonitorConflictPolicy) || 'skip')
+    : 'redundant'
   const rc = row?.redundant_config || {}
   taskDialog.form.redundant_root = String(rc.root || '/冗余')
   taskDialog.form.redundant_layout = (rc.layout as 'month' | 'task' | 'flat') || 'month'
@@ -990,10 +1055,12 @@ function openTaskDialog(row?: OrganizeTaskItem) {
   taskDialog.form.media_type = (row?.media_type as 'auto' | 'movie' | 'tv') || 'auto'
   taskDialog.form.dir_layout = normalizeDirLayout(row?.dir_layout)
   taskDialog.form.clean_empty_dirs = Boolean(row?.clean_empty_dirs)
-  taskDialog.form.dedupe_policy = (row?.dedupe_policy as MonitorDedupePolicy) || 'off'
+  taskDialog.form.dedupe_policy = taskDialog.form.conflict_policy === 'upgrade' ? 'keep_best' : 'off'
   taskDialog.form.move_sidecars = Boolean(row?.move_sidecars)
   taskDialog.form.sidecar_exts = row?.sidecar_exts || ''
-  taskDialog.form.post_actions = normalizePostActions(row?.post_actions)
+  taskDialog.form.post_actions = row
+    ? normalizePostActions(row.post_actions)
+    : ['strm', 'refresh']
   taskDialog.form.no_new_dirs = Boolean(row?.no_new_dirs)
   taskDialog.form.use_tmdb = row ? Boolean(row.use_tmdb) : true
   taskDialog.form.max_works_per_run = row ? Number(row.max_works_per_run) : 0
@@ -1105,13 +1172,13 @@ async function submitTask() {
               layout: form.redundant_layout,
               keep_days: Math.max(0, Number(form.redundant_keep_days) || 0),
               dedupe_by: preservedDedupeBy,
-              redundant_on_dedupe: form.conflict_policy === 'upgrade' ? true : Boolean(form.redundant_on_dedupe),
+              redundant_on_dedupe: form.conflict_policy === 'upgrade',
             }
           : taskDialog.isEdit && editingTask?.redundant_config
             ? editingTask.redundant_config
             : null,
       wash_rules:
-        form.dedupe_policy === 'keep_best' || form.conflict_policy === 'upgrade'
+        form.conflict_policy === 'upgrade'
           ? buildWashRulesPayload()
           : taskDialog.isEdit && editingTask?.wash_rules
             ? editingTask.wash_rules
@@ -1120,7 +1187,7 @@ async function submitTask() {
       media_type: form.media_type,
       dir_layout: form.dir_layout,
       clean_empty_dirs: Boolean(form.clean_empty_dirs),
-      dedupe_policy: form.dedupe_policy,
+      dedupe_policy: form.conflict_policy === 'upgrade' ? 'keep_best' : 'off',
       move_sidecars: Boolean(form.move_sidecars),
       sidecar_exts: form.sidecar_exts.trim() || null,
       post_actions: [...form.post_actions],
@@ -1186,51 +1253,61 @@ async function handleCloneTask(row: OrganizeTaskItem) {
   }
 }
 
-// v2.39.13: MP v2 图 2 风格多列可折叠目录卡片展开态集合（默认前 2 张展开，其余折叠）
+// v2.39.13: MP v2 图 2 风格多列可折叠目录卡片展开态集合（默认首行前 3 张展开，其余折叠）
 const expandedCardIds = ref<Set<number>>(new Set())
 function isCardExpanded(id: number, idx: number): boolean {
-  if (expandedCardIds.value.size === 0 && idx < 2) return true
+  if (expandedCardIds.value.size === 0 && idx < 3) return true
   return expandedCardIds.value.has(id)
 }
 function toggleCardExpanded(id: number, _idx: number) {
   const next = new Set(expandedCardIds.value)
   if (next.size === 0) {
-    filteredTasks.value.slice(0, 2).forEach((t) => next.add(t.id))
+    filteredTasks.value.slice(0, 3).forEach((t) => next.add(t.id))
   }
   if (next.has(id)) next.delete(id)
   else next.add(id)
   if (next.size === 0) next.add(-1) // 占位标记表示用户显式全部折叠
   expandedCardIds.value = next
 }
+const allCardsExpanded = computed(() => {
+  if (!filteredTasks.value.length) return false
+  return filteredTasks.value.every((t, idx) => isCardExpanded(t.id, idx))
+})
+function toggleAllCardsExpanded() {
+  if (allCardsExpanded.value) {
+    expandedCardIds.value = new Set([-1])
+  } else {
+    expandedCardIds.value = new Set(filteredTasks.value.map((t) => t.id))
+  }
+}
 
-function handleDeleteTask(row: OrganizeTaskItem) {
+async function handleDeleteTask(row: OrganizeTaskItem) {
   const srcId = row.source_id
   const refCount = tasks.value.filter((t) => t.source_id === srcId && t.id !== row.id).length
   const orphanNote = srcId && refCount === 0
     ? '该目录对应的底层监控源无其他任务引用，将自动一并清理以防孤立后台轮询。'
     : '该任务的历史运行记录会一并删除。'
-  confirm.ask({
+  const ok = await confirmDialog({
     title: '删除监控与整理目录',
     description: `确认删除「${row.name}」？${orphanNote}`,
     confirmText: '删除',
-    tone: 'danger',
-    onConfirm: async () => {
-      try {
-        await deleteOrganizeTask(row.id)
-        if (srcId && refCount === 0) {
-          try {
-            await deleteMonitorSource(srcId)
-          } catch {
-            // 忽略已被级联删除
-          }
-        }
-        toast.success('目录配置已删除')
-        await Promise.all([loadSources(), loadTasks()])
-      } catch (error) {
-        toast.error(extractErrorMessage(error, '删除整理任务失败'))
-      }
-    },
+    variant: 'destructive',
   })
+  if (!ok) return
+  try {
+    await deleteOrganizeTask(row.id)
+    if (srcId && refCount === 0) {
+      try {
+        await deleteMonitorSource(srcId)
+      } catch {
+        // 忽略已被级联删除
+      }
+    }
+    toast.success('目录配置已删除')
+    await Promise.all([loadSources(), loadTasks()])
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '删除整理任务失败'))
+  }
 }
 
 function openRunDrawer(row: OrganizeTaskItem, selectRunId?: number | null) {
@@ -1411,43 +1488,50 @@ function confirmTaskDirPicker(chosen?: string) {
   taskDirPicker.open = false
 }
 
-function handlePlan(row: OrganizeTaskItem) {
-  confirm.ask({
-    title: '生成计划',
-    description: `对「${row.name}」生成整理计划？试运行模式只扫描网盘并生成预演计划表，不会移动或重命名任何文件。`,
-    confirmText: '开始',
-    onConfirm: async () => {
-      try {
-        const run = await planOrganizeTask(row.id)
-        toast.success(`已创建计划运行 #${run.id}，正在后台执行，可在运行记录里看进度`)
-        openRunDrawer(row, run.id)
-      } catch (error) {
-        toast.error(extractErrorMessage(error, '生成计划失败'))
-      }
-    },
-  })
+async function handlePlan(row: OrganizeTaskItem) {
+  try {
+    const run = await planOrganizeTask(row.id)
+    toast.success(`已开始试运行 #${run.id}（只出预演计划，不改动网盘文件）`)
+    openRunDrawer(row, run.id)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '发起试运行失败'))
+  }
 }
 
-function handleApply(row: OrganizeTaskItem) {
-  if (row.mode !== 'apply') {
-    toast.error('该任务当前是「试运行」模式，请先编辑任务把模式改成「直接执行」')
-    return
+function openApplyConfirm(row: OrganizeTaskItem) {
+  applyConfirmModal.task = row
+  applyConfirmModal.open = true
+}
+
+function closeApplyConfirm() {
+  if (applyConfirmModal.submitting) return
+  applyConfirmModal.open = false
+  applyConfirmModal.task = null
+}
+
+async function confirmApplyNow() {
+  const row = applyConfirmModal.task
+  if (!row || applyConfirmModal.submitting) return
+  applyConfirmModal.submitting = true
+  try {
+    const run = await applyOrganizeTask(row.id)
+    applyConfirmModal.open = false
+    applyConfirmModal.task = null
+    toast.success(`已创建执行运行 #${run.id}，正在后台执行`)
+    openRunDrawer(row, run.id)
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '执行失败'))
+  } finally {
+    applyConfirmModal.submitting = false
   }
-  confirm.ask({
-    title: '真实执行',
-    description: `确认对「${row.name}」真实执行？会按计划移动/重命名网盘上的文件，操作不可撤销（需已有一次成功的计划）。`,
-    confirmText: '执行',
-    tone: 'danger',
-    onConfirm: async () => {
-      try {
-        const run = await applyOrganizeTask(row.id)
-        toast.success(`已创建执行运行 #${run.id}，正在后台执行`)
-        openRunDrawer(row, run.id)
-      } catch (error) {
-        toast.error(extractErrorMessage(error, '执行失败'))
-      }
-    },
-  })
+}
+
+async function switchApplyToDryRun() {
+  const row = applyConfirmModal.task
+  if (!row || applyConfirmModal.submitting) return
+  applyConfirmModal.open = false
+  applyConfirmModal.task = null
+  await handlePlan(row)
 }
 
 async function loadEpisodeMode() {
@@ -1460,12 +1544,7 @@ async function loadEpisodeMode() {
 }
 
 onMounted(async () => {
-  window.addEventListener('keydown', handleTaskModalKeydown)
-  await Promise.all([loadSources(), loadTasks(), loadEpisodeMode()])
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleTaskModalKeydown)
+  await Promise.all([loadSources(), loadTasks(), loadEpisodeMode(), loadDramaQualityPolicySafe()])
 })
 
 function openCreateWithPreset(preset: {
@@ -1510,11 +1589,6 @@ defineExpose({
           />
           <Input v-model="taskKeyword" class="h-9 rounded-xl pl-9 text-xs" placeholder="搜目录别名 / 源路径 / 目标目录" />
         </div>
-        <select v-model="taskModeFilter" class="h-9 w-full rounded-xl border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs sm:w-32">
-          <option value="all">全部模式</option>
-          <option value="dry_run">试运行</option>
-          <option value="apply">直接执行</option>
-        </select>
         <select
           v-if="storageFilterOptions.length > 6"
           v-model="taskStorageFilter"
@@ -1546,6 +1620,17 @@ defineExpose({
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <Button
+          v-if="filteredTasks.length"
+          variant="outline"
+          size="sm"
+          class="h-9 rounded-xl text-xs"
+          @click="toggleAllCardsExpanded"
+        >
+          <ChevronUp v-if="allCardsExpanded" class="mr-1.5 h-3.5 w-3.5" />
+          <ChevronDown v-else class="mr-1.5 h-3.5 w-3.5" />
+          {{ allCardsExpanded ? '全部收起' : '全部展开' }}
+        </Button>
         <Button variant="outline" size="sm" class="h-9 rounded-xl text-xs" :disabled="tasksLoading" @click="loadTasks">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="tasksLoading ? 'animate-spin' : ''" />
           刷新
@@ -1555,6 +1640,43 @@ defineExpose({
           新建监控目录
         </Button>
       </div>
+    </div>
+
+    <!-- 追剧洗版 ↔ 监控整理联动体检提示 -->
+    <div
+      v-if="mismatchedWashTasks.length"
+      data-testid="wash-linkage-notice"
+      class="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+    >
+      <div class="flex min-w-[min(14rem,100%)] flex-1 items-start gap-2">
+        <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <div class="space-y-0.5 leading-relaxed">
+          <div class="font-semibold">
+            已开启全站画质自动洗版，但 {{ mismatchedWashTasks.length }} 个监控整理目录尚未开启「智能洗版」
+          </div>
+          <p class="text-[11px] opacity-90">
+            涉及目录：{{ mismatchedWashTasks.map((t) => t.name).join('、') }}（当前冲突策略为跳过/移入冗余区，后续新洗出的高画质版本可能无法自动替换旧版入库）。
+          </p>
+        </div>
+      </div>
+      <Button
+        v-if="canWrite"
+        size="sm"
+        class="h-8 shrink-0 rounded-xl bg-amber-600 px-3 text-xs text-white hover:bg-amber-700"
+        :disabled="aligningWashTasks"
+        @click="handleAlignWashTasks"
+      >
+        <Loader2 v-if="aligningWashTasks" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        <Sparkles v-else class="mr-1.5 h-3.5 w-3.5" />
+        {{ aligningWashTasks ? '升级中...' : '一键升级为智能洗版' }}
+      </Button>
+    </div>
+    <div
+      v-if="upgradeQualityTokenTasks.length"
+      data-testid="wash-quality-token-tip"
+      class="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2 text-[11px] leading-relaxed text-sky-900 dark:text-sky-200"
+    >
+      提示：任务「{{ upgradeQualityTokenTasks.map((t) => t.name).join('、') }}」已开启智能洗版，且自定义文件名模板包含画质/编码变量（如 <code>{resolution}</code> / <code>{quality}</code>），不同清晰度文件名不会同名碰撞；如希望同名替换旧版，可保持默认精简命名模板。
     </div>
 
     <!-- v2.39.13: MP v2 图 2 同款「多列可折叠监控目录卡片网格」（3~4 列并排，零横向滚动条） -->
@@ -1573,7 +1695,7 @@ defineExpose({
         点击右上角「新建监控目录」，即可一站配置监控源目录、轮询周期与自动整理目标库
       </p>
     </div>
-    <div v-else class="grid gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
+    <div v-else class="grid items-start gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
       <article
         v-for="(row, idx) in filteredTasks"
         :key="row.id"
@@ -1593,9 +1715,6 @@ defineExpose({
               <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[hsl(var(--muted-foreground))]">
                 <span class="rounded-md bg-[hsl(var(--muted))] px-1.5 py-0.5 font-medium text-[hsl(var(--foreground))]">
                   {{ sourceById(row.source_id)?.source_type === 'local' ? '本地目录' : (sourceById(row.source_id)?.account_name || sourceTypeLabel(sourceById(row.source_id))) }}
-                </span>
-                <span class="rounded-full px-2 py-0.5 font-medium" :class="row.mode === 'apply' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-sky-500/12 text-sky-600 dark:text-sky-400'">
-                  {{ modeText(row.mode) }}
                 </span>
                 <span
                   v-if="sourceById(row.source_id)?.effective_strategy_label"
@@ -1678,41 +1797,46 @@ defineExpose({
           </div>
         </div>
 
-        <!-- 底部快捷动作条 -->
+        <!-- 底部快捷动作条（左侧清爽 3 按钮：编辑 / 试运行 / 执行；扫描移入右侧图标区） -->
         <div class="mt-3 flex flex-wrap items-center justify-between gap-1.5 border-t border-[hsl(var(--border)/0.65)] pt-2.5">
-          <div class="flex items-center gap-1">
+          <div class="flex flex-wrap items-center gap-1">
             <Button variant="outline" size="sm" class="h-7 rounded-lg px-2 text-[11px]" :disabled="!canWrite" @click="openTaskDialog(row)">
               <Pencil class="mr-1 h-3 w-3" />
               编辑
             </Button>
-            <Button variant="outline" size="sm" class="h-7 rounded-lg px-2 text-[11px]" :disabled="!canRun" title="立即扫描该监控源目录" @click="handleScanTaskSource(row)">
-              <Radar class="mr-1 h-3 w-3" />
-              扫描
-            </Button>
             <Button
-              v-if="row.mode === 'apply'"
-              variant="outline"
-              size="sm"
-              class="h-7 rounded-lg px-2 text-[11px] text-amber-700 dark:text-amber-300"
-              :disabled="!canWrite"
-              @click="handleApply(row)"
-            >
-              <Zap class="mr-1 h-3 w-3" />
-              执行
-            </Button>
-            <Button
-              v-else
               variant="outline"
               size="sm"
               class="h-7 rounded-lg px-2 text-[11px]"
               :disabled="!canRun"
+              title="直接试运行生成预演计划表，不移动或重命名任何文件"
               @click="handlePlan(row)"
             >
               <Play class="mr-1 h-3 w-3" />
-              计划
+              试运行
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-7 rounded-lg px-2 text-[11px] text-amber-700 dark:text-amber-300"
+              :disabled="!canWrite"
+              title="按整理规则立即真实落盘（点击弹出确认）"
+              @click="openApplyConfirm(row)"
+            >
+              <Zap class="mr-1 h-3 w-3" />
+              执行
             </Button>
           </div>
           <div class="flex items-center gap-0.5">
+            <button
+              type="button"
+              class="rounded-lg p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer disabled:opacity-45"
+              title="立即扫描该监控源目录"
+              :disabled="!canRun"
+              @click="handleScanTaskSource(row)"
+            >
+              <Radar class="h-3.5 w-3.5" />
+            </button>
             <button
               type="button"
               class="rounded-lg p-1.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer"
@@ -1979,11 +2103,23 @@ defineExpose({
                   v-model="taskDialog.sourceForm.monitor_mode"
                   class="h-7 rounded-lg border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
                 >
-                  <option v-for="opt in MONITOR_MODE_OPTIONS" :key="opt.value" :value="opt.value">
+                  <option v-for="opt in monitorModeSelectOptions" :key="opt.value" :value="opt.value">
                     {{ opt.label }}
                   </option>
                 </select>
               </div>
+              <label
+                v-if="isInline115Account && taskDialog.sourceForm.monitor_mode !== 'full_poll'"
+                class="flex items-center gap-2 rounded-lg border border-[hsl(var(--border)/0.6)] bg-[hsl(var(--card)/0.7)] px-2.5 py-1.5 text-[11px] text-[hsl(var(--foreground))] cursor-pointer"
+              >
+                <input
+                  v-model="has115OfflineDownloads"
+                  type="checkbox"
+                  class="h-3.5 w-3.5 accent-[hsl(var(--primary))]"
+                  :disabled="taskDialog.sourceForm.source_type === 'offline' || isCloud115OfflineDir(taskDialog.sourceForm.dir_path)"
+                />
+                <span>此目录含 115 离线下载（改走站内直推 + 定时兜底，避免 115 生活事件漏检）</span>
+              </label>
               <p class="text-[11px] leading-relaxed text-[hsl(var(--muted-foreground))]">
                 <span class="font-medium text-emerald-700 dark:text-emerald-300">
                   {{
@@ -2070,14 +2206,7 @@ defineExpose({
           </div>
         </label>
 
-        <div class="grid gap-4 sm:grid-cols-4">
-          <label class="block">
-            <span class="field-label">模式</span>
-            <select v-model="taskDialog.form.mode" :class="selectClass">
-              <option value="dry_run">试运行（只出计划）</option>
-              <option value="apply">直接执行</option>
-            </select>
-          </label>
+        <div class="grid gap-4 sm:grid-cols-2">
           <label class="block">
             <span class="field-label">媒体类型</span>
             <select v-model="taskDialog.form.media_type" :class="selectClass">
@@ -2087,20 +2216,13 @@ defineExpose({
             </select>
           </label>
           <label class="block">
-            <span class="field-label">冲突策略</span>
+            <span class="field-label">冲突与洗版策略</span>
             <select v-model="taskDialog.form.conflict_policy" :class="selectClass">
-              <option value="skip">跳过</option>
+              <option value="skip">跳过（保留旧版）</option>
               <option value="redundant">移入冗余区（推荐）</option>
-              <option value="upgrade">智能洗版（高优替换，旧版移入冗余区）</option>
-              <option value="replace">覆盖</option>
-              <option value="coexist">共存</option>
-            </select>
-          </label>
-          <label class="block">
-            <span class="field-label">洗版去重</span>
-            <select v-model="taskDialog.form.dedupe_policy" :class="selectClass">
-              <option value="off">不处理</option>
-              <option value="keep_best">洗版只留最优版本</option>
+              <option value="upgrade">智能洗版（同批择优 + 高优替换，旧版移入冗余区）</option>
+              <option value="replace">覆盖（直接替换旧版）</option>
+              <option value="coexist">共存（保留多版本）</option>
             </select>
           </label>
         </div>
@@ -2139,14 +2261,10 @@ defineExpose({
               </select>
             </label>
             <label class="block">
-              <span class="field-label">建议保留天数（0=永久）</span>
+              <span class="field-label">建议保留天数（0=不限期）</span>
               <Input v-model.number="taskDialog.form.redundant_keep_days" type="number" min="0" max="3650" />
             </label>
           </div>
-          <label v-if="taskDialog.form.conflict_policy === 'redundant'" class="inline-flex items-center gap-2 text-xs cursor-pointer">
-            <input v-model="taskDialog.form.redundant_on_dedupe" type="checkbox" class="rounded" />
-            洗版择优淘汰的低清晰度副本也同步移入冗余区
-          </label>
         </div>
 
         <!-- v2.51.0: 可视化自定义洗版规则（同批洗版择优 + 跨时间智能洗版共用） -->
@@ -2354,16 +2472,16 @@ defineExpose({
             <ToggleSwitch v-model="taskDialog.form.use_tmdb" />
           </div>
           <div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="field-label">AI 兜底识别</span>
+            <span class="field-label">AI 兜底识别</span>
+            <div class="flex items-center gap-2">
+              <ToggleSwitch v-model="taskDialog.form.ai_enabled" />
               <router-link
                 to="/settings?section=engines&sub=ai"
-                class="mb-1 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
+                class="whitespace-nowrap text-[11px] font-medium text-[hsl(var(--primary))] hover:underline"
               >
                 配置 AI
               </router-link>
             </div>
-            <ToggleSwitch v-model="taskDialog.form.ai_enabled" />
           </div>
           <div>
             <span class="field-label">文件名输出「第N期」</span>
@@ -2633,27 +2751,75 @@ defineExpose({
       </template>
     </MonitorModal>
 
-    <!-- 表单脏态防误关确认弹窗 -->
-    <Teleport to="body">
-      <div
-        v-if="taskDirtyConfirmOpen"
-        role="alertdialog"
-        aria-modal="true"
-        class="fixed inset-0 z-[105] flex items-center justify-center modal-backdrop p-4 "
-        @click.self="taskDirtyConfirmOpen = false"
-      >
-        <div class="modal-surface w-full max-w-sm rounded-[24px] p-5 shadow-2xl sm:rounded-[28px]">
-          <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">放弃未保存的改动？</h4>
-          <p class="mt-2 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
-            当前监控与整理任务配置已有修改，直接关闭将丢失本次编辑内容。
-          </p>
-          <div class="mt-4 flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" @click="taskDirtyConfirmOpen = false">继续编辑</Button>
-            <Button type="button" size="sm" class="bg-rose-600 text-white hover:bg-rose-700" @click="confirmDiscardTaskDialog">放弃并关闭</Button>
-          </div>
+    <!-- v3.2.0: 真实执行居中确认弹窗（支持立即执行 / 改为先试运行 + 首次覆盖琥珀警告） -->
+    <BaseModal
+      :open="applyConfirmModal.open"
+      title="确认立即执行整理？"
+      :subtitle="applyConfirmModal.task ? `任务：${applyConfirmModal.task.name}` : undefined"
+      :icon="Zap"
+      size="sm"
+      z-class="z-[105]"
+      @close="closeApplyConfirm"
+    >
+      <div class="space-y-3 text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+        <p>
+          将对「<span class="font-medium text-[hsl(var(--foreground))]">{{ applyConfirmModal.task?.name }}</span>」立即执行真实整理（按配置移动/重命名文件并触发后处理）。
+        </p>
+        <div
+          v-if="applyConfirmNeedsReplaceWarn"
+          class="flex items-start gap-2 rounded-xl border border-amber-500/45 bg-amber-500/12 px-3 py-2.5 text-amber-800 dark:text-amber-300"
+        >
+          <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+          <span>
+            高风险提醒：该任务从未运行过，且冲突策略为「覆盖（replace）」。如不确定目标路径是否符合预期，强烈建议先点击下方「改为先试运行」预览计划。
+          </span>
         </div>
       </div>
-    </Teleport>
+      <template #footer>
+        <Button type="button" variant="outline" size="sm" :disabled="applyConfirmModal.submitting" @click="closeApplyConfirm">
+          取消
+        </Button>
+        <Button
+          v-if="canRun"
+          type="button"
+          variant="outline"
+          size="sm"
+          :disabled="applyConfirmModal.submitting"
+          @click="switchApplyToDryRun"
+        >
+          <Play class="mr-1 h-3.5 w-3.5" />
+          改为先试运行
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          class="bg-amber-600 text-white hover:bg-amber-700"
+          :disabled="applyConfirmModal.submitting"
+          @click="confirmApplyNow"
+        >
+          <Loader2 v-if="applyConfirmModal.submitting" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
+          <Zap v-else class="mr-1 h-3.5 w-3.5" />
+          立即执行
+        </Button>
+      </template>
+    </BaseModal>
+
+    <!-- 表单脏态防误关确认弹窗 -->
+    <BaseModal
+      :open="taskDirtyConfirmOpen"
+      title="放弃未保存的改动？"
+      size="sm"
+      z-class="z-[105]"
+      @close="taskDirtyConfirmOpen = false"
+    >
+      <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">
+        当前监控与整理任务配置已有修改，直接关闭将丢失本次编辑内容。
+      </p>
+      <template #footer>
+        <Button type="button" variant="outline" size="sm" @click="taskDirtyConfirmOpen = false">继续编辑</Button>
+        <Button type="button" size="sm" class="bg-rose-600 text-white hover:bg-rose-700" @click="confirmDiscardTaskDialog">放弃并关闭</Button>
+      </template>
+    </BaseModal>
 
     <!-- 内嵌立即扫描结果预览弹窗 -->
     <MonitorModal
@@ -2723,56 +2889,32 @@ defineExpose({
       @changed="loadTasks"
     />
 
-    <ConfirmDialog :state="confirm.state" @accept="confirm.accept" @cancel="confirm.cancel" />
-
-    <!-- v2.45.5: 监控源目录 / 目标根目录 可视化目录树选择器 -->
-    <Teleport to="body">
-      <Transition name="fade">
-        <div
-          v-if="taskDirPicker.open"
-          class="fixed inset-0 z-[95] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-          @click.self="taskDirPicker.open = false"
+    <!-- v2.45.5: 监控源目录 / 目标根目录 可视化目录树选择器（BaseModal 统一收口） -->
+    <BaseModal
+      :open="taskDirPicker.open"
+      :title="`选择${taskDirPicker.targetField === 'source_dir' ? '监控源目录' : '目标根目录'}`"
+      :subtitle="taskDirPicker.sourceKey ? (taskDirPicker.storageKind === 'local' ? '本地目录' : taskDirPicker.fromCache ? '缓存 0 风控' : '云端实时') : undefined"
+      :icon="FolderOpen"
+      width="max-w-lg"
+      z-class="z-[95]"
+      body-class="p-0 flex flex-col"
+      @close="taskDirPicker.open = false"
+    >
+      <template #header-extra>
+        <Button
+          v-if="taskDirPicker.sourceKey && taskDirPicker.storageKind === 'cloud'"
+          type="button"
+          size="sm"
+          variant="ghost"
+          class="h-7 px-2 text-xs"
+          :disabled="taskDirPicker.loading"
+          title="向网盘实时拉取当前目录最新子文件夹"
+          @click="loadTaskDirPickerPath(taskDirPicker.currentPath, true)"
         >
-          <div class="modal-surface flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
-            <div class="flex items-center justify-between gap-2 border-b border-[hsl(var(--border)/0.7)] px-5 py-3.5">
-              <div class="flex min-w-0 items-center gap-2">
-                <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]">
-                  <FolderOpen class="h-4 w-4" />
-                </span>
-                <h4 class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">
-                  选择{{ taskDirPicker.targetField === 'source_dir' ? '监控源目录' : '目标根目录' }}
-                </h4>
-                <span
-                  v-if="taskDirPicker.sourceKey"
-                  class="shrink-0 rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]"
-                >
-                  {{ taskDirPicker.storageKind === 'local' ? '本地目录' : taskDirPicker.fromCache ? '缓存 0 风控' : '云端实时' }}
-                </span>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <Button
-                  v-if="taskDirPicker.sourceKey && taskDirPicker.storageKind === 'cloud'"
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  class="h-7 px-2 text-xs"
-                  :disabled="taskDirPicker.loading"
-                  title="向网盘实时拉取当前目录最新子文件夹"
-                  @click="loadTaskDirPickerPath(taskDirPicker.currentPath, true)"
-                >
-                  <RefreshCw class="mr-1 h-3.5 w-3.5" :class="taskDirPicker.loading ? 'animate-spin' : ''" />
-                  实时刷新
-                </Button>
-                <button
-                  type="button"
-                  class="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] text-[hsl(var(--muted-foreground))] transition-colors hover:bg-[hsl(var(--muted))] hover:text-[hsl(var(--foreground))]"
-                  aria-label="关闭目录选择器"
-                  @click="taskDirPicker.open = false"
-                >
-                  <X class="h-4 w-4" />
-                </button>
-              </div>
-            </div>
+          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="taskDirPicker.loading ? 'animate-spin' : ''" />
+          实时刷新
+        </Button>
+      </template>
 
             <!-- 多本地根目录切换 -->
             <div
@@ -2862,20 +3004,19 @@ defineExpose({
               </div>
             </div>
 
-            <div class="flex items-center justify-between gap-2 border-t border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.2)] px-4 py-3">
-              <div class="min-w-0 truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]" :title="taskDirPicker.currentPath">
-                当前：{{ taskDirPicker.currentPath }}
-              </div>
-              <div class="flex shrink-0 items-center gap-2">
-                <Button type="button" size="sm" variant="outline" @click="taskDirPicker.open = false">取消</Button>
-                <Button type="button" size="sm" :disabled="!taskDirPicker.sourceKey" @click="confirmTaskDirPicker()">
-                  选择当前目录
-                </Button>
-              </div>
-            </div>
+      <template #footer>
+        <div class="flex w-full items-center justify-between gap-2">
+          <div class="min-w-0 truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]" :title="taskDirPicker.currentPath">
+            当前：{{ taskDirPicker.currentPath }}
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <Button type="button" size="sm" variant="outline" @click="taskDirPicker.open = false">取消</Button>
+            <Button type="button" size="sm" :disabled="!taskDirPicker.sourceKey" @click="confirmTaskDirPicker()">
+              选择当前目录
+            </Button>
           </div>
         </div>
-      </Transition>
-    </Teleport>
+      </template>
+    </BaseModal>
   </div>
 </template>

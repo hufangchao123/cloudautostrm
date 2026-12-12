@@ -12,9 +12,32 @@ const route = useRoute()
 const mainScrollRef = ref<HTMLElement | null>(null)
 const swUpdateAvailable = ref(false)
 
+let focusOutTimer: number | null = null
+
+function resetWindowScroll() {
+  if (typeof window !== 'undefined' && (window.scrollY !== 0 || window.scrollX !== 0)) {
+    window.scrollTo(0, 0)
+  }
+}
+
+function onVisualViewportResize() {
+  resetWindowScroll()
+}
+
+function onFocusOut() {
+  if (focusOutTimer !== null) {
+    window.clearTimeout(focusOutTimer)
+  }
+  focusOutTimer = window.setTimeout(() => {
+    focusOutTimer = null
+    resetWindowScroll()
+  }, 120)
+}
+
 watch(
   () => route.path,
   () => {
+    resetWindowScroll()
     if (!route.hash && mainScrollRef.value) {
       mainScrollRef.value.scrollTop = 0
     }
@@ -31,15 +54,24 @@ function reloadApp() {
 
 onMounted(() => {
   window.addEventListener('cloudautostrm:sw-updated', onSwUpdated)
+  window.addEventListener('focusout', onFocusOut)
+  window.visualViewport?.addEventListener('resize', onVisualViewportResize)
+  resetWindowScroll()
 })
 
 onUnmounted(() => {
   window.removeEventListener('cloudautostrm:sw-updated', onSwUpdated)
+  window.removeEventListener('focusout', onFocusOut)
+  window.visualViewport?.removeEventListener('resize', onVisualViewportResize)
+  if (focusOutTimer !== null) {
+    window.clearTimeout(focusOutTimer)
+    focusOutTimer = null
+  }
 })
 </script>
 
 <template>
-  <div class="mp-app-bg flex h-screen h-[100dvh] flex-col overflow-hidden text-[hsl(var(--foreground))]">
+  <div class="mp-app-bg fixed inset-0 flex flex-col overflow-hidden text-[hsl(var(--foreground))]">
     <!-- F-052 PWA 新版本轻提示条 -->
     <div
       v-if="swUpdateAvailable"

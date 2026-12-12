@@ -17,12 +17,12 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.settings import get_settings
@@ -39,8 +39,15 @@ _SESSION_STATS: dict[str, int] = {
 
 _MEM_MAXSIZE = 1024
 _MEM_LOCK = threading.Lock()
-# cache_key -> (expires_mono, entry_dict, payload_dict)
-_MEM_CACHE: OrderedDict[str, tuple[float, dict[str, Any], dict[str, Any]]] = OrderedDict()
+# (engine_id, cache_key) -> (expires_mono, entry_dict, payload_dict)
+_MEM_CACHE: OrderedDict[tuple[str, str], tuple[float, dict[str, Any], dict[str, Any]]] = OrderedDict()
+
+_HITS_FLUSH_INTERVAL_S = 60.0
+_HITS_LOCK = threading.Lock()
+# (engine_id, cache_key) -> (engine_bind, pending_delta)
+_PENDING_HITS: dict[tuple[str, str], tuple[Any, int]] = {}
+_LAST_HITS_FLUSH_MONO: float = 0.0
+_HITS_FLUSH_INFLIGHT: bool = False
 
 
 @dataclass(slots=True)
@@ -68,35 +75,153 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _resolve_engine_id(db: Session | None) -> str:
+    if db is None:
+        return ""
+    try:
+        bind = db.get_bind()
+    except Exception:
+        return f"session:{id(db)}"
+    if bind is None:
+        return f"session:{id(db)}"
+    engine = getattr(bind, "engine", bind)
+    url = getattr(engine, "url", None)
+    url_str = str(url) if url is not None else ""
+    return f"{url_str}#{id(engine)}" if url_str else str(id(engine))
+
+
+def _resolve_engine_bind(db: Session | None) -> Any:
+    if db is None:
+        return None
+    try:
+        bind = db.get_bind()
+    except Exception as exc:
+        logger.debug("resolve_engine_bind get_bind failed: %s", exc)
+        return None
+    if bind is None:
+        return None
+    return getattr(bind, "engine", bind)
+
+
 def clear_memory_cache() -> None:
-    """清空进程内识别缓存（清理缓存或单测隔离时调用）。"""
+    """清空进程内识别缓存与待刷盘命中计数桶（清理缓存或单测隔离时调用）。"""
+    global _LAST_HITS_FLUSH_MONO, _HITS_FLUSH_INFLIGHT
     with _MEM_LOCK:
         _MEM_CACHE.clear()
+    with _HITS_LOCK:
+        _PENDING_HITS.clear()
+        _LAST_HITS_FLUSH_MONO = 0.0
+        _HITS_FLUSH_INFLIGHT = False
 
 
-def _mem_get(cache_key: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+def _mem_get(engine_or_key: str, cache_key: str | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
     now_mono = time.monotonic()
     with _MEM_LOCK:
-        entry = _MEM_CACHE.get(cache_key)
+        if cache_key is None:
+            target_ck = str(engine_or_key or "")
+            full_key: tuple[str, str] | None = None
+            for k in reversed(_MEM_CACHE):
+                if k[1] == target_ck:
+                    full_key = k
+                    break
+            if full_key is None:
+                return None
+        else:
+            full_key = (str(engine_or_key or ""), str(cache_key))
+        entry = _MEM_CACHE.get(full_key)
         if entry is None:
             return None
         expires_mono, meta, payload = entry
         if now_mono >= expires_mono:
-            _MEM_CACHE.pop(cache_key, None)
+            _MEM_CACHE.pop(full_key, None)
             return None
-        _MEM_CACHE.move_to_end(cache_key)
+        _MEM_CACHE.move_to_end(full_key)
         return dict(meta), dict(payload)
 
 
-def _mem_set(cache_key: str, meta: dict[str, Any], payload: dict[str, Any], *, ttl_seconds: float) -> None:
+def _mem_set(
+    engine_id: str,
+    cache_key: str,
+    meta: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    ttl_seconds: float,
+) -> None:
     if not cache_key or ttl_seconds <= 0:
         return
+    full_key = (str(engine_id or ""), str(cache_key))
     expires_mono = time.monotonic() + float(ttl_seconds)
     with _MEM_LOCK:
-        _MEM_CACHE[cache_key] = (expires_mono, dict(meta), dict(payload))
-        _MEM_CACHE.move_to_end(cache_key)
+        _MEM_CACHE[full_key] = (expires_mono, dict(meta), dict(payload))
+        _MEM_CACHE.move_to_end(full_key)
         while len(_MEM_CACHE) > _MEM_MAXSIZE:
             _MEM_CACHE.popitem(last=False)
+
+
+def _record_pending_hit(db: Session, engine_id: str, cache_key: str) -> None:
+    global _LAST_HITS_FLUSH_MONO, _HITS_FLUSH_INFLIGHT
+    engine_bind = _resolve_engine_bind(db)
+    now_mono = time.monotonic()
+    should_schedule = False
+    with _HITS_LOCK:
+        bucket_key = (engine_id, cache_key)
+        prev_bind, prev_cnt = _PENDING_HITS.get(bucket_key, (engine_bind, 0))
+        _PENDING_HITS[bucket_key] = (engine_bind or prev_bind, int(prev_cnt) + 1)
+        if os.getenv("XXM_TESTING") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
+            if _LAST_HITS_FLUSH_MONO <= 0.0:
+                _LAST_HITS_FLUSH_MONO = now_mono
+            elif (now_mono - _LAST_HITS_FLUSH_MONO) >= _HITS_FLUSH_INTERVAL_S and not _HITS_FLUSH_INFLIGHT:
+                _HITS_FLUSH_INFLIGHT = True
+                should_schedule = True
+    if should_schedule:
+        try:
+            from app.services.background_jobs import background_job_manager
+
+            background_job_manager.submit_ephemeral(
+                flush_pending_identify_hits,
+                name="identify-cache-hits-flush",
+            )
+        except Exception as exc:
+            logger.debug("identify_cache 异步 flush hits 调度跳过: %s", exc)
+            with _HITS_LOCK:
+                _HITS_FLUSH_INFLIGHT = False
+
+
+def flush_pending_identify_hits() -> int:
+    """将内存中累积的 identify_cache hits 增量按引擎单事务批量刷盘。"""
+    global _LAST_HITS_FLUSH_MONO, _HITS_FLUSH_INFLIGHT
+    with _HITS_LOCK:
+        pending = dict(_PENDING_HITS)
+        _PENDING_HITS.clear()
+        _LAST_HITS_FLUSH_MONO = time.monotonic()
+        _HITS_FLUSH_INFLIGHT = False
+    if not pending:
+        return 0
+
+    by_engine: dict[int, tuple[Any, list[tuple[str, int]]]] = {}
+    for (_eid, ck), (engine_bind, delta) in pending.items():
+        if engine_bind is None or delta <= 0:
+            continue
+        bid = id(engine_bind)
+        if bid not in by_engine:
+            by_engine[bid] = (engine_bind, [])
+        by_engine[bid][1].append((ck, int(delta)))
+
+    flushed = 0
+    for engine_bind, items in by_engine.values():
+        try:
+            with Session(bind=engine_bind, expire_on_commit=False) as wdb:
+                for ck, delta in items:
+                    wdb.execute(
+                        update(IdentifyCache)
+                        .where(IdentifyCache.cache_key == ck)
+                        .values(hits=func.coalesce(IdentifyCache.hits, 0) + delta)
+                    )
+                    flushed += delta
+                wdb.commit()
+        except Exception as exc:
+            logger.debug("identify_cache 批量刷盘 hits 跳过: %s", exc)
+    return flushed
 
 
 def normalize_cache_title(title: str) -> str:
@@ -139,61 +264,37 @@ def lookup_identify_cache(
     cache_key: str,
     ttl_days: int | None = None,
 ) -> IdentifyCacheHit | None:
-    """按 cache_key 先查进程内存再查 DB；仅返回未过期且 stage=='tmdb' 的命中，命中则通过独立短会话递增 hits。"""
+    """按 (engine_id, cache_key) 先查进程内存（0 DB 连接）再查 DB；命中仅累计内存 hits 桶由后台每 60s 批量刷盘。"""
     eff_ttl = get_cache_ttl_days() if ttl_days is None else max(0, int(ttl_days))
     if db is None or eff_ttl <= 0 or not cache_key:
         return None
 
-    # 1. 优先命中进程内存缓存，同时通过独立只读短会话核验 DB 仍存在该记录（防跨库测试串库）；
-    #    遇锁错或临时 DB 异常时保留有效内存缓存，绝不误删，并绝不在调用方 Session 上做 begin_nested()
-    mem_hit = _mem_get(cache_key)
+    engine_id = _resolve_engine_id(db)
+
+    # 1. 优先命中进程内存缓存（按 engine_id 隔离，0 DB 连接 / 0 fsync）
+    mem_hit = _mem_get(engine_id, cache_key)
     if mem_hit is not None:
         meta, payload = mem_hit
-        row_id: int | None = None
-        db_check_ok = False
-        try:
-            with isolated_short_session(db) as rdb:
-                found_id = rdb.scalar(select(IdentifyCache.id).where(IdentifyCache.cache_key == cache_key))
-                row_id = int(found_id) if found_id is not None else None
-                db_check_ok = True
-        except SQLAlchemyError as exc:
-            logger.debug("identify_cache 内存命中核验跳过(保留内存缓存) key=%s: %s", cache_key[:10], exc)
-            row_id = -1  # 锁错/瞬时 DB 错：不剔除有效内存缓存
-
-        if not db_check_ok or row_id is not None:
-            if db_check_ok and row_id is not None and row_id > 0 and not sqlite_session_holds_write_lock(db):
-                try:
-                    with isolated_short_session(db) as wdb:
-                        wdb.execute(
-                            update(IdentifyCache)
-                            .where(IdentifyCache.id == row_id)
-                            .values(hits=func.coalesce(IdentifyCache.hits, 0) + 1)
-                        )
-                        wdb.commit()
-                except SQLAlchemyError as exc:
-                    logger.debug("identify_cache 内存命中回写 hits 跳过 key=%s: %s", cache_key[:10], exc)
-            with _STATS_LOCK:
-                _SESSION_STATS["hits"] += 1
-            logger.info(
-                "identify_cache 命中(memory) key=%s title=%s tmdb_id=%s",
-                cache_key[:10],
-                meta.get("title"),
-                meta.get("tmdb_id"),
-            )
-            return IdentifyCacheHit(
-                media_type=str(meta.get("media_type") or ""),
-                title=str(meta.get("title") or ""),
-                year=meta.get("year"),
-                tmdb_id=str(meta.get("tmdb_id") or ""),
-                season=meta.get("season"),
-                stage="tmdb",
-                confidence=float(meta.get("confidence") or 0.0),
-                payload=payload,
-                source="memory",
-            )
-        # DB 确认已不存在该行（已清理或位于不同测试库），剔除内存条目后回落 DB 查询
-        with _MEM_LOCK:
-            _MEM_CACHE.pop(cache_key, None)
+        _record_pending_hit(db, engine_id, cache_key)
+        with _STATS_LOCK:
+            _SESSION_STATS["hits"] += 1
+        logger.info(
+            "identify_cache 命中(memory) key=%s title=%s tmdb_id=%s",
+            cache_key[:10],
+            meta.get("title"),
+            meta.get("tmdb_id"),
+        )
+        return IdentifyCacheHit(
+            media_type=str(meta.get("media_type") or ""),
+            title=str(meta.get("title") or ""),
+            year=meta.get("year"),
+            tmdb_id=str(meta.get("tmdb_id") or ""),
+            season=meta.get("season"),
+            stage="tmdb",
+            confidence=float(meta.get("confidence") or 0.0),
+            payload=payload,
+            source="memory",
+        )
 
     # 2. 数据库持久层查询（独立短会话，绝不触碰调用方事务）
     row: IdentifyCache | None = None
@@ -229,18 +330,8 @@ def lookup_identify_cache(
             logger.warning("identify_cache payload 解析失败 key=%s: %s", cache_key[:10], exc)
             payload = {}
 
+    _record_pending_hit(db, engine_id, cache_key)
     next_hits = int(row.hits or 0) + 1
-    if not sqlite_session_holds_write_lock(db):
-        try:
-            with isolated_short_session(db) as wdb:
-                wdb.execute(
-                    update(IdentifyCache)
-                    .where(IdentifyCache.id == int(row.id))
-                    .values(hits=func.coalesce(IdentifyCache.hits, 0) + 1)
-                )
-                wdb.commit()
-        except SQLAlchemyError as exc:
-            logger.debug("identify_cache 更新 hits 跳过 key=%s: %s", cache_key[:10], exc)
 
     remaining_s = float(eff_ttl * 86400)
     if updated_at is not None:
@@ -253,7 +344,7 @@ def lookup_identify_cache(
         "season": row.season,
         "confidence": float(row.confidence or 0.0),
     }
-    _mem_set(cache_key, meta, payload, ttl_seconds=remaining_s)
+    _mem_set(engine_id, cache_key, meta, payload, ttl_seconds=remaining_s)
 
     with _STATS_LOCK:
         _SESSION_STATS["hits"] += 1
@@ -337,6 +428,7 @@ def save_identify_cache(
             wdb.commit()
             wdb.expunge(row)
         _mem_set(
+            _resolve_engine_id(db),
             cache_key,
             {
                 "media_type": str(media_type or "")[:16],
@@ -358,7 +450,15 @@ def save_identify_cache(
 def get_identify_cache_stats(db: Session) -> dict[str, Any]:
     """返回缓存总数、总命中数、命中率与最早一条时间。"""
     total = int(db.scalar(select(func.count(IdentifyCache.id))) or 0)
-    total_hits = int(db.scalar(select(func.coalesce(func.sum(IdentifyCache.hits), 0))) or 0)
+    db_hits = int(db.scalar(select(func.coalesce(func.sum(IdentifyCache.hits), 0))) or 0)
+    cur_engine_id = _resolve_engine_id(db)
+    with _HITS_LOCK:
+        pending_hits = sum(
+            int(cnt)
+            for (eid, _ck), (_bind, cnt) in _PENDING_HITS.items()
+            if eid == cur_engine_id
+        )
+    total_hits = db_hits + pending_hits
     oldest_at = db.scalar(select(func.min(IdentifyCache.created_at)))
     denom = total + total_hits
     hit_rate = round(total_hits / denom, 4) if denom > 0 else 0.0
@@ -399,6 +499,7 @@ __all__ = [
     "IdentifyCacheHit",
     "build_identify_cache_key",
     "clear_memory_cache",
+    "flush_pending_identify_hits",
     "get_cache_ttl_days",
     "get_identify_cache_stats",
     "lookup_identify_cache",

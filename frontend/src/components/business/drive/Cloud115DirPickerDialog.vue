@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronRight, Folder, FolderOpen, FolderPlus, Home, Loader2, RefreshCw, Search, X } from 'lucide-vue-next'
 import { browseStorageDir, mkdirInStorage } from '@/api/organizeHub'
 import { Button } from '@/components/ui/button'
@@ -180,15 +181,7 @@ function close() {
   emit('update:open', false)
 }
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open) {
-    close()
-  }
-}
-
-onMounted(() => window.addEventListener('keydown', handleKeydown))
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown)
   loadAbort?.abort()
   loadAbort = null
 })
@@ -207,23 +200,14 @@ watch(
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition
-      enter-active-class="transition duration-200 ease-out"
-      enter-from-class="opacity-0"
-      enter-to-class="opacity-100"
-      leave-active-class="transition duration-150 ease-in"
-      leave-from-class="opacity-100"
-      leave-to-class="opacity-0"
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-xl"
+      z-class="z-[70]"
+      content-class="max-h-[82dvh]"
+      @close="close"
     >
-      <div
-        v-if="open"
-        class="modal-backdrop fixed inset-0 z-[70] flex items-center justify-center p-3 sm:p-6"
-        @click.self="close"
-      >
-        <div
-          class="modal-surface flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
-        >
           <!-- Header -->
           <div class="modal-header flex items-center justify-between gap-3 px-5 py-4">
             <div class="min-w-0">
@@ -383,8 +367,5 @@ watch(
               </Button>
             </div>
           </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+        </BaseModal>
 </template>

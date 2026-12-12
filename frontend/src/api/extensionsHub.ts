@@ -15,6 +15,8 @@ export type PlaybackRecord = {
   total_ms: number
   resolve_ms: number
   link_ms: number
+  stream_ms?: number
+  ttfb_ms?: number
   error_stage: string | null
   error_reason: string | null
   created_at: string
@@ -166,6 +168,51 @@ export async function createDoubanSub(payload: {
   auto_create_task?: boolean
 }) {
   const { data } = await http.post<DoubanSub>('/subscriptions/douban', payload, SILENT)
+  return data
+}
+
+export type DoubanSubItem = {
+  id: number
+  subscription_id: number
+  douban_id: string
+  title: string
+  year: number | null
+  rating: number | null
+  media_type: string | null
+  tmdb_id: number | null
+  poster_url: string | null
+  status: string
+  linked_task_id: number | null
+  created_at: string
+}
+
+export async function updateDoubanSub(
+  id: number,
+  payload: Partial<{
+    name: string
+    main_category: string
+    sub_category: string
+    top_n: number
+    min_rating: number
+    enabled: boolean
+    auto_create_task: boolean
+  }>,
+) {
+  const { data } = await http.patch<DoubanSub>(`/subscriptions/douban/${id}`, payload, SILENT)
+  return data
+}
+
+export async function fetchDoubanSubItems(id: number) {
+  const { data } = await http.get<DoubanSubItem[]>(`/subscriptions/douban/${id}/items`)
+  return data
+}
+
+export async function createTaskFromDoubanItem(itemId: number, payload?: { shareurl?: string; savepath?: string; account_name?: string }) {
+  const { data } = await http.post<{ ok: boolean; task_id: number | null; message: string }>(
+    `/subscriptions/douban/items/${itemId}/create-task`,
+    payload || {},
+    SILENT,
+  )
   return data
 }
 

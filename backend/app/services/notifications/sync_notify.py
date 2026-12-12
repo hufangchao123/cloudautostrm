@@ -191,15 +191,19 @@ def send_sync_execution_notification(
         target = f"{getattr(task, 'target_type', '')}:{getattr(task, 'target_path', '')}"
 
         def _dispatch(content_text: str) -> None:
+            ev_key = "sync_failed" if status == "failed" else "sync_done"
+            ev_ctx = {"task_name": name, "status": status, "summary": content_text}
             if async_dispatch:
                 send_runtime_async(
                     SYNC_NOTIFY_TITLE,
                     content_text,
+                    event_key=ev_key,
+                    ctx=ev_ctx,
                     bind=db.get_bind(),
                     job_name=f"同步通知:{name[:24]}",
                 )
             else:
-                send_runtime(db, SYNC_NOTIFY_TITLE, content_text)
+                send_runtime(db, SYNC_NOTIFY_TITLE, content_text, event_key=ev_key, ctx=ev_ctx)
 
         if status == "failed":
             stage = str(getattr(execution, "stage", "") or "")

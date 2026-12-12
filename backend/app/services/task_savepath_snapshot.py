@@ -12,46 +12,13 @@ from app.extensions.runtime.guessit_fallback import guessit_episode_numbers
 from app.models.drive_account import DriveAccount
 from app.models.task import Task
 from app.models.task_savepath_snapshot import TaskSavepathSnapshot
+from app.services.media_parser import VIDEO_EXTS_WITH_CAS, summarize_directory_episodes
 from app.services.tmdb_cache import get_tmdb_detail_cached
 import logging
 logger = logging.getLogger(__name__)
 
 
-_VIDEO_EXTS = {
-    ".3g2",
-    ".3gp",
-    ".asf",
-    ".mp4",
-    ".mkv",
-    ".avi",
-    ".divx",
-    ".f4v",
-    ".flv",
-    ".m4v",
-    ".m2t",
-    ".m2ts",
-    ".mk3d",
-    ".mov",
-    ".mp2ts",
-    ".mpeg",
-    ".mpg",
-    ".mts",
-    ".ogm",
-    ".ogv",
-    ".qt",
-    ".rm",
-    ".rmvb",
-    ".tp",
-    ".trp",
-    ".ts",
-    ".vob",
-    ".webm",
-    ".wmv",
-    ".xvid",
-    ".iso",
-    ".cas",
-    ".zip"
-}
+_VIDEO_EXTS = VIDEO_EXTS_WITH_CAS | frozenset({".zip"})
 
 
 def _normalize_savepath(savepath: str | None) -> str | None:
@@ -209,6 +176,13 @@ def resolve_saved_latest_progress(
 
     tv_seasons = _pick_tv_seasons(detail)
     tv_seasons_full = detail.get("seasons_full") if isinstance(detail.get("seasons_full"), list) else None
+    savepath_ctx = str(getattr(task, "savepath", "") or "").strip() or str(getattr(task, "taskname", "") or "").strip()
+    video_names = [
+        str(item.get("file_name") or "").strip()
+        for item in files
+        if isinstance(item, dict) and str(item.get("file_name") or "").strip() and _is_video_name(str(item.get("file_name") or "").strip())
+    ]
+    dir_summary = summarize_directory_episodes(video_names, parent_dir=savepath_ctx) if video_names else None
     best_key: tuple[int, int] | None = None
     best_name: str | None = None
     for item in files:
@@ -217,7 +191,13 @@ def resolve_saved_latest_progress(
         name = str(item.get("file_name") or "").strip()
         if not name or not _is_video_name(name):
             continue
-        season, episode = guessit_episode_numbers(name, tv_seasons=tv_seasons, tv_seasons_full=tv_seasons_full)
+        season, episode = guessit_episode_numbers(
+            name,
+            tv_seasons=tv_seasons,
+            tv_seasons_full=tv_seasons_full,
+            parent_dir=savepath_ctx,
+            dir_summary=dir_summary,
+        )
         if season is None or episode is None:
             continue
         try:

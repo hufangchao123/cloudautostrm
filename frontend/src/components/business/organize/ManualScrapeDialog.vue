@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, reactive, ref, watch } from 'vue'
 import {
   CheckCircle2,
@@ -163,13 +164,14 @@ function close() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open && context"
-      class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-      @click.self="close"
+  <BaseModal
+      :open="Boolean(open && context)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-[85]"
+      @close="close"
     >
-      <div class="modal-surface flex max-h-[91dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+      <template v-if="open && context">
         <!-- Header -->
         <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="min-w-0">
@@ -340,7 +342,6 @@ function close() {
             确认刮削
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </template>
+    </BaseModal>
 </template>

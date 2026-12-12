@@ -29,8 +29,10 @@ import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import { Button } from '@/components/ui/button'
 import ManualOrganizeDrawer, { type ManualOrganizeContext } from '@/components/business/organize/ManualOrganizeDrawer.vue'
 import ThoroughDeleteDialog, { type ThoroughDeleteTarget } from '@/components/business/organize/ThoroughDeleteDialog.vue'
-import { fetchOrganizeRecords } from '@/api/organizeHub'
+import OrganizeRunDrawer from '@/components/business/monitor/OrganizeRunDrawer.vue'
+import { fetchOrganizeRecords, fetchOrganizeWorkItems } from '@/api/organizeHub'
 import { useAgentDrawer } from '@/composables/useAgentDrawer'
+import { useDriveTopologyMode } from '@/composables/useDriveTopologyMode'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
 import { formatBytes } from '@/lib/capacity'
@@ -49,6 +51,12 @@ const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
 const { openDrawer: openAgentDrawer } = useAgentDrawer()
+const topology = useDriveTopologyMode()
+const showAccountFilter = computed(
+  () =>
+    accounts.value.length > 0
+    && !(topology.isReady.value && topology.mode.value === 'single' && accounts.value.length <= 1 && !filters.account_name),
+)
 
 const PREF_KEY = 'cloudautostrm_organize_records_pref_v1'
 function loadPref(): { group_by: 'item' | 'work'; page_size: number } {
@@ -113,6 +121,47 @@ const organizeDrawerOpen = ref(false)
 const organizeContext = ref<ManualOrganizeContext | null>(null)
 const deleteDialogOpen = ref(false)
 const deleteTarget = ref<ThoroughDeleteTarget | null>(null)
+const confirmRunDrawer = reactive({
+  open: false,
+  taskId: 0,
+  taskName: '',
+  selectedRunId: null as number | null,
+})
+
+function findConfirmableMonitorSample(work: OrganizeWorkGroup): OrganizeRecordItem | null {
+  if (!work || Number(work.needs_confirm_count || 0) <= 0) return null
+  const samples = work.sample_items || []
+  const preferred = samples.find(
+    (s) => s.source_kind === 'monitor' && Boolean(s.task_id) && s.status === 'needs_confirm',
+  )
+  if (preferred) return preferred
+  return samples.find((s) => s.source_kind === 'monitor' && Boolean(s.task_id)) || null
+}
+
+function openConfirmDrawer(taskId: number, taskName?: string | null, runId?: number | null) {
+  openMenuId.value = null
+  confirmRunDrawer.taskId = taskId
+  confirmRunDrawer.taskName = String(taskName || '').trim() || `任务 #${taskId}`
+  confirmRunDrawer.selectedRunId = runId && runId > 0 ? runId : null
+  confirmRunDrawer.open = true
+}
+
+function openConfirmDrawerForWork(work: OrganizeWorkGroup) {
+  const sample = findConfirmableMonitorSample(work)
+  if (!sample?.task_id) return
+  openConfirmDrawer(sample.task_id, sample.task_name || work.title, sample.run_id)
+}
+
+function openConfirmDrawerForRecord(rec: OrganizeRecordItem) {
+  if (rec.source_kind !== 'monitor' || !rec.task_id) return
+  openConfirmDrawer(rec.task_id, rec.task_name || rec.title, rec.run_id)
+}
+
+function closeConfirmDrawer() {
+  confirmRunDrawer.open = false
+  confirmRunDrawer.selectedRunId = null
+  void loadRecords()
+}
 
 const selectedSet = computed(() => new Set(selectedIds.value))
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / filters.page_size)))
@@ -267,9 +316,28 @@ function openManualOrganizeForRecord(rec: OrganizeRecordItem) {
   organizeDrawerOpen.value = true
 }
 
+const selectedRecords = computed(() => items.value.filter((r) => selectedSet.value.has(r.record_id)))
+const hasMixedBatchSelection = computed(() => {
+  const list = selectedRecords.value
+  if (list.length <= 1) return false
+  const firstKind = list[0].storage_kind
+  const firstAcc = firstKind === 'local' ? '' : (list[0].account_name || '')
+  return list.some((r) => r.storage_kind !== firstKind || (r.storage_kind !== 'local' && (r.account_name || '') !== firstAcc))
+})
+const loadingWorkKey = ref<string | null>(null)
+
 function openBatchManualOrganize(records: OrganizeRecordItem[]) {
   if (!records.length) return
   const first = records[0]
+  const firstKind = first.storage_kind
+  const firstAcc = firstKind === 'local' ? '' : (first.account_name || '')
+  const mixed = records.some(
+    (r) => r.storage_kind !== firstKind || (r.storage_kind !== 'local' && (r.account_name || '') !== firstAcc),
+  )
+  if (mixed) {
+    toast.error('批量重整不支持跨网盘账号或云盘与本地混选，请分别勾选同一存储源下的记录')
+    return
+  }
   organizeContext.value = {
     storage_kind: first.storage_kind,
     storage_label: first.storage_label,
@@ -292,6 +360,23 @@ function openBatchManualOrganize(records: OrganizeRecordItem[]) {
     })),
   }
   organizeDrawerOpen.value = true
+}
+
+async function reorganizeWork(work: OrganizeWorkGroup) {
+  if (!work.work_key || loadingWorkKey.value) return
+  loadingWorkKey.value = work.work_key
+  try {
+    const res = await fetchOrganizeWorkItems(work.work_key, 500)
+    const fullItems = res.items?.length ? res.items : work.sample_items
+    if (res.truncated) {
+      toast.info(`该作品共 ${res.total} 条记录，已载入最新前 ${fullItems.length} 条进入手动整理`)
+    }
+    openBatchManualOrganize(fullItems)
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '拉取作品全集记录失败'))
+  } finally {
+    loadingWorkKey.value = null
+  }
 }
 
 function handoffToAi(rec: OrganizeRecordItem) {
@@ -500,7 +585,7 @@ onBeforeUnmount(() => {
 
           <!-- 账号 & 来源筛选 -->
           <select
-            v-if="accounts.length"
+            v-if="showAccountFilter"
             v-model="filters.account_name"
             class="h-9 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs"
             @change="setFilterAndReload('account_name', filters.account_name)"
@@ -550,6 +635,7 @@ onBeforeUnmount(() => {
                 { key: 'all', label: '全部状态', badge: 0 },
                 { key: 'needs_confirm', label: '待确认', badge: counts.needs_confirm, alert: true },
                 { key: 'failed', label: '失败', badge: counts.failed, alert: true },
+                { key: 'skipped', label: '已跳过', badge: counts.skipped || 0 },
                 { key: 'success', label: '成功', badge: 0 },
                 { key: 'today', label: '今天', badge: counts.today },
               ]"
@@ -666,7 +752,7 @@ onBeforeUnmount(() => {
                     <HardDrive v-else class="h-3 w-3 text-emerald-500" />
                     {{ w.storage_label }}
                   </span>
-                  <span class="rounded-full bg-[hsl(var(--muted)/0.5)] px-2 py-0.5">共 {{ w.item_count }} 集/文件</span>
+                  <span class="rounded-full bg-[hsl(var(--muted)/0.5)] px-2 py-0.5">共 {{ w.item_count }} 条记录</span>
                   <span v-if="w.total_size > 0">{{ formatBytes(w.total_size) }}</span>
                   <span v-if="w.needs_confirm_count > 0" class="rounded-full bg-rose-500/12 px-2 py-0.5 font-medium text-rose-600 dark:text-rose-400">
                     待确认 {{ w.needs_confirm_count }}
@@ -686,8 +772,26 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="canWrite" class="flex shrink-0 flex-wrap items-center gap-1.5">
-              <Button variant="outline" size="sm" class="h-7.5 rounded-xl px-2.5 text-xs" @click="openBatchManualOrganize(w.sample_items)">
-                <Wand2 class="mr-1 h-3 w-3" />
+              <Button
+                v-if="findConfirmableMonitorSample(w)"
+                variant="outline"
+                size="sm"
+                data-testid="work-direct-confirm-btn"
+                class="h-7.5 rounded-xl border-[#E5B869]/65 bg-[#E5B869]/18 px-2.5 text-xs font-medium text-amber-900 hover:border-[#E5B869] hover:bg-[#E5B869]/28 dark:text-[#E5B869]"
+                @click="openConfirmDrawerForWork(w)"
+              >
+                <CheckCircle2 class="mr-1 h-3 w-3" />
+                去校对确认
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                class="h-7.5 rounded-xl px-2.5 text-xs"
+                :disabled="loadingWorkKey === w.work_key"
+                @click="reorganizeWork(w)"
+              >
+                <Loader2 v-if="loadingWorkKey === w.work_key" class="mr-1 h-3 w-3 animate-spin" />
+                <Wand2 v-else class="mr-1 h-3 w-3" />
                 整部重整
               </Button>
               <Button
@@ -847,6 +951,16 @@ onBeforeUnmount(() => {
 
                 <div class="hidden shrink-0 items-center gap-1 md:flex">
                   <button
+                    v-if="canWrite && rec.status === 'needs_confirm' && rec.source_kind === 'monitor' && rec.task_id"
+                    type="button"
+                    data-testid="record-direct-confirm-btn"
+                    class="inline-flex h-7 items-center gap-1 rounded-lg border border-[#E5B869]/65 bg-[#E5B869]/18 px-2 text-[11px] font-medium text-amber-900 transition hover:border-[#E5B869] hover:bg-[#E5B869]/28 dark:text-[#E5B869] cursor-pointer"
+                    @click="openConfirmDrawerForRecord(rec)"
+                  >
+                    <CheckCircle2 class="h-3 w-3" />
+                    <span>去校对确认</span>
+                  </button>
+                  <button
                     type="button"
                     class="inline-flex h-7 items-center gap-1 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2 text-[11px] font-medium text-[hsl(var(--foreground)/0.9)] transition hover:border-[hsl(var(--primary)/0.45)] hover:bg-[hsl(var(--primary)/0.08)] hover:text-[hsl(var(--primary))] cursor-pointer"
                     title="交给 AI 助手诊断整理"
@@ -888,6 +1002,16 @@ onBeforeUnmount(() => {
                     v-if="openMenuId === rec.record_id"
                     class="absolute right-0 top-8 z-20 w-40 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-1.5 shadow-xl text-xs"
                   >
+                    <button
+                      v-if="canWrite && rec.status === 'needs_confirm' && rec.source_kind === 'monitor' && rec.task_id"
+                      type="button"
+                      data-testid="record-mobile-direct-confirm-btn"
+                      class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 font-medium text-amber-800 hover:bg-[#E5B869]/18 dark:text-[#E5B869]"
+                      @click="openConfirmDrawerForRecord(rec)"
+                    >
+                      <CheckCircle2 class="h-3.5 w-3.5" />
+                      去校对确认
+                    </button>
                     <button type="button" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[hsl(var(--accent))]" @click="handoffToAi(rec)">
                       <Sparkles class="h-3.5 w-3.5 text-[hsl(var(--primary))]" />
                       AI 助手整理
@@ -998,10 +1122,12 @@ onBeforeUnmount(() => {
         size="sm"
         variant="outline"
         class="h-7 rounded-full text-xs"
-        @click="openBatchManualOrganize(items.filter((r) => selectedSet.has(r.record_id)))"
+        :disabled="hasMixedBatchSelection"
+        :title="hasMixedBatchSelection ? '跨账号或云盘与本地混选不支持批量重整' : '批量重新整理已选记录'"
+        @click="openBatchManualOrganize(selectedRecords)"
       >
         <Wand2 class="mr-1 h-3.5 w-3.5" />
-        批量重整
+        {{ hasMixedBatchSelection ? '跨源不可批量重整' : '批量重整' }}
       </Button>
       <Button
         size="sm"
@@ -1022,8 +1148,16 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- 全站复用：手动整理抽屉 + 三档防复活删除弹窗 -->
+    <!-- 全站复用：手动整理抽屉 + 三档防复活删除弹窗 + 监控运行校对抽屉 -->
     <ManualOrganizeDrawer v-model:open="organizeDrawerOpen" :context="organizeContext" @applied="loadRecords" />
     <ThoroughDeleteDialog v-model:open="deleteDialogOpen" :target="deleteTarget" @deleted="loadRecords" />
+    <OrganizeRunDrawer
+      :open="confirmRunDrawer.open"
+      :task-id="confirmRunDrawer.taskId"
+      :task-name="confirmRunDrawer.taskName"
+      :selected-run-id="confirmRunDrawer.selectedRunId"
+      @close="closeConfirmDrawer"
+      @changed="loadRecords"
+    />
   </div>
 </template>

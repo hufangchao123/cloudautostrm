@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { useToast } from '@/composables/useToast'
 import { formatTime } from '@/lib/monitorOrganize'
 
+const props = withDefaults(defineProps<{ hideRefresh?: boolean }>(), { hideRefresh: false })
 const { toast } = useToast()
 const loading = ref(false)
 const hours = ref(24)
@@ -22,12 +23,33 @@ async function loadCalendar() {
   }
 }
 
-function heatClass(cell: { has_conflict: boolean; fire_count: number }) {
+defineExpose({ refresh: loadCalendar, loading })
+
+type HeatmapCell = SchedulerCalendarResult['hourly_heatmap'][number] & {
+  heavy_fire_count?: number
+  light_fire_count?: number
+  heavy_max_per_minute?: number
+}
+
+function heatClass(cell: HeatmapCell) {
+  const heavyCount = cell.heavy_fire_count ?? cell.fire_count
   if (cell.has_conflict) return 'bg-rose-500/85 text-white ring-1 ring-rose-400'
-  if (cell.fire_count >= 12) return 'bg-amber-500/75 text-white'
-  if (cell.fire_count >= 4) return 'bg-primary/65 text-primary-foreground'
-  if (cell.fire_count > 0) return 'bg-primary/25 text-foreground'
+  if (heavyCount >= 12) return 'bg-amber-500/75 text-white'
+  if (heavyCount >= 4) return 'bg-primary/65 text-primary-foreground'
+  if (heavyCount > 0) return 'bg-primary/25 text-foreground'
+  if (cell.fire_count > 0) return 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
   return 'bg-muted/60 text-muted-foreground'
+}
+
+function heatTooltip(cell: HeatmapCell) {
+  if (cell.heavy_fire_count != null && cell.light_fire_count != null) {
+    return `${cell.date_label} ${cell.hour_label} · 业务重任务 ${cell.heavy_fire_count} 次 · 轻巡检 ${cell.light_fire_count} 次 · 峰值 ${cell.max_per_minute}/分`
+  }
+  return `${cell.date_label} ${cell.hour_label} · 触发 ${cell.fire_count} 次 · 峰值 ${cell.max_per_minute}/分`
+}
+
+function jobTier(job: SchedulerCalendarResult['jobs'][number]): 'light' | 'heavy' {
+  return (job as any)?.job_tier === 'light' ? 'light' : 'heavy'
 }
 
 onMounted(() => void loadCalendar())
@@ -50,7 +72,7 @@ onMounted(() => void loadCalendar())
           <option :value="24">未来 24 小时</option>
           <option :value="48">未来 48 小时</option>
         </select>
-        <Button size="sm" variant="outline" :disabled="loading" @click="loadCalendar">
+        <Button v-if="!props.hideRefresh" size="sm" variant="outline" :disabled="loading" @click="loadCalendar">
           <RefreshCw class="mr-1.5 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
           刷新
         </Button>
@@ -84,23 +106,32 @@ onMounted(() => void loadCalendar())
 
     <!-- 24 小时热力条 -->
     <div class="glass-card p-4 space-y-3">
-      <div class="flex items-center justify-between">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2 text-sm font-semibold">
           <Clock class="h-4 w-4 text-primary" />
           <span>{{ hours }} 小时触发热力条</span>
         </div>
-        <span class="text-[11px] text-muted-foreground">红色表示该小时内存在单分钟 ≥3 个任务并发冲突</span>
+        <div class="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
+          <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-xs bg-primary/65" />业务重任务</span>
+          <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-xs bg-sky-500/35" />仅轻巡检</span>
+          <span class="inline-flex items-center gap-1"><i class="h-2 w-2 rounded-xs bg-rose-500" />单分钟 ≥3 任务冲突</span>
+        </div>
       </div>
       <div class="grid grid-cols-6 gap-1.5 sm:grid-cols-12">
         <div
-          v-for="cell in data?.hourly_heatmap || []"
+          v-for="cell in (data?.hourly_heatmap || []) as HeatmapCell[]"
           :key="cell.hour_iso"
           class="flex flex-col items-center justify-center rounded-lg px-1.5 py-2 text-center transition"
           :class="heatClass(cell)"
-          :title="`${cell.date_label} ${cell.hour_label} · 触发 ${cell.fire_count} 次 · 峰值 ${cell.max_per_minute}/分`"
+          :title="heatTooltip(cell)"
         >
           <span class="font-mono text-[10px] font-semibold">{{ cell.hour_label }}</span>
-          <span class="text-[10px] opacity-90">{{ cell.fire_count }}次</span>
+          <span class="text-[10px] opacity-90">
+            {{ cell.heavy_fire_count != null ? `重 ${cell.heavy_fire_count}` : `${cell.fire_count}次` }}
+          </span>
+          <span v-if="(cell.light_fire_count ?? 0) > 0" class="text-[9px] opacity-75">
+            轻 {{ cell.light_fire_count }}
+          </span>
         </div>
       </div>
     </div>
@@ -153,7 +184,15 @@ onMounted(() => void loadCalendar())
           <tbody class="divide-y divide-border/50">
             <tr v-for="job in data?.jobs || []" :key="job.id" class="hover:bg-muted/25">
               <td class="px-4 py-2.5">
-                <div class="font-medium text-foreground">{{ job.name }}</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-medium text-foreground">{{ job.name }}</span>
+                  <span
+                    class="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                    :class="jobTier(job) === 'light' ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300' : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'"
+                  >
+                    {{ jobTier(job) === 'light' ? '轻巡检' : '重任务' }}
+                  </span>
+                </div>
                 <div class="font-mono text-[10px] text-muted-foreground">{{ job.id }}</div>
               </td>
               <td class="px-3 py-2.5 font-mono text-[11px] text-muted-foreground">{{ job.trigger }}</td>

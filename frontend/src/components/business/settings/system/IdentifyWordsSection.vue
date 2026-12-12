@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -19,14 +20,24 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
-import { fetchGlobalIdentifyWords, testIdentify, updateGlobalIdentifyWords } from '@/api/monitorOrganize'
+import {
+  fetchGlobalIdentifyWords,
+  fetchTmdbTvEpisodeGroups,
+  testIdentify,
+  updateGlobalIdentifyWords,
+} from '@/api/monitorOrganize'
 import { searchTMDB } from '@/api/media'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { useAuthStore } from '@/stores/auth'
 import type { TMDBBrief } from '@/types/media'
-import type { GlobalIdentifyWordRule, GlobalIdentifyWordRuleType, IdentifyTestResult } from '@/types/monitorOrganize'
+import type {
+  GlobalIdentifyWordRule,
+  GlobalIdentifyWordRuleType,
+  IdentifyTestResult,
+  TmdbEpisodeGroupItem,
+} from '@/types/monitorOrganize'
 
 const { toast } = useToast()
 const auth = useAuthStore()
@@ -134,6 +145,33 @@ function pickTmdbForRule(item: TMDBBrief) {
 
 const isDirty = computed(() => JSON.stringify(rules.value) !== savedSnapshot.value)
 
+// v3.3.0 WP-2.1: 按 tmdb_id 缓存已加载的 TMDB 剧集组列表
+const episodeGroupsByTmdb = reactive<Record<number, TmdbEpisodeGroupItem[]>>({})
+const loadingEpisodeGroups = reactive<Record<number, boolean>>({})
+
+async function loadEpisodeGroupsForRule(rule: GlobalIdentifyWordRule) {
+  const tid = Number(rule.tmdb_id || 0)
+  if (!tid || tid <= 0) {
+    toast.info('请先填写或搜索选择有效的 TMDB ID')
+    return
+  }
+  if (loadingEpisodeGroups[tid]) return
+  loadingEpisodeGroups[tid] = true
+  try {
+    const res = await fetchTmdbTvEpisodeGroups(tid)
+    episodeGroupsByTmdb[tid] = res.groups || []
+    if (!episodeGroupsByTmdb[tid].length) {
+      toast.info(`TMDB #${tid} 暂无额外剧集组（继续使用默认标准季即可）`)
+    } else {
+      toast.success(`已加载 ${episodeGroupsByTmdb[tid].length} 个 TMDB 剧集组`)
+    }
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '加载 TMDB 剧集组失败'))
+  } finally {
+    loadingEpisodeGroups[tid] = false
+  }
+}
+
 function countByType(t: 'all' | GlobalIdentifyWordRuleType): number {
   if (t === 'all') return rules.value.length
   return rules.value.filter((r) => r.rule_type === t).length
@@ -162,6 +200,7 @@ async function loadRules() {
       tmdb_id: item.tmdb_id ?? null,
       media_type: item.media_type || 'auto',
       season: item.season ?? null,
+      episode_group_id: item.episode_group_id ?? null,
       episode_offset: Number(item.episode_offset || 0),
       note: item.note || '',
     }))
@@ -186,6 +225,7 @@ function addRule(preset?: Partial<GlobalIdentifyWordRule>) {
     tmdb_id: preset?.tmdb_id ?? null,
     media_type: preset?.media_type || 'tv',
     season: preset?.season ?? null,
+    episode_group_id: preset?.episode_group_id ?? null,
     episode_offset: preset?.episode_offset ?? 0,
     note: preset?.note || '',
   })
@@ -275,6 +315,7 @@ async function handleSave() {
       tmdb_id: r.rule_type === 'tmdb_bind' && r.tmdb_id ? Number(r.tmdb_id) : null,
       media_type: r.rule_type === 'tmdb_bind' ? (r.media_type || 'tv') : 'auto',
       season: r.rule_type === 'tmdb_bind' && r.season != null && String(r.season) !== '' ? Number(r.season) : null,
+      episode_group_id: r.rule_type === 'tmdb_bind' && r.episode_group_id ? String(r.episode_group_id).trim() : null,
       episode_offset: r.rule_type === 'ep_offset' ? Number(r.episode_offset || 0) : 0,
       note: String(r.note || '').trim(),
     }))
@@ -282,6 +323,7 @@ async function handleSave() {
     rules.value = (res.rules || []).map((item) => ({
       ...item,
       media_type: item.media_type || 'auto',
+      episode_group_id: item.episode_group_id ?? null,
       episode_offset: Number(item.episode_offset || 0),
     }))
     savedSnapshot.value = JSON.stringify(rules.value)
@@ -415,7 +457,7 @@ onMounted(() => void loadRules())
               <tr>
                 <td class="px-2.5 py-1.5 font-medium text-[hsl(var(--foreground))]">片名替换</td>
                 <td class="px-2.5 py-1.5">谐音防和谐目录、俗称简称</td>
-                <td class="px-2.5 py-1.5">左栏填错词 <code class="rounded bg-[hsl(var(--muted))] px-1">厚毁/油期-</code> → 右栏填正名 <code class="rounded bg-[hsl(var(--muted))] px-1">后会友期</code></td>
+                <td class="px-2.5 py-1.5">左栏填错词 <code class="rounded bg-[hsl(var(--muted))] px-1">QYN第二季</code> → 右栏填正名 <code class="rounded bg-[hsl(var(--muted))] px-1">庆余年</code></td>
               </tr>
               <tr>
                 <td class="px-2.5 py-1.5 font-medium text-[hsl(var(--foreground))]">正则替换</td>
@@ -497,7 +539,7 @@ onMounted(() => void loadRules())
             {{ activeCategory === 'all' ? '还没有配置片名纠正规则' : '当前分类暂无规则' }}
           </p>
           <p class="max-w-md text-xs text-[hsl(var(--muted-foreground))]">
-            遇到防和谐谐音目录（如「厚毁/油期-」）、综艺简称、固定错配或番剧绝对集号偏移时，添加一条规则全站自动生效。
+            遇到防和谐谐音目录（如「QYN第二季」）、综艺简称、固定错配或番剧绝对集号偏移时，添加一条规则全站自动生效。
           </p>
           <Button size="sm" class="mt-1 h-8 gap-1 text-xs" @click="addRule()">
             <Plus class="h-3.5 w-3.5" />
@@ -659,6 +701,43 @@ onMounted(() => void loadRules())
                   <Input v-model="rule.note" class="h-8 text-xs" placeholder="如：谐音目录直绑" />
                 </div>
               </div>
+              <div
+                v-if="rule.tmdb_id && Number(rule.tmdb_id) > 0 && rule.media_type !== 'movie'"
+                class="flex flex-wrap items-center gap-2 rounded-lg border border-[hsl(var(--border)/0.7)] bg-[hsl(var(--muted)/0.22)] px-2.5 py-2"
+              >
+                <span class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">TMDB 剧集组（可选）</span>
+                <select
+                  :value="rule.episode_group_id || ''"
+                  class="h-7 min-w-[180px] flex-1 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+                  @change="rule.episode_group_id = ($event.target as HTMLSelectElement).value || null"
+                >
+                  <option value="">默认标准季（不指定剧集组）</option>
+                  <option
+                    v-if="rule.episode_group_id && !(episodeGroupsByTmdb[Number(rule.tmdb_id)] || []).some((g) => g.id === rule.episode_group_id)"
+                    :value="rule.episode_group_id"
+                  >
+                    已绑定剧集组：{{ rule.episode_group_id }}
+                  </option>
+                  <option
+                    v-for="grp in (episodeGroupsByTmdb[Number(rule.tmdb_id)] || [])"
+                    :key="grp.id"
+                    :value="grp.id"
+                  >
+                    {{ grp.name }}（{{ grp.group_count }} 组 · {{ grp.episode_count }} 集）
+                  </option>
+                </select>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  class="h-7 shrink-0 px-2 text-xs"
+                  :disabled="Boolean(loadingEpisodeGroups[Number(rule.tmdb_id)])"
+                  @click="loadEpisodeGroupsForRule(rule)"
+                >
+                  <Loader2 v-if="loadingEpisodeGroups[Number(rule.tmdb_id)]" class="mr-1 h-3 w-3 animate-spin" />
+                  加载 TMDB 剧集组
+                </Button>
+              </div>
             </div>
 
             <div v-else-if="rule.rule_type === 'ep_offset'" class="grid grid-cols-1 gap-2 sm:grid-cols-12">
@@ -798,13 +877,14 @@ onMounted(() => void loadRules())
     </div>
 
     <!-- v2.41.3: 内嵌 TMDB 搜片弹窗（直绑 TMDB 规则一键选片回填 ID） -->
-    <Teleport to="body">
-      <div
-        v-if="tmdbPicker.open"
-        class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="tmdbPicker.open = false"
-      >
-        <div class="modal-surface flex max-h-[82dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(tmdbPicker.open)"
+      hide-header
+      width="max-w-lg"
+      z-class="z-[85]"
+      content-class="max-h-[82dvh]"
+      @close="tmdbPicker.open = false"
+    >
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3">
             <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">搜索 TMDB 并绑定到当前规则</h4>
             <button type="button" class="icon-action h-7 w-7" @click="tmdbPicker.open = false">
@@ -869,8 +949,6 @@ onMounted(() => void loadRules())
               </span>
             </button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
   </div>
 </template>

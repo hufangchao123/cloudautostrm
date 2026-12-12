@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
@@ -62,7 +61,7 @@ def _audit(db: Session, current: CurrentUser, request: Request, *, action: str, 
 
 @router.get("/accounts", response_model=list[HDHiveAccountOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_accounts(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
-    rows = db.scalars(select(HDHiveAccount).order_by(HDHiveAccount.id.asc())).all()
+    rows = hdhive_service.list_hdhive_accounts(db)
     return [_to_out(r) for r in rows]
 
 

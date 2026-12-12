@@ -24,41 +24,9 @@ from app.services.sync_task_triggers import run_linked_sync_tasks_blocking
 
 logger = logging.getLogger(__name__)
 
-_CAS_VIDEO_EXTS = {
-    ".3g2",
-    ".3gp",
-    ".asf",
-    ".mp4",
-    ".mkv",
-    ".avi",
-    ".divx",
-    ".f4v",
-    ".flv",
-    ".m4v",
-    ".m2t",
-    ".m2ts",
-    ".mk3d",
-    ".mov",
-    ".mp2ts",
-    ".mpeg",
-    ".mpg",
-    ".mts",
-    ".ogm",
-    ".ogv",
-    ".qt",
-    ".rm",
-    ".rmvb",
-    ".tp",
-    ".trp",
-    ".ts",
-    ".vob",
-    ".webm",
-    ".wmv",
-    ".xvid",
-    ".iso",
-    ".cas",
-    ".zip"
-}
+from app.services.media_parser.types import VIDEO_EXTS_WITH_CAS as _MP_VIDEO_EXTS_WITH_CAS
+
+_CAS_VIDEO_EXTS = _MP_VIDEO_EXTS_WITH_CAS | frozenset({".zip"})
 
 
 def _norm_abs_path(value: str) -> str:
@@ -562,10 +530,6 @@ def run_drama_linked_batch_pipeline(
             f"account_id={int(item.account_id)} savepath={item.savepath}"
         )
 
-    log.section("联动等待")
-    time.sleep(2.0)
-    log.line("OK: sleep=2.0s")
-
     successful_pre_refreshes = _run_pre_sync_lsdir_refresh_stage(
         items=batch_items,
         source=source,
@@ -583,17 +547,62 @@ def run_drama_linked_batch_pipeline(
         sync_task_uids_override=sync_task_uids,
     )
 
-    delta_by_account, account_base_path, cas_base_path_by_account = _build_linked_stage_context(
-        items=batch_items,
-        sync_results=sync_results,
+    # v2.66.0 (INV-32): 检查 IngestOwnership——无下游跨盘同步且落入活跃监控源目录时移交监控整理，
+    # 不做全量 rebuild_dl302_strm 也不提前刷 Emby，仅置脏目录并 wake_monitor=True
+    monitor_owned_ids: set[tuple[int, str]] = set()
+    try:
+        from app.services.ingest_ownership import resolve_ingest_ownership
+
+        with SessionLocal() as odb:
+            for item in batch_items:
+                acc_row = odb.get(DriveAccount, int(item.account_id)) if int(item.account_id or 0) > 0 else None
+                acc_nm = str(getattr(acc_row, "name", "") or "")
+                own = resolve_ingest_ownership(odb, account_name=acc_nm, savepath=item.savepath)
+                if own.is_monitor_owned:
+                    monitor_owned_ids.add((int(item.account_id), str(item.savepath or "").strip()))
+    except Exception as own_exc:
+        logger.debug("drama_linked_pipeline resolve_ingest_ownership skipped: %s", own_exc)
+
+    all_monitor_handoff = (not sync_results) and bool(batch_items) and all(
+        (int(it.account_id), str(it.savepath or "").strip()) in monitor_owned_ids for it in batch_items
     )
-    cas_tasks, strm_result = run_cas_strm_stage(
-        delta_by_account=delta_by_account,
-        account_base_path=account_base_path,
-        cas_base_path_by_account=cas_base_path_by_account,
-        source=source,
-        log=log,
-    )
+    if all_monitor_handoff:
+        cas_tasks, strm_result = [], {"ok": True, "skipped": True, "reason": "monitor_owned_handoff"}
+        log.line("INFO: 追剧落点属于活跃监控源且无下游跨盘同步，已按 IngestOwnership 移交监控整理（跳过提前刷库）")
+    else:
+        delta_by_account, account_base_path, cas_base_path_by_account = _build_linked_stage_context(
+            items=batch_items,
+            sync_results=sync_results,
+        )
+        cas_tasks, strm_result = run_cas_strm_stage(
+            delta_by_account=delta_by_account,
+            account_base_path=account_base_path,
+            cas_base_path_by_account=cas_base_path_by_account,
+            source=source,
+            log=log,
+        )
+    # v2.66.0: 追剧联动/直存媒体库完成后统一发射 StorageMutationEvent
+    try:
+        from app.services.storage_mutation_bus import StorageMutationEvent, emit_storage_mutation_event
+
+        for item in batch_items:
+            sp_clean = str(item.savepath or "").strip()
+            if int(item.account_id or 0) > 0 and sp_clean:
+                is_handoff = (not sync_results) and ((int(item.account_id), sp_clean) in monitor_owned_ids)
+                emit_storage_mutation_event(
+                    StorageMutationEvent(
+                        account_id=int(item.account_id),
+                        ops=["create"],
+                        paths=[sp_clean],
+                        source="drama:linked_pipeline",
+                        write_through_done=not is_handoff,
+                        rebuild_strm=False,
+                        refresh_media=not is_handoff,
+                        wake_monitor=is_handoff,
+                    )
+                )
+    except Exception as bus_exc:
+        logger.debug("drama_linked_pipeline emit_storage_mutation_event skipped: %s", bus_exc)
     return {
         "ok": True,
         "drama_task_uids": [item.task_uid for item in batch_items],

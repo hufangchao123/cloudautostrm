@@ -11,15 +11,165 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.services.notifications.sender import send_runtime
 
 logger = logging.getLogger(__name__)
+
+_ISSUE_COOLDOWN_LOCK = threading.Lock()
+_ISSUE_COOLDOWN_CACHE: dict[tuple[str, str], float] = {}
+_ISSUE_COOLDOWN_TTL_SEC = 21600.0  # 同一任务相同的纯待确认/失败项 6 小时内不重复定时刷屏
+_ISSUE_COOLDOWN_MAX_ENTRIES = 512
+
+
+def reset_issue_notify_cooldown() -> None:
+    """供测试复位纯待确认/失败通知冷却状态。"""
+    with _ISSUE_COOLDOWN_LOCK:
+        _ISSUE_COOLDOWN_CACHE.clear()
+
+
+def _item_issue_key(it: Any) -> tuple[str, str]:
+    st = str(getattr(it, "status", "") or "").strip().lower()
+    ident = (
+        str(getattr(it, "fid", "") or "").strip()
+        or str(getattr(it, "origin_path", "") or "").strip()
+        or str(getattr(it, "origin_name", "") or "").strip()
+        or str(getattr(it, "title", "") or "").strip()
+    )
+    return (st, ident)
+
+
+def _compute_issue_fingerprint(
+    run_status: str,
+    err_items: list[Any],
+    confirm_cnt: int,
+    failed_cnt: int,
+) -> str:
+    keys = sorted(_item_issue_key(it) for it in err_items)
+    payload = json.dumps(
+        {"status": run_status, "confirm": confirm_cnt, "failed": failed_cnt, "items": keys},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha1(payload.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+def _task_cooldown_key(task: Any, run: Any) -> str:
+    tid = getattr(task, "id", None) if task is not None else None
+    if tid is None and run is not None:
+        tid = getattr(run, "task_id", None)
+    if tid is not None:
+        return f"task:{tid}"
+    return f"name:{str(getattr(task, 'name', '') or '').strip()}"
+
+
+def _is_duplicate_scheduled_issue_notify(
+    db: Session,
+    *,
+    task: Any,
+    run: Any,
+    fingerprint: str,
+    err_items: list[Any],
+) -> bool:
+    """定时轮询产生与上次完全一致的纯待确认/失败项时，在 6 小时冷却窗内抑制重复推送（重启后查库续接剩余 TTL）。"""
+    if run is None or str(getattr(run, "trigger", "") or "").strip().lower() != "schedule":
+        return False
+    tkey = _task_cooldown_key(task, run)
+    now_mono = time.monotonic()
+    with _ISSUE_COOLDOWN_LOCK:
+        exp = _ISSUE_COOLDOWN_CACHE.get((tkey, fingerprint))
+        if exp is not None:
+            if exp > now_mono:
+                return True
+            # 内存冷却窗已自然到期：立即清除并放行一次提醒，绝不落入 DB 形成滑动永寂
+            _ISSUE_COOLDOWN_CACHE.pop((tkey, fingerprint), None)
+            return False
+    task_id = getattr(run, "task_id", None) or (getattr(task, "id", None) if task is not None else None)
+    run_id = getattr(run, "id", None)
+    if task_id is None or run_id is None or db is None:
+        return False
+    try:
+        from app.models.monitor_organize_run import MonitorOrganizePlanItem, MonitorOrganizeRun
+
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        cutoff = now_utc - timedelta(seconds=_ISSUE_COOLDOWN_TTL_SEC)
+        prev_runs = list(
+            db.execute(
+                select(MonitorOrganizeRun)
+                .where(
+                    MonitorOrganizeRun.task_id == int(task_id),
+                    MonitorOrganizeRun.id < int(run_id),
+                    MonitorOrganizeRun.started_at >= cutoff,
+                )
+                .order_by(MonitorOrganizeRun.id.desc())
+                .limit(100)
+            )
+            .scalars()
+            .all()
+        )
+        cur_keys = sorted(_item_issue_key(it) for it in err_items)
+        for prev in prev_runs:
+            pstats = _load_stats(prev)
+            p_applied = int(pstats.get("applied") or 0)
+            p_redundant = int(pstats.get("redundant_moved") or pstats.get("redundant") or 0)
+            if p_applied > 0 or p_redundant > 0:
+                return False
+            p_post = pstats.get("post_actions") if isinstance(pstats.get("post_actions"), dict) else {}
+            p_notify = p_post.get("notify") if isinstance(p_post.get("notify"), dict) else {}
+            # 仅统计真实发送过的记录（sent > 0），严禁把 skipped=unchanged_issues_cooldown 当成续期锚点
+            if int(p_notify.get("sent") or 0) <= 0:
+                continue
+            prev_fp = str(p_notify.get("issue_fingerprint") or "").strip()
+            matched = bool(prev_fp and prev_fp == fingerprint)
+            if not matched and not prev_fp:
+                prev_items = list(
+                    db.execute(
+                        select(MonitorOrganizePlanItem).where(
+                            MonitorOrganizePlanItem.run_id == int(prev.id),
+                            MonitorOrganizePlanItem.status.in_(("failed", "needs_confirm")),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                matched = bool(prev_items and sorted(_item_issue_key(it) for it in prev_items) == cur_keys)
+            if matched:
+                prev_started = getattr(prev, "started_at", None)
+                elapsed_sec = max(0.0, (now_utc - prev_started).total_seconds()) if isinstance(prev_started, datetime) else 0.0
+                rem_ttl = _ISSUE_COOLDOWN_TTL_SEC - elapsed_sec
+                if rem_ttl <= 0.0:
+                    return False
+                with _ISSUE_COOLDOWN_LOCK:
+                    _ISSUE_COOLDOWN_CACHE[(tkey, fingerprint)] = now_mono + rem_ttl
+                return True
+    except Exception as exc:
+        logger.debug("检查历史重复待确认通知跳过 task_id=%s: %s", task_id, exc)
+    return False
+
+
+def _record_scheduled_issue_notified(task: Any, run: Any, fingerprint: str) -> None:
+    if run is None or str(getattr(run, "trigger", "") or "").strip().lower() != "schedule":
+        return
+    tkey = _task_cooldown_key(task, run)
+    now_mono = time.monotonic()
+    with _ISSUE_COOLDOWN_LOCK:
+        if len(_ISSUE_COOLDOWN_CACHE) >= _ISSUE_COOLDOWN_MAX_ENTRIES:
+            expired = [k for k, v in _ISSUE_COOLDOWN_CACHE.items() if v <= now_mono]
+            for k in expired:
+                _ISSUE_COOLDOWN_CACHE.pop(k, None)
+            while len(_ISSUE_COOLDOWN_CACHE) >= _ISSUE_COOLDOWN_MAX_ENTRIES:
+                _ISSUE_COOLDOWN_CACHE.pop(next(iter(_ISSUE_COOLDOWN_CACHE)), None)
+        _ISSUE_COOLDOWN_CACHE[(tkey, fingerprint)] = now_mono + _ISSUE_COOLDOWN_TTL_SEC
 
 TITLE_TEMPLATE = "【监控整理】{name} 完成"
 
@@ -132,54 +282,24 @@ def build_message(
     return title, "\n".join(lines)
 
 
-def notify_run(
-    db: Session,
+def _build_notify_render_ctx(
     *,
-    task: Any = None,
-    run: Any = None,
-    items: Any = None,
-    post_summary: dict[str, Any] | None = None,
-    log: list[str] | None = None,
-) -> dict[str, Any]:
-    """发一条整理完成通知（v2.39.13：空转静默门禁 + 对标 MP v2 富文本影视变量）。"""
-    items_list = list(items or [])
-    run_status = str(getattr(run, "status", "") or "").strip().lower() if run is not None else ""
-    stats = _load_stats(run)
-    applied_cnt = int(stats.get("applied") or 0)
-    skipped_cnt = int(stats.get("skipped") or 0)
-    redundant_cnt = int(stats.get("redundant_moved") or stats.get("redundant") or 0)
-    failed_cnt = int(stats.get("failed") or 0)
-    confirm_cnt = int(stats.get("needs_confirm") or 0)
-
-    applied_items = [it for it in items_list if str(getattr(it, "status", "") or "").lower() == "applied"]
-    err_items = [
-        it for it in items_list if str(getattr(it, "status", "") or "").lower() in ("failed", "needs_confirm")
-    ]
-    eff_applied = max(applied_cnt, len(applied_items))
-    eff_errors = max(failed_cnt + confirm_cnt, len(err_items))
-
-    # 空转静默门禁：0 变动且 0 异常时不发送通知，避免定时轮询每 10 分钟刷屏
-    if (
-        run is not None
-        and eff_applied == 0
-        and redundant_cnt == 0
-        and eff_errors == 0
-        and run_status not in ("failed", "partial")
-    ):
-        if log is not None:
-            log.append("通知跳过：本次整理无新增入库变动且无异常")
-        return {"ok": True, "sent": 0, "title": "", "skipped": "no_changes", "message": "无新增变动，已跳过空通知"}
-
-    try:
-        title, content = build_message(task=task, run=run, post_summary=post_summary)
-    except Exception as exc:  # 构造正文失败也不能炸
-        logger.warning("构造整理通知正文失败：%s", exc, exc_info=True)
-        title, content = TITLE_TEMPLATE.format(name="整理任务"), f"构造通知正文失败：{exc}"
-
-    task_name = str(getattr(task, "name", "") or "整理任务").strip()
-    event_key = "organize_failed" if run_status == "failed" else "organize_done"
-
-    # 从明细提炼 MP v2 级影视元数据变量（单部直出片名季集，多部汇总作品清单）
+    task: Any,
+    run: Any,
+    task_name: str,
+    run_status: str,
+    content: str,
+    items_list: list[Any],
+    applied_items: list[Any],
+    err_items: list[Any],
+    post_summary: dict[str, Any] | None,
+    eff_applied: int,
+    eff_confirm: int,
+    skipped_cnt: int,
+    redundant_cnt: int,
+    is_confirm_only: bool,
+) -> tuple[dict[str, Any], str, str]:
+    """从整理明细与后处理摘要构建模板上下文，返回 (ctx, storage_label, err_msg)。"""
     works_map: dict[str, list[Any]] = {}
     for it in applied_items:
         wt = str(getattr(it, "title", "") or getattr(it, "origin_name", "") or "").strip()
@@ -234,7 +354,10 @@ def notify_run(
     post_parts: list[str] = []
     if isinstance(post_summary, dict):
         for step_key, _lbl in _POST_ROW_LABELS:
-            ln = _post_line(step_key, post_summary.get(step_key))
+            step_val = post_summary.get(step_key)
+            if isinstance(step_val, dict) and step_val.get("skipped") in ("no_applied_changes", "no_changed_dirs"):
+                continue
+            ln = _post_line(step_key, step_val)
             if ln:
                 post_parts.append(ln)
     err_names = [
@@ -267,12 +390,109 @@ def notify_run(
         "err_msg": err_msg,
         "status": run_status or "success",
         "applied": eff_applied,
-        "file_count": eff_applied,
+        "file_count": eff_confirm if is_confirm_only else eff_applied,
         "skipped": skipped_cnt,
         "redundant": redundant_cnt,
-        "count": eff_applied,
+        "count": eff_confirm if is_confirm_only else eff_applied,
         "reason": str(getattr(run, "message", "") or content or ""),
     }
+    return ctx, storage_label, err_msg
+
+
+def notify_run(
+    db: Session,
+    *,
+    task: Any = None,
+    run: Any = None,
+    items: Any = None,
+    post_summary: dict[str, Any] | None = None,
+    log: list[str] | None = None,
+) -> dict[str, Any]:
+    """发一条整理完成通知（v2.39.13：空转静默门禁 + 对标 MP v2 富文本影视变量）。"""
+    items_list = list(items or [])
+    run_status = str(getattr(run, "status", "") or "").strip().lower() if run is not None else ""
+    stats = _load_stats(run)
+    applied_cnt = int(stats.get("applied") or 0)
+    skipped_cnt = int(stats.get("skipped") or 0)
+    redundant_cnt = int(stats.get("redundant_moved") or stats.get("redundant") or 0)
+    failed_cnt = int(stats.get("failed") or 0)
+    confirm_cnt = int(stats.get("needs_confirm") or 0)
+
+    applied_items = [it for it in items_list if str(getattr(it, "status", "") or "").lower() == "applied"]
+    confirm_items = [it for it in items_list if str(getattr(it, "status", "") or "").lower() == "needs_confirm"]
+    failed_items = [it for it in items_list if str(getattr(it, "status", "") or "").lower() == "failed"]
+    err_items = [*failed_items, *confirm_items]
+    eff_applied = max(applied_cnt, len(applied_items))
+    eff_confirm = max(confirm_cnt, len(confirm_items))
+    eff_failed = max(failed_cnt, len(failed_items))
+    eff_errors = max(eff_failed + eff_confirm, len(err_items))
+
+    # 空转静默门禁：0 变动且 0 异常时不发送通知，避免定时轮询每 10 分钟刷屏
+    if (
+        run is not None
+        and eff_applied == 0
+        and redundant_cnt == 0
+        and eff_errors == 0
+        and run_status not in ("failed", "partial")
+    ):
+        if log is not None:
+            log.append("通知跳过：本次整理无新增入库变动且无异常")
+        return {"ok": True, "sent": 0, "title": "", "skipped": "no_changes", "message": "无新增变动，已跳过空通知"}
+
+    is_issues_only = bool(run is not None and eff_applied == 0 and redundant_cnt == 0 and eff_errors > 0)
+    issue_fp = _compute_issue_fingerprint(run_status, err_items, eff_confirm, eff_failed) if is_issues_only else ""
+    if is_issues_only and _is_duplicate_scheduled_issue_notify(
+        db, task=task, run=run, fingerprint=issue_fp, err_items=err_items
+    ):
+        if log is not None:
+            log.append("通知跳过：相同的待确认/异常文件已在冷却期内提醒过，避免定时轮询重复刷屏")
+        return {
+            "ok": True,
+            "sent": 0,
+            "title": "",
+            "skipped": "unchanged_issues_cooldown",
+            "issue_fingerprint": issue_fp,
+            "message": "相同的待确认/异常文件已在冷却期内提醒过，已跳过重复推送",
+        }
+
+    try:
+        title, content = build_message(task=task, run=run, post_summary=post_summary)
+    except Exception as exc:  # 构造正文失败也不能炸
+        logger.warning("构造整理通知正文失败：%s", exc, exc_info=True)
+        title, content = TITLE_TEMPLATE.format(name="整理任务"), f"构造通知正文失败：{exc}"
+
+    task_name = str(getattr(task, "name", "") or "整理任务").strip()
+    is_confirm_only = bool(is_issues_only and run_status != "failed" and eff_failed == 0 and eff_confirm > 0)
+    if run_status == "failed" or (is_issues_only and eff_failed > 0):
+        event_key = "organize_failed"
+    elif is_confirm_only:
+        event_key = "organize_needs_confirm"
+    else:
+        event_key = "organize_done"
+
+    ctx, storage_label, err_msg = _build_notify_render_ctx(
+        task=task,
+        run=run,
+        task_name=task_name,
+        run_status=run_status,
+        content=content,
+        items_list=items_list,
+        applied_items=applied_items,
+        err_items=err_items,
+        post_summary=post_summary,
+        eff_applied=eff_applied,
+        eff_confirm=eff_confirm,
+        skipped_cnt=skipped_cnt,
+        redundant_cnt=redundant_cnt,
+        is_confirm_only=is_confirm_only,
+    )
+    if is_confirm_only:
+        title = f"⚠️ {task_name} 有 {eff_confirm} 个文件待人工确认"
+        content = (
+            f"存储：{storage_label} · 本次无自动入库文件，有 {eff_confirm} 个文件待人工确认"
+            + (f"\n待确认文件：{err_msg}" if err_msg else "")
+            + "\n请前往「整理记录 → 待确认 → 去校对确认」处理"
+        )
     try:
         results = send_runtime(db, title, content, event_key=event_key, ctx=ctx) or []
     except Exception as exc:
@@ -282,16 +502,21 @@ def notify_run(
         return {"ok": False, "sent": 0, "title": title, "skipped": "error", "message": str(exc)}
 
     sent = len(results) if isinstance(results, list) else 0
+    if sent > 0 and is_issues_only and issue_fp:
+        _record_scheduled_issue_notified(task, run, issue_fp)
     skipped = None if sent else "no_channel"
     if log is not None:
         log.append(f"通知完成：已发送 {sent} 条" if sent else "通知跳过：没有可用渠道")
-    return {
+    out_res: dict[str, Any] = {
         "ok": sent > 0,
         "sent": sent,
         "title": title,
         "skipped": skipped,
         "message": None if sent else "没有可用通知渠道",
     }
+    if is_issues_only and issue_fp:
+        out_res["issue_fingerprint"] = issue_fp
+    return out_res
 
 
-__all__ = ["TITLE_TEMPLATE", "build_message", "notify_run"]
+__all__ = ["TITLE_TEMPLATE", "build_message", "notify_run", "reset_issue_notify_cooldown"]

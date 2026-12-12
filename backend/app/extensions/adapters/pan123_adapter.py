@@ -21,7 +21,12 @@ from collections import OrderedDict, deque
 
 import requests
 
-from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.extensions.adapters.base_adapter import (
+    AdapterProtocolError,
+    BaseCloudDriveAdapter,
+    PaginationLimitError,
+    parse_remote_timestamp_s,
+)
 
 _global_config_saver = None
 logger = logging.getLogger(__name__)
@@ -31,6 +36,18 @@ def set_config_saver(config_path: Any):
     global _global_config_saver
     if callable(config_path):
         _global_config_saver = config_path
+
+
+_PAN123_DISPATCHER_HOST_SUFFIXES: Tuple[str, ...] = ("123295.com",)
+_PAN123_FINAL_EDGE_HOST_SUFFIXES: Tuple[str, ...] = (
+    "cjjd19.com",
+    "123684.com",
+    "123865.com",
+    "123912.com",
+    "123592.com",
+    "123242.com",
+)
+_PAN123_AUTO_REDIRECT_ZERO_RE = re.compile(r"([?&])auto_redirect=0(?=&|$)")
 
 
 class Pan123Adapter(BaseCloudDriveAdapter):
@@ -252,16 +269,9 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             or os.environ.get("CLOUD_AUTO_SAVE_123PAN_DEBUG", "").strip() == "1"
         )
 
-        self._session = requests.Session()
+        self._session = self._apply_proxy_to_session(requests.Session(), pool_connections=16, pool_maxsize=32)
         self._session.headers.update(self._build_headers())
-        self._open_session = requests.Session()
-        try:
-            from app.extensions.runtime.drive_op import configure_session_pool
-
-            configure_session_pool(self._session, pool_connections=16, pool_maxsize=32)
-            configure_session_pool(self._open_session, pool_connections=16, pool_maxsize=32)
-        except Exception as exc:
-            logger.debug("[123pan] configure_session_pool skipped: %s", exc)
+        self._open_session = self._apply_proxy_to_session(requests.Session(), pool_connections=16, pool_maxsize=32)
         if self._debug:
             logger.setLevel(logging.DEBUG)
         logger.info(f"[123pan] adapter init: account={self._account_name}, protocol={self._protocol}")
@@ -336,43 +346,7 @@ class Pan123Adapter(BaseCloudDriveAdapter):
     _CN_TZ = timezone(timedelta(hours=8))
 
     def _parse_time_to_ts(self, v: Any) -> int:
-        if v is None or isinstance(v, bool):
-            return 0
-        if isinstance(v, (int, float)):
-            if not math.isfinite(v) or v <= 0:
-                return 0
-            return int(v) // 1000 if v > 10_000_000_000 else int(v)
-        if not isinstance(v, str):
-            return 0
-        s = v.strip()
-        if not s:
-            return 0
-        if s.startswith("-") and s[1:].isdigit():
-            return 0
-        if s.isdigit():
-            n = int(s)
-            if n <= 0:
-                return 0
-            return n // 1000 if n > 10_000_000_000 else n
-        try:
-            iso_s = f"{s[:-1]}+00:00" if s.endswith(("Z", "z")) else s
-            dt = datetime.fromisoformat(iso_s)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=self._CN_TZ)
-            ts = int(dt.timestamp())
-            return ts if ts > 0 else 0
-        except ValueError:
-            logger.debug("[123pan] fromisoformat parse failed: %s", s)
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
-            try:
-                part = s[:19] if "%H" in fmt else s[:10]
-                dt = datetime.strptime(part, fmt).replace(tzinfo=self._CN_TZ)
-                ts = int(dt.timestamp())
-                return ts if ts > 0 else 0
-            except ValueError:
-                logger.debug("[123pan] strptime parse failed fmt=%s val=%s", fmt, s)
-                continue
-        return 0
+        return parse_remote_timestamp_s(v, naive_tz=self._CN_TZ)
 
     def _build_headers(self) -> Dict[str, str]:
         # M-13: 不在 self._session.headers 中长期挂载 authorization/Authorization，避免污染 _share_request 或 CDN 探活
@@ -984,89 +958,62 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         }
 
     def _ls_dir_openapi_v2(self, parent_id: int, max_items: int = 0) -> Optional[Dict[str, Any]]:
-        """调用 123 官方 OpenAPI V2 `/api/v2/file/list`（`lastFileId=-1` 终止，自动过滤回收站 `trashed==1`）。"""
-        converted: List[Dict[str, Any]] = []
-        seen_fids: set[str] = set()
-        last_file_id: Optional[int] = None
-        max_pages = 1000
+        """调用 123 官方 OpenAPI V2 `/api/v2/file/list`（复用 API-4 游标分页器，过滤 trashed==1）。"""
+        page_limit = self.get_effective_page_size(100, max_size=100)
+        early_box: Dict[str, Any] = {"res": None}
 
-        for page_idx in range(1, max_pages + 1):
-            params: Dict[str, Any] = {
-                "parentFileId": int(parent_id),
-                "limit": 100,
-            }
-            if last_file_id is not None and last_file_id > 0:
-                params["lastFileId"] = last_file_id
+        def _fetch(cursor: str, page_idx: int) -> tuple[list[Any], Optional[str], Optional[int], Optional[bool]]:
+            params: Dict[str, Any] = {"parentFileId": int(parent_id), "limit": page_limit}
+            if cursor and cursor.isdigit() and int(cursor) > 0:
+                params["lastFileId"] = int(cursor)
             resp = self._openapi_request("GET", "/api/v2/file/list", params=params, timeout=(10, 25))
             if resp.get("code") != 0:
                 err_code = resp.get("code", 500)
                 err_msg = str(resp.get("message") or "")
-                non_fallback = err_code in (429,) or any(
-                    tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many")
-                )
+                non_fallback = err_code in (429,) or any(tok in err_msg.lower() for tok in ("频繁", "限流", "rate", "too many"))
                 if page_idx == 1 and self._has_web_credentials() and not non_fallback:
-                    logger.warning(
-                        "[123pan] OpenAPI V2 ls_dir failed parent=%s code=%s msg=%s, falling back to Web API",
-                        parent_id,
-                        err_code,
-                        err_msg,
-                    )
-                    return None
-                return {
-                    "code": err_code,
-                    "message": f"123 OpenAPI V2 第 {page_idx} 页列出目录失败: {err_msg}",
-                    "data": {"list": []},
-                }
-
+                    logger.warning("[123pan] OpenAPI V2 ls_dir failed parent=%s code=%s msg=%s, falling back to Web API", parent_id, err_code, err_msg)
+                    early_box["res"] = None
+                else:
+                    early_box["res"] = {"code": err_code, "message": f"123 OpenAPI V2 第 {page_idx} 页列出目录失败: {err_msg}", "data": {"list": []}}
+                raise StopIteration()
             data_obj = resp.get("data")
             if not isinstance(data_obj, dict) or "fileList" not in data_obj or not isinstance(data_obj.get("fileList"), list):
-                return {
-                    "code": 1,
-                    "protocol_drift": True,
-                    "protocol_drift_reason": "missing_fileList",
-                    "message": f"protocol_drift: 123 OpenAPI V2 第 {page_idx} 页缺少 data.fileList 列表字段",
-                    "data": {"list": []},
-                }
-            file_list = data_obj["fileList"]
-            for item in file_list:
-                if not isinstance(item, dict):
-                    continue
-                if int(item.get("trashed", 0) or 0) == 1:
-                    continue
-                row = self._convert_openapi_v2_item(item)
-                fid_key = str(row.get("fid") or "")
-                if fid_key and fid_key in seen_fids:
-                    continue
-                if fid_key:
-                    seen_fids.add(fid_key)
-                converted.append(row)
-                if max_items > 0 and len(converted) >= max_items:
-                    break
-            if max_items > 0 and len(converted) >= max_items:
-                converted = converted[:max_items]
-                break
-
+                raise AdapterProtocolError(
+                    f"protocol_drift: 123 OpenAPI V2 第 {page_idx} 页缺少 data.fileList 列表字段",
+                    reason="missing_fileList",
+                    code=1,
+                    protocol_drift=True,
+                )
             raw_last = data_obj.get("lastFileId")
             try:
                 next_last = int(raw_last) if raw_last is not None else -1
             except (TypeError, ValueError):
                 next_last = -1
-            if not file_list or next_last <= 0 or (last_file_id is not None and next_last == last_file_id):
-                break
-            if page_idx >= max_pages:
-                return {
-                    "code": 500,
-                    "message": f"123 OpenAPI V2 目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
-                    "data": {"list": []},
-                }
-            last_file_id = next_last
+            next_cursor = str(next_last) if next_last > 0 else "-1"
+            return data_obj["fileList"], next_cursor, None, (next_last > 0)
 
-        return {
-            "code": 0,
-            "message": "ok",
-            "data": {"list": converted},
-            "metadata": {"_total": len(converted), "_api": "openapi_v2"},
-        }
+        def _conv(item: Any) -> Optional[Dict[str, Any]]:
+            if not isinstance(item, dict) or int(item.get("trashed", 0) or 0) == 1:
+                return None
+            return self._convert_openapi_v2_item(item)
+
+        try:
+            converted = self._paginate_by_cursor(
+                _fetch,
+                convert_item=_conv,
+                initial_cursor="",
+                end_cursors=("", "-1", "0"),
+                allow_repeat_cursor=False,
+                max_pages=1000,
+                max_items=max_items,
+                drive_label="123 OpenAPI V2",
+            )
+        except StopIteration:
+            return early_box["res"]
+        except AdapterProtocolError as exc:
+            return exc.to_error_response()
+        return {"code": 0, "message": "ok", "data": {"list": converted}, "metadata": {"_total": len(converted), "_api": "openapi_v2"}}
 
     def _get_downurl_openapi_v2(self, fid_int: int) -> str:
         """通过 123 官方 OpenAPI `/api/v1/file/download_info` 获取直链。"""
@@ -1382,7 +1329,6 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         except Exception:
             parent_id = 0
 
-        # v2.47.0: 若配置了 123 官方 OpenAPI 凭据，优先走 /api/v2/file/list（lastFileId 游标 + 过滤 trashed）
         if self._has_openapi_credentials():
             open_res = self._ls_dir_openapi_v2(parent_id, max_items=max_items)
             if open_res is not None:
@@ -1391,21 +1337,14 @@ class Pan123Adapter(BaseCloudDriveAdapter):
         if not self._ensure_login():
             return {"code": 401, "message": "未登录或登录失败", "data": {"list": []}}
 
-        # v2.57.4: 对齐 OpenList drivers/123/util.go 协议（limit=100 + Page=1,2,3... + event/operateType/inDirectSpace），
-        # 123 Web API `/b/api/file/list/new` 服务端上限 500 且后续页常返回 Next="0"（仅末页返回 Next="-1"）；
-        # 严禁把 Next=="0" 或 next_val==next_cursor 误判为结束，避免 >500 项大目录静默截断在第 1 页。
-        converted: List[Dict[str, Any]] = []
-        seen_fids: set[str] = set()
-        next_cursor = "0"
-        endpoint_path: str | None = None
-        page_limit = 100
-        max_pages = 1000
+        endpoint_state: Dict[str, Optional[str]] = {"path": None}
+        page_limit = self.get_effective_page_size(100, max_size=100)
 
-        for page_idx in range(1, max_pages + 1):
+        def _fetch(cursor: str, page_idx: int) -> tuple[list[Any], Optional[str], Optional[int], Optional[bool]]:
             params = {
                 "driveId": "0",
                 "limit": str(page_limit),
-                "next": next_cursor,
+                "next": cursor or "0",
                 "orderBy": "file_id",
                 "orderDirection": "desc",
                 "parentFileId": str(parent_id),
@@ -1417,93 +1356,67 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 "operateType": "4",
                 "inDirectSpace": "false",
             }
-            if endpoint_path is None:
+            if endpoint_state["path"] is None:
                 resp = self._request("GET", "/b/api/file/list/new", params=params, timeout=(10, 25))
                 if resp.get("code") == 0:
-                    endpoint_path = "/b/api/file/list/new"
+                    endpoint_state["path"] = "/b/api/file/list/new"
                 else:
-                    # v2.46.2: 遇到鉴权/限流/超时错误时绝不二次打备用路径放大限流风暴，仅在端点不可用时回退
                     err_code = resp.get("code")
                     err_msg = str(resp.get("message") or "").lower()
                     non_fallback = err_code in (401, 403, 429) or any(
                         tok in err_msg for tok in ("频繁", "限流", "rate", "too many", "timeout", "timed out", "未登录", "token")
                     )
                     if not non_fallback:
-                        if self._debug:
-                            logger.debug(f"[123pan] ls_dir fallback to /api/file/list/new, last={self._summarize_response(resp)}")
                         resp = self._request("GET", "/api/file/list/new", params=params, timeout=(10, 25))
                         if resp.get("code") == 0:
-                            endpoint_path = "/api/file/list/new"
+                            endpoint_state["path"] = "/api/file/list/new"
             else:
-                resp = self._request("GET", endpoint_path, params=params, timeout=(10, 25))
-
+                resp = self._request("GET", endpoint_state["path"], params=params, timeout=(10, 25))
             if resp.get("code") != 0:
-                # P1-4 (B-13): 任意页遇非 0 错码一律 Fail-Closed，严禁第 2+ 页 break 返 code=0 截断列表
-                return {
-                    "code": resp.get("code", 500),
-                    "message": f"第 {page_idx} 页列出目录失败: {resp.get('message', '')}",
-                    "data": {"list": []},
-                }
-
+                raise AdapterProtocolError(
+                    f"第 {page_idx} 页列出目录失败: {resp.get('message', '')}",
+                    reason="api_error",
+                    code=int(resp.get("code", 500) or 500),
+                )
             data_obj = resp.get("data")
             if not isinstance(data_obj, dict) or "InfoList" not in data_obj or not isinstance(data_obj.get("InfoList"), list):
-                return {
-                    "code": 1,
-                    "protocol_drift": True,
-                    "protocol_drift_reason": "missing_InfoList",
-                    "message": f"protocol_drift: 123 Web 第 {page_idx} 页缺少 data.InfoList 列表字段",
-                    "data": {"list": []},
-                }
+                raise AdapterProtocolError(
+                    f"protocol_drift: 123 Web 第 {page_idx} 页缺少 data.InfoList 列表字段",
+                    reason="missing_InfoList",
+                    code=1,
+                    protocol_drift=True,
+                )
             info_list = data_obj["InfoList"]
-            added_in_page = 0
-            for item in info_list:
-                row = self._convert_dir_item(item)
-                fid_key = str(row.get("fid") or "")
-                if fid_key and fid_key in seen_fids:
-                    continue
-                if fid_key:
-                    seen_fids.add(fid_key)
-                converted.append(row)
-                added_in_page += 1
-                if max_items > 0 and len(converted) >= max_items:
-                    break
-            if max_items > 0 and len(converted) >= max_items:
-                converted = converted[:max_items]
-                break
-            if not info_list or added_in_page == 0:
-                break
-
-            raw_next = data_obj.get("Next")
-            if raw_next is None:
-                raw_next = data_obj.get("next")
+            raw_next = data_obj.get("Next") if data_obj.get("Next") is not None else data_obj.get("next")
             next_val = str(raw_next).strip() if raw_next is not None else ""
-            raw_total = data_obj.get("Total")
-            if raw_total is None:
-                raw_total = data_obj.get("total")
+            raw_total = data_obj.get("Total") if data_obj.get("Total") is not None else data_obj.get("total")
             try:
                 total_hint = int(raw_total) if raw_total is not None else 0
             except (TypeError, ValueError):
                 total_hint = 0
-
             if next_val == "-1":
-                break
+                return info_list, "-1", total_hint, False
             if not next_val:
-                if total_hint > 0:
-                    if len(converted) >= total_hint:
-                        break
-                elif len(info_list) < page_limit:
-                    break
-            if page_idx >= max_pages:
-                return {
-                    "code": 500,
-                    "message": f"123云盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
-                    "data": {"list": []},
-                }
-            # 兼容 Page 模式（Next="0"/空）与游标模式（Next=非零游标串）
-            next_cursor = next_val if next_val not in ("", "0") else "0"
+                has_more = (total_hint > 0) or (len(info_list) >= page_limit)
+                return info_list, ("0" if has_more else "-1"), total_hint, (None if total_hint > 0 else has_more)
+            return info_list, (next_val if next_val not in ("", "0") else "0"), total_hint, True
+
+        try:
+            converted = self._paginate_by_cursor(
+                _fetch,
+                convert_item=self._convert_dir_item,
+                initial_cursor="0",
+                end_cursors=("-1",),
+                allow_repeat_cursor=True,
+                max_pages=1000,
+                max_items=max_items,
+                drive_label="123云盘",
+            )
+        except AdapterProtocolError as exc:
+            return exc.to_error_response()
 
         if self._debug:
-            logger.debug(f"[123pan] ls_dir ok: pdir_fid={pdir_fid} count={len(converted)}")
+            logger.debug("[123pan] ls_dir ok: pdir_fid=%s count=%d", pdir_fid, len(converted))
         return {"code": 0, "message": "ok", "data": {"list": converted}, "metadata": {"_total": len(converted)}}
 
     def _convert_dir_item(self, item: Dict) -> Dict:
@@ -1585,10 +1498,34 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 logger.debug("[123pan] base64 decode params attempt skipped: %s", exc)
         return raw_url
 
+    _PAN123_DISPATCHER_HOST_SUFFIXES = _PAN123_DISPATCHER_HOST_SUFFIXES
+    _PAN123_FINAL_EDGE_HOST_SUFFIXES = _PAN123_FINAL_EDGE_HOST_SUFFIXES
+    _PAN123_AUTO_REDIRECT_ZERO_RE = _PAN123_AUTO_REDIRECT_ZERO_RE
+
     @staticmethod
-    def _is_123_wrapper_url(url: str) -> bool:
+    def _host_matches_suffix(host: str, suffixes: Tuple[str, ...]) -> bool:
+        h = str(host or "").strip().lower().rstrip(".")
+        if not h:
+            return False
+        return any(h == sfx or h.endswith("." + sfx) for sfx in suffixes)
+
+    @classmethod
+    def _is_123_final_edge_url(cls, url: str) -> bool:
         s = str(url or "").strip()
         if not s:
+            return False
+        p = urlparse(s)
+        qs = parse_qs(p.query)
+        if any(str(v).strip() for v in (qs.get("xmfcid") or [])):
+            return True
+        return cls._host_matches_suffix(p.hostname or "", cls._PAN123_FINAL_EDGE_HOST_SUFFIXES)
+
+    @classmethod
+    def _is_123_wrapper_url(cls, url: str) -> bool:
+        s = str(url or "").strip()
+        if not s:
+            return False
+        if cls._is_123_final_edge_url(s):
             return False
         p = urlparse(s)
         qs = parse_qs(p.query)
@@ -1598,27 +1535,57 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             return True
         return "/b/api/file/download_info" in (p.path or "").lower()
 
-    def _probe_123_download_url(self, candidate_url: str, *, user_agent: str = "") -> str:
-        """对 123 包装/候选直链执行有界多跳（最多 4 跳）Fail-Closed + SSRF 校验探测，严禁吞掉 4xx/5xx/JSON/HTML 错页或内网地址。"""
-        from app.core.net_safety import mask_secrets, validate_outbound_url
-        from app.core.playback_contract import strip_cross_origin_redirect_headers
+    @classmethod
+    def _is_123_dispatcher_url(cls, url: str) -> bool:
+        s = str(url or "").strip()
+        if not s:
+            return False
+        p = urlparse(s)
+        if not cls._host_matches_suffix(p.hostname or "", cls._PAN123_DISPATCHER_HOST_SUFFIXES):
+            return False
+        if "/b/api/file/download_info" in (p.path or "").lower():
+            return False
+        qs = parse_qs(p.query)
+        return "params" not in qs
 
+    @classmethod
+    def _rewrite_123_dispatcher_auto_redirect(cls, url: str) -> str:
+        s = str(url or "").strip()
+        if not s or "?" not in s:
+            return s
+        before_frag, hash_sep, frag = s.partition("#")
+        base_part, q_sep, query_part = before_frag.partition("?")
+        if not q_sep or not query_part:
+            return s
+        rewritten_q = re.sub(r"(^|&)auto_redirect=0(?=&|$)", r"\1auto_redirect=1", query_part)
+        return f"{base_part}?{rewritten_q}{hash_sep}{frag}"
+
+    def _is_real_requests_get(self) -> bool:
         get_fn = getattr(self._session, "get", None)
-        is_real_requests_get = bool(
+        return bool(
             isinstance(self._session, requests.Session)
             and getattr(get_fn, "__func__", None) is requests.Session.get
         )
 
-        def _assert_safe_public_url(target_url: str, label: str) -> str:
-            try:
-                return validate_outbound_url(
-                    target_url,
-                    allow_private_networks=False,
-                    allow_loopback=False,
-                    resolve_dns=is_real_requests_get,
-                )
-            except ValueError as exc:
-                raise RuntimeError(f"123 CDN {label}地址安全校验失败: {exc}") from exc
+    def _assert_safe_public_123_url(self, target_url: str, label: str) -> str:
+        from app.core.net_safety import validate_outbound_url
+
+        try:
+            return validate_outbound_url(
+                target_url,
+                allow_private_networks=False,
+                allow_loopback=False,
+                resolve_dns=self._is_real_requests_get(),
+            )
+        except ValueError as exc:
+            raise RuntimeError(f"123 CDN {label}地址安全校验失败: {exc}") from exc
+
+    def _probe_123_download_url(self, candidate_url: str, *, user_agent: str = "") -> str:
+        """对 123 包装/候选直链执行有界多跳（最多 4 跳）Fail-Closed + SSRF 校验探测，严禁吞掉 4xx/5xx/JSON/HTML 错页或内网地址。"""
+        from app.core.net_safety import mask_secrets
+        from app.core.playback_contract import strip_cross_origin_redirect_headers
+
+        _assert_safe_public_url = self._assert_safe_public_123_url
 
         def _read_bounded_bytes(resp_obj: Any, limit: int) -> bytes:
             iter_fn = getattr(resp_obj, "iter_content", None)
@@ -1797,10 +1764,15 @@ class Pan123Adapter(BaseCloudDriveAdapter):
                 open_url = self._get_downurl_openapi_v2(fid_int)
                 if open_url:
                     unpacked_open = self._decode_123_download_params(open_url)
+                    if self._is_123_dispatcher_url(unpacked_open):
+                        rewritten = self._rewrite_123_dispatcher_auto_redirect(unpacked_open)
+                        return self._assert_safe_public_123_url(rewritten, "调度直链")
                     if self._is_123_wrapper_url(unpacked_open):
                         return self._probe_123_download_url(unpacked_open, user_agent=user_agent)
                     return unpacked_open
             except Exception as exc:
+                if "地址安全校验失败" in str(exc):
+                    raise
                 if _is_non_fallback_123_err(str(exc)):
                     raise RuntimeError(f"123 OpenAPI 触发限流或流量配额上限: {exc}") from exc
                 if not self._has_web_credentials():
@@ -1838,6 +1810,11 @@ class Pan123Adapter(BaseCloudDriveAdapter):
             raise RuntimeError("123 云盘未返回 DownloadUrl")
 
         candidate_url = self._decode_123_download_params(download_url)
+        if self._is_123_dispatcher_url(candidate_url):
+            rewritten = self._rewrite_123_dispatcher_auto_redirect(candidate_url)
+            return self._assert_safe_public_123_url(rewritten, "调度直链")
+        if self._is_123_final_edge_url(candidate_url):
+            return self._assert_safe_public_123_url(candidate_url, "边缘直链")
         return self._probe_123_download_url(candidate_url, user_agent=user_agent)
 
     def _ensure_resolve_dir_cache_state(

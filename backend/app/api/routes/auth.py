@@ -8,14 +8,12 @@ import time
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, load_user_roles_permissions
 from app.core.errors import ApiError, forbidden, not_found
 from app.core.net_safety import get_client_ip
 from app.core.permissions import USER_WRITE
-from app.core.security import hash_refresh_token
 from app.core.settings import settings
 from app.db.session import get_db, with_db_retry
 from app.models.refresh_token import RefreshToken
@@ -27,7 +25,9 @@ from app.services.auth import (
     authenticate_user,
     clear_refresh_cookie,
     issue_tokens,
+    list_active_user_sessions,
     refresh_access_token,
+    revoke_other_user_sessions,
     revoke_refresh_token,
 )
 
@@ -109,7 +109,6 @@ def _clear_login_failures(key: str, *, username_key: str | None = None) -> None:
 def get_login_background(db: Session = Depends(get_db)) -> LoginBackgroundPublicOut:
     """登录页公开背景接口（免鉴权，默认返回缓存的豆瓣热门影视海报代理列表）。"""
     data = get_public_login_background(db)
-    db.commit()
     return LoginBackgroundPublicOut(**data)
 
 
@@ -256,33 +255,13 @@ def list_sessions(
     db: Session = Depends(get_db),
 ):
     """F-048: 列出当前用户的活跃登录会话（仅返回元数据，严禁暴露 token_hash）。"""
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
     current_cookie = request.cookies.get(settings.refresh_token_cookie_name)
-    current_hash = hash_refresh_token(current_cookie) if current_cookie else None
-    rows = list(
-        db.scalars(
-            select(RefreshToken)
-            .where(RefreshToken.user_id == current.user.id, RefreshToken.revoked_at.is_(None))
-            .order_by(RefreshToken.id.desc())
-            .limit(50)
-        ).all()
+    items = list_active_user_sessions(
+        db,
+        user_id=current.user.id,
+        current_refresh_cookie=current_cookie,
+        limit=50,
     )
-    items = []
-    for r in rows:
-        exp = r.expires_at.replace(tzinfo=None) if r.expires_at and r.expires_at.tzinfo else r.expires_at
-        if exp and exp < now:
-            continue
-        items.append(
-            {
-                "id": r.id,
-                "ip": r.ip,
-                "user_agent": r.user_agent,
-                "created_at": r.created_at.isoformat() if r.created_at else None,
-                "last_used_at": r.last_used_at.isoformat() if r.last_used_at else None,
-                "expires_at": r.expires_at.isoformat() if r.expires_at else None,
-                "is_current": bool(current_hash and r.token_hash == current_hash),
-            }
-        )
     return {"total": len(items), "items": items}
 
 
@@ -322,22 +301,11 @@ def revoke_other_sessions(
 ):
     """F-048: 一键注销除当前会话外的全部其他设备会话。"""
     current_cookie = request.cookies.get(settings.refresh_token_cookie_name)
-    current_hash = hash_refresh_token(current_cookie) if current_cookie else None
-    rows = list(
-        db.scalars(
-            select(RefreshToken).where(
-                RefreshToken.user_id == current.user.id,
-                RefreshToken.revoked_at.is_(None),
-            )
-        ).all()
+    revoked = revoke_other_user_sessions(
+        db,
+        user_id=current.user.id,
+        current_refresh_cookie=current_cookie,
     )
-    revoked = 0
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    for r in rows:
-        if current_hash and r.token_hash == current_hash:
-            continue
-        r.revoked_at = now
-        revoked += 1
     audit.write_audit_log(
         db,
         actor_user_id=current.user.id,

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -407,10 +408,13 @@ async function handleInstallAICode() {
   </div>
 
   <!-- 安装前 AST 权限审计弹窗 -->
-  <Teleport to="body">
-    <div v-if="previewOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 modal-backdrop" @click="previewOpen = false" />
-      <div class="modal-surface relative z-10 flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(previewOpen)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-[85]"
+      @close="previewOpen = false"
+    >
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2">
             <ShieldCheck class="h-4 w-4 text-emerald-500" />
@@ -464,15 +468,16 @@ async function handleInstallAICode() {
             确认安全安装（默认禁用）
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 
   <!-- GitHub 插件源管理弹窗 -->
-  <Teleport to="body">
-    <div v-if="sourcesModalOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 modal-backdrop" @click="emit('update:sourcesModalOpen', false)" />
-      <div class="modal-surface relative z-10 flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(sourcesModalOpen)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-[85]"
+      @close="emit('update:sourcesModalOpen', false)"
+    >
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div>
             <h3 class="text-sm font-semibold">自定义 GitHub 插件市场源</h3>
@@ -518,15 +523,16 @@ async function handleInstallAICode() {
             保存插件源
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 
   <!-- AI 一句话生成插件弹窗 -->
-  <Teleport to="body">
-    <div v-if="aiModalOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 modal-backdrop" @click="emit('update:aiModalOpen', false)" />
-      <div class="modal-surface relative z-10 flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(aiModalOpen)"
+      hide-header
+      width="max-w-3xl"
+      z-class="z-[85]"
+      @close="emit('update:aiModalOpen', false)"
+    >
         <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2">
             <Sparkles class="h-4 w-4 text-amber-500" />
@@ -626,7 +632,5 @@ async function handleInstallAICode() {
             一键安全安装（默认禁用）
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

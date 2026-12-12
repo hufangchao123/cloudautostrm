@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { Button } from '@/components/ui/button'
 import { X, Loader2, Folder, ArrowUp, FileText } from 'lucide-vue-next'
 import { useCreateTaskFormContext } from './useCreateTaskForm'
@@ -26,10 +27,14 @@ const {
 
 <template>
   <!-- ===== StartFID Picker Modal ===== -->
-  <Teleport to="body">
-    <div v-if="showStartfidPicker" class="fixed inset-0 z-[100] flex items-end justify-center p-0 sm:items-center sm:p-4">
-      <div class="modal-backdrop absolute inset-0" @click="showStartfidPicker = false" />
-      <div class="modal-surface relative z-10 flex max-h-[84dvh] w-full max-w-[560px] flex-col overflow-hidden rounded-t-[24px] rounded-b-none sm:max-h-[75dvh] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(showStartfidPicker)"
+      hide-header
+      width="max-w-[560px]"
+      z-class="z-[100]"
+      content-class="max-h-[84dvh] rounded-t-[24px] rounded-b-none sm:max-h-[75dvh]"
+      @close="showStartfidPicker = false"
+    >
         <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">选择起始文件</h3>
           <button class="icon-action" @click="showStartfidPicker = false">
@@ -78,15 +83,17 @@ const {
             关闭
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 
   <!-- ===== Path Browser Modal ===== -->
-  <Teleport to="body">
-    <div v-if="showPathBrowser" class="fixed inset-0 z-[100] flex items-end justify-center p-0 sm:items-center sm:p-4">
-      <div class="modal-backdrop absolute inset-0" @click="showPathBrowser = false" />
-      <div class="modal-surface relative z-10 flex max-h-[86dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-t-[24px] rounded-b-none sm:max-h-[80dvh] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(showPathBrowser)"
+      hide-header
+      width="max-w-[600px]"
+      z-class="z-[100]"
+      content-class="max-h-[86dvh] rounded-t-[24px] rounded-b-none sm:max-h-[80dvh]"
+      @close="showPathBrowser = false"
+    >
         <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3">
           <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">浏览保存路径</h3>
           <button class="icon-action" @click="showPathBrowser = false">
@@ -132,7 +139,5 @@ const {
           <div class="flex-1" />
           <Button size="sm" class="rounded-full" @click="confirmPath">确认选择此路径</Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

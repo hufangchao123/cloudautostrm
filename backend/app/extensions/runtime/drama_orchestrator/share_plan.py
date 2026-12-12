@@ -1,0 +1,742 @@
+"""v2.66.0: 追剧分享内容筛选、TMDB 季集匹配、重命名规则与转存计划生成。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from datetime import datetime
+from typing import Any, Iterable
+
+from natsort import natsorted
+
+from app.extensions.runtime.drama_orchestrator.common import (
+    DramaPlanItem,
+    _get_fid,
+    _get_fid_token,
+    _get_name,
+    _get_updated_at,
+    _has_file_extension,
+    _is_archive_name,
+    _is_dir,
+    _is_video_name,
+    _normalize_name,
+)
+from app.extensions.runtime.magic_rename import MagicRename
+from app.services.media_parser import extract_existing_dest_episodes, summarize_directory_episodes
+
+logger = logging.getLogger(__name__)
+
+
+class DramaSharePlanMixin:
+    def _allow_archives_for_task(self) -> bool:
+        extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
+        addition = self.task_data.get("addition") if isinstance(self.task_data.get("addition"), dict) else {}
+        unarchive_cfg = addition.get("auto_unarchive") if isinstance(addition.get("auto_unarchive"), dict) else {}
+        return bool(extra.get("auto_unzip") or extra.get("include_archives") or unarchive_cfg.get("enable"))
+
+    def _selected_fid_set(self) -> set[str] | None:
+        """一次性「按勾选文件转存」白名单（来自预览弹窗 extra.selected_fids，不持久化到任务配置）。"""
+        extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
+        raw = extra.get("selected_fids")
+        if not isinstance(raw, (list, tuple, set)):
+            return None
+        fids = {str(x).strip() for x in raw if str(x or "").strip()}
+        return fids or None
+
+    def _task_exclude_keywords(self) -> list[str]:
+        from app.services.monitor_organize.episode_seq import normalize_exclude_keywords
+
+        if "exclude_keywords" in self.task_data and self.task_data.get("exclude_keywords") is not None:
+            return normalize_exclude_keywords(self.task_data.get("exclude_keywords"))
+        extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
+        return normalize_exclude_keywords(extra.get("exclude_keywords"))
+
+    def _task_tmdb_season_skip_unmatched(self) -> bool:
+        raw_top = self.task_data.get("tmdb_season_skip_unmatched")
+        if isinstance(raw_top, bool):
+            return raw_top
+        extra = self.task_data.get("extra") if isinstance(self.task_data.get("extra"), dict) else {}
+        raw_extra = extra.get("tmdb_season_skip_unmatched")
+        return raw_extra if isinstance(raw_extra, bool) else False
+
+    def _should_skip_tmdb_season_unmatched(
+        self,
+        file_name: str,
+        *,
+        parent_dir: str = "",
+        variety_episode_mode: str | None = None,
+        tmdb_media_type: str | None = None,
+        tv_seasons_full: list[dict[str, Any]] | None = None,
+        tmdb_title: str = "",
+    ) -> bool:
+        """v2.60.4: 仅当 tmdb_season 模式 + 上游非空季集表 + 0 候选未匹配时返回 True；
+        有候选的 ambiguous/needs_confirm 正片与上游空数据均返回 False（绝不误扔正片）。"""
+        if not self._task_tmdb_season_skip_unmatched():
+            return False
+        eff_mode = str(variety_episode_mode or self.task_data.get("variety_episode_mode") or "").strip().lower()
+        if eff_mode != "tmdb_season":
+            return False
+        mt = str(tmdb_media_type or self.task_data.get("tmdb_media_type") or "").strip().lower()
+        if mt == "movie":
+            return False
+        seasons_full = tv_seasons_full if tv_seasons_full is not None else self.task_data.get("tmdb_tv_seasons_full")
+        if not isinstance(seasons_full, list) or not seasons_full:
+            return False
+        from app.services.monitor_organize.tmdb_season_matcher import TmdbEpisodeIndex, match_file_to_tmdb_episode
+
+        cache_key = (id(seasons_full), str(tmdb_title or "").strip())
+        idx_cache: dict[tuple[int, str], Any] = getattr(self, "_tmdb_season_idx_cache", None) or {}
+        idx_obj = idx_cache.get(cache_key)
+        if idx_obj is None:
+            idx_obj = TmdbEpisodeIndex(seasons_full, show_title=str(tmdb_title or "").strip())
+            idx_cache[cache_key] = idx_obj
+            self._tmdb_season_idx_cache = idx_cache
+        # 上游空数据 Fail-Safe：0 集时绝不跳过
+        if not idx_obj.all_episodes:
+            return False
+        res = match_file_to_tmdb_episode(idx_obj, file_name, parent_dir=parent_dir)
+        return (not res.matched) and (res.season is None or res.episode is None)
+
+
+    def _build_dir_parse_summary(self, items: list[dict[str, Any]], parent_dir: str) -> tuple[list[str], DirEpisodeSummary | None]:
+        names = [_get_name(x) for x in items if not _is_dir(x) and _is_video_name(_get_name(x))]
+        return names, (summarize_directory_episodes(names, parent_dir=parent_dir) if names else None)
+
+
+    def _compile_subdir_file_pattern(self) -> re.Pattern[str] | None:
+        """子目录内容过滤规则：子目录内文件沿用任务 pattern（含魔法正则转换）过滤"""
+        pattern = str(self.task_data.get("pattern") or "")
+        replace = str(self.task_data.get("replace") or "")
+        mr = MagicRename(magic_regex=(self.task_data.get("magic_regex") if isinstance(self.task_data.get("magic_regex"), dict) else None))
+        mr.set_taskname(str(self.task_data.get("taskname") or ""))
+        pattern, _replace = mr.magic_regex_conv(pattern, replace)
+        if not str(pattern or "").strip():
+            return None
+        from app.core.net_safety import safe_compile_regex
+
+        try:
+            return safe_compile_regex(pattern, max_length=512)
+        except (re.error, ValueError) as exc:
+            self._line(f"提示: pattern 正则不合法或不安全，子目录内容不做过滤 pattern={pattern} ({exc})")
+            return None
+
+    def _iter_files(self, items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for raw in items:
+            if _is_dir(raw):
+                continue
+            fid = _get_fid(raw)
+            name = _get_name(raw)
+            if not fid or not name:
+                continue
+            if not _has_file_extension(name):
+                self._line(f"跳过: 无扩展名文件 {name}")
+                continue
+            result.append(raw)
+        return result
+
+    def _plan_transfer(self, *, share_files: list[dict[str, Any]], dest_file_list: list[dict[str, Any]]) -> list[DramaPlanItem]:
+        taskname = str(self.task_data.get("taskname") or "")
+        pattern = str(self.task_data.get("pattern") or "")
+        replace = str(self.task_data.get("replace") or "")
+        ignore_extension = bool(self.task_data.get("ignore_extension"))
+        update_subdir = str(self.task_data.get("update_subdir") or "").strip()
+        startfid = str(self.task_data.get("startfid") or "").strip()
+        try:
+            start_index = int(self.task_data.get("sort_index") or 1)
+        except (TypeError, ValueError):
+            start_index = 1
+
+        mr = MagicRename(magic_regex=(self.task_data.get("magic_regex") if isinstance(self.task_data.get("magic_regex"), dict) else None))
+        mr.set_taskname(taskname)
+        pattern, replace = mr.magic_regex_conv(pattern, replace)
+        from app.core.net_safety import safe_compile_regex
+
+        filter_only_mode = bool(pattern.strip()) and not bool(replace.strip())
+        compiled_search = safe_compile_regex(pattern, max_length=512) if pattern else None
+        compiled_subdir = safe_compile_regex(update_subdir, max_length=512) if update_subdir else None
+        disable_guessit_fallback = bool(self.task_data.get("disable_guessit_tmdb_fallback_rename") or False)
+        tmdb_series_title = str(self.task_data.get("tmdb_series_title") or "").strip() or None
+        tmdb_tv_seasons = self.task_data.get("tmdb_tv_seasons") if isinstance(self.task_data.get("tmdb_tv_seasons"), list) else None
+        tmdb_tv_seasons_full = (
+            self.task_data.get("tmdb_tv_seasons_full")
+            if isinstance(self.task_data.get("tmdb_tv_seasons_full"), list)
+            else None
+        )
+        tmdb_year = int(self.task_data.get("tmdb_year")) if isinstance(self.task_data.get("tmdb_year"), int) else None
+        tmdb_media_type = str(self.task_data.get("tmdb_media_type") or "").strip().lower()
+
+        def _to_ts(v):
+            try:
+                return float(v)
+            except Exception as exc:
+                logger.debug("解析文件时间戳失败 %r: %s", v, exc)
+                return None
+
+        start_ts = None
+        fid_keep = None
+        if startfid:
+            start_item = next((f for f in share_files if str(_get_fid(f)).strip() == startfid), None)
+            if start_item:
+                start_ts = _to_ts(_get_updated_at(start_item))
+                if start_ts is None:
+                    sorted_list = sorted(share_files, key=lambda x: _to_ts(_get_updated_at(x)) or 0, reverse=True)
+                    kept: list[str] = []
+                    for f in sorted_list:
+                        fid = str(_get_fid(f)).strip()
+                        if fid == startfid:
+                            break
+                        if fid:
+                            kept.append(fid)
+                    fid_keep = set(kept)
+
+        dest_filename_list = []
+        for raw in dest_file_list:
+            if _is_dir(raw):
+                continue
+            name = _get_name(raw)
+            if name:
+                dest_filename_list.append(name)
+
+        selected_fids = self._selected_fid_set()
+        if selected_fids is not None:
+            matched_files = [raw for raw in share_files if str(_get_fid(raw)).strip() in selected_fids]
+            self._line(f"按勾选文件筛选：已勾选 {len(selected_fids)} 项，当前目录命中 {len(matched_files)} 项")
+            share_files = matched_files
+
+        # P2-6: 明确输出本次追剧命中的重命名策略，避免用户困惑 Guessit/TMDB 兜底为何未生效
+        v_mode_log = str(self.task_data.get("variety_episode_mode") or "per_period").strip()
+        if filter_only_mode:
+            self._line(f"命名策略: 仅正则过滤不改名（pattern={pattern!r}，replace 为空；已跳过 TMDB/Guessit 兜底重命名）")
+        elif (not disable_guessit_fallback) and (not pattern.strip()) and (not replace.strip()) and bool(tmdb_series_title):
+            self._line(f"命名策略: TMDB/Guessit 自动重命名（片名={tmdb_series_title}，综艺模式={v_mode_log}）")
+        elif (not pattern.strip()) and (not replace.strip()) and not tmdb_series_title:
+            self._line("命名策略: 原名转存（任务未关联 TMDB，不触发 Guessit 兜底重命名）")
+        elif disable_guessit_fallback and (not pattern.strip()) and (not replace.strip()):
+            self._line("命名策略: 原名转存（全站已关闭 Guessit 兜底重命名开关）")
+
+        root_parent_ctx = str(getattr(self, "_share_title", "") or self.task_data.get("savepath") or taskname or "").strip()
+        root_video_names, root_dir_summary = self._build_dir_parse_summary(share_files, root_parent_ctx)
+        candidates = self._plan_transfer_collect_candidates(
+            share_files=share_files,
+            dest_filename_list=dest_filename_list,
+            mr=mr,
+            taskname=taskname,
+            pattern=pattern,
+            replace=replace,
+            ignore_extension=ignore_extension,
+            filter_only_mode=filter_only_mode,
+            compiled_search=compiled_search,
+            compiled_subdir=compiled_subdir,
+            disable_guessit_fallback=disable_guessit_fallback,
+            tmdb_series_title=tmdb_series_title,
+            tmdb_tv_seasons=tmdb_tv_seasons,
+            tmdb_tv_seasons_full=tmdb_tv_seasons_full,
+            tmdb_year=tmdb_year,
+            tmdb_media_type=tmdb_media_type,
+            selected_fids=selected_fids,
+            startfid=startfid,
+            start_ts=start_ts,
+            fid_keep=fid_keep,
+            root_parent_ctx=root_parent_ctx,
+            root_video_names=root_video_names,
+            root_dir_summary=root_dir_summary,
+            to_ts=_to_ts,
+        )
+        return self._plan_transfer_finalize_plan(
+            candidates=candidates,
+            dest_file_list=dest_file_list,
+            mr=mr,
+            taskname=taskname,
+            replace=replace,
+            ignore_extension=ignore_extension,
+            start_index=start_index,
+            selected_fids=selected_fids,
+            to_ts=_to_ts,
+        )
+
+    def _plan_transfer_collect_candidates(
+        self,
+        *,
+        share_files: list[dict[str, Any]],
+        dest_filename_list: list[str],
+        mr: MagicRename,
+        taskname: str,
+        pattern: str,
+        replace: str,
+        ignore_extension: bool,
+        filter_only_mode: bool,
+        compiled_search: Any,
+        compiled_subdir: Any,
+        disable_guessit_fallback: bool,
+        tmdb_series_title: str | None,
+        tmdb_tv_seasons: list[Any] | None,
+        tmdb_tv_seasons_full: list[Any] | None,
+        tmdb_year: int | None,
+        tmdb_media_type: str,
+        selected_fids: set[str] | None,
+        startfid: str,
+        start_ts: float | None,
+        fid_keep: set[str] | None,
+        root_parent_ctx: str,
+        root_video_names: list[str],
+        root_dir_summary: Any,
+        to_ts: Any,
+    ) -> list[dict[str, Any]]:
+        task_exclude_kws = self._task_exclude_keywords()
+        candidates: list[dict[str, Any]] = []
+        for raw in share_files:
+            fid = _get_fid(raw)
+            origin_name = _get_name(raw)
+            fid_token = _get_fid_token(raw)
+            updated_at = _get_updated_at(raw)
+            if not fid or not origin_name:
+                continue
+            if selected_fids is None and startfid:
+                if start_ts is not None:
+                    if (to_ts(updated_at) or 0) <= start_ts:
+                        continue
+                elif fid_keep is not None and fid not in fid_keep:
+                    continue
+            search_re = compiled_subdir if (compiled_subdir and _is_dir(raw)) else compiled_search
+            if selected_fids is None and search_re and not search_re.search(origin_name):
+                continue
+            file_name_re = origin_name
+            if not _is_dir(raw):
+                from app.services.library_episode_dedup import is_transfer_junk
+
+                allow_archives = self._allow_archives_for_task()
+                if selected_fids is None and is_transfer_junk(origin_name, allow_archives=allow_archives):
+                    self._line(f"跳过: 过滤非媒体/归档文件 {origin_name}")
+                    continue
+                is_archive = _is_archive_name(origin_name)
+                if selected_fids is None and task_exclude_kws:
+                    from app.services.monitor_organize.episode_seq import match_exclude_keyword
+
+                    hit_ex_kw = match_exclude_keyword(origin_name, task_exclude_kws)
+                    if hit_ex_kw:
+                        self._line(f"跳过: 命中任务排除关键词「{hit_ex_kw}」 {origin_name}")
+                        continue
+                v_extra_pol = str(self.task_data.get("variety_extra_policy") or "").strip().lower()
+                v_extra_kws = self.task_data.get("variety_extra_keywords")
+                if selected_fids is None and v_extra_pol == "exclude" and not pattern.strip():
+                    from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
+
+                    ex_hit, ex_kw = check_variety_extra_excluded(
+                        origin_name,
+                        variety_extra_policy=v_extra_pol,
+                        variety_extra_keywords=v_extra_kws if isinstance(v_extra_kws, (list, tuple)) else None,
+                    )
+                    if ex_hit:
+                        self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {origin_name}")
+                        continue
+                if (
+                    selected_fids is None
+                    and _is_video_name(origin_name)
+                    and self._should_skip_tmdb_season_unmatched(
+                        origin_name,
+                        parent_dir=str(self.task_data.get("taskname") or ""),
+                        variety_episode_mode=str(self.task_data.get("variety_episode_mode") or "").strip() or None,
+                        tmdb_media_type=tmdb_media_type,
+                        tv_seasons_full=tmdb_tv_seasons_full,
+                        tmdb_title=str(tmdb_series_title or ""),
+                    )
+                ):
+                    self._line(f"跳过: TMDB 全季未匹配到任何候选剧集（已开启跳过未匹配） {origin_name}")
+                    continue
+                file_name_re = self._resolve_root_file_target_name(
+                    origin_name=origin_name,
+                    share_files=share_files,
+                    dest_filename_list=dest_filename_list,
+                    mr=mr,
+                    pattern=pattern,
+                    replace=replace,
+                    filter_only_mode=filter_only_mode,
+                    disable_guessit_fallback=disable_guessit_fallback,
+                    tmdb_series_title=tmdb_series_title,
+                    tmdb_tv_seasons=tmdb_tv_seasons,
+                    tmdb_tv_seasons_full=tmdb_tv_seasons_full,
+                    tmdb_year=tmdb_year,
+                    tmdb_media_type=tmdb_media_type,
+                    selected_fids=selected_fids,
+                    allow_archives=allow_archives,
+                    is_archive=is_archive,
+                    v_extra_pol=v_extra_pol,
+                    v_extra_kws=v_extra_kws,
+                    root_parent_ctx=root_parent_ctx,
+                    root_video_names=root_video_names,
+                    root_dir_summary=root_dir_summary,
+                )
+                if file_name_re is None:
+                    continue
+            existing_metas = (
+                self._lookup_library_existing_metas(origin_name)
+                if selected_fids is None and not _is_dir(raw)
+                else []
+            )
+            if self._should_skip_existing_root_candidate(
+                origin_name=origin_name,
+                file_name_re=file_name_re,
+                raw=raw,
+                existing_metas=existing_metas,
+                dest_filename_list=dest_filename_list,
+                mr=mr,
+                ignore_extension=ignore_extension,
+                selected_fids=selected_fids,
+            ):
+                continue
+            flat_parent_hint = str(getattr(self, "_share_title", "") or "").replace("\\", "/").replace("/", " ").strip()
+            q_decision = (
+                self._precheck_quality_gate(
+                    origin_name=origin_name,
+                    file_size=raw.get("size"),
+                    context_label=origin_name,
+                    existing_metas=existing_metas or None,
+                    parent_path=flat_parent_hint,
+                    context_hint=taskname,
+                )
+                if selected_fids is None and not _is_dir(raw)
+                else None
+            )
+            if q_decision is not None and q_decision.action in (
+                "skip_cam_blocked", "skip_oversize", "skip_dv_excluded",
+                "skip_already_saved_ep", "skip_existing", "skip_existing_quality_ok",
+            ):
+                continue
+            candidates.append(
+                {
+                    "fid": fid,
+                    "fid_token": fid_token,
+                    "file_name": origin_name,
+                    "file_name_re": file_name_re,
+                    "updated_at": updated_at,
+                    "size": raw.get("size"),
+                    "dir": False,
+                    "q_decision": q_decision,
+                    "ep_key": q_decision.ep_key if q_decision is not None else None,
+                    "quality_fallback": bool(q_decision is not None and q_decision.action == "save_wait_fallback"),
+                    "replace_target": (
+                        q_decision.replace_target
+                        if (q_decision is not None and q_decision.action == "upgrade_replace")
+                        else None
+                    ),
+                    "quality_label": (
+                        str(q_decision.quality.label)
+                        if (q_decision is not None and q_decision.quality is not None)
+                        else ""
+                    ),
+                }
+            )
+        return candidates
+
+    def _should_skip_existing_root_candidate(
+        self,
+        *,
+        origin_name: str,
+        file_name_re: str,
+        raw: dict[str, Any],
+        existing_metas: list[Any],
+        dest_filename_list: list[str],
+        mr: MagicRename,
+        ignore_extension: bool,
+        selected_fids: set[str] | None,
+    ) -> bool:
+        ignore_ext = ignore_extension and not _is_dir(raw)
+        if selected_fids is None:
+            if existing_metas:
+                if self._is_history_transferred(origin_name=origin_name, target_name=""):
+                    self._line(f"跳过: 历史已转存 origin={origin_name}")
+                    return True
+                skip_after, after_reason = self._check_library_episode_dedup(
+                    origin_name, file_name_re, file_size=raw.get("size"), only_after_only=True
+                )
+                if skip_after:
+                    self._line(f"跳过: {after_reason} origin={origin_name}")
+                    return True
+                return bool(mr.is_exists(origin_name, dest_filename_list, ignore_ext))
+            if self._is_history_transferred(origin_name=origin_name, target_name=file_name_re):
+                self._line(f"跳过: 历史已转存 origin={origin_name} target={file_name_re}")
+                return True
+            skip_ep, skip_ep_reason = self._check_library_episode_dedup(origin_name, file_name_re, file_size=raw.get("size"))
+            if skip_ep:
+                self._line(f"跳过: {skip_ep_reason} origin={origin_name}")
+                return True
+            return bool(mr.is_exists(file_name_re, dest_filename_list, ignore_ext))
+        if mr.is_exists(file_name_re, dest_filename_list, ignore_ext):
+            self._line(f"跳过: 目标目录已存在同名文件 {file_name_re}")
+            return True
+        return False
+
+    def _resolve_root_file_target_name(
+        self,
+        *,
+        origin_name: str,
+        share_files: list[dict[str, Any]],
+        dest_filename_list: list[str],
+        mr: MagicRename,
+        pattern: str,
+        replace: str,
+        filter_only_mode: bool,
+        disable_guessit_fallback: bool,
+        tmdb_series_title: str | None,
+        tmdb_tv_seasons: list[Any] | None,
+        tmdb_tv_seasons_full: list[Any] | None,
+        tmdb_year: int | None,
+        tmdb_media_type: str,
+        selected_fids: set[str] | None,
+        allow_archives: bool,
+        is_archive: bool,
+        v_extra_pol: str,
+        v_extra_kws: Any,
+        root_parent_ctx: str,
+        root_video_names: list[str],
+        root_dir_summary: Any,
+    ) -> str | None:
+        if filter_only_mode:
+            return origin_name
+        if (not disable_guessit_fallback) and (not pattern.strip()) and (not replace.strip()) and bool(tmdb_series_title):
+            if selected_fids is None and not _is_video_name(origin_name) and not (allow_archives and is_archive):
+                self._line(f"跳过: guessit 兜底仅处理视频文件 {origin_name}")
+                return None
+            try:
+                from app.extensions.runtime.guessit_fallback import guessit_media_target
+
+                target = guessit_media_target(
+                    origin_name, media_type=tmdb_media_type, tmdb_title=tmdb_series_title, tmdb_year=tmdb_year,
+                    tv_seasons=tmdb_tv_seasons, tv_seasons_full=tmdb_tv_seasons_full,
+                    tv_rename_template=str(self.task_data.get("guessit_tmdb_tv_rename_template") or "").strip() or None,
+                    movie_rename_template=str(self.task_data.get("guessit_tmdb_movie_rename_template") or "").strip() or None,
+                    variety_episode_mode=str(self.task_data.get("variety_episode_mode") or "").strip() or None,
+                    variety_extra_policy=v_extra_pol or None,
+                    variety_extra_keywords=v_extra_kws if isinstance(v_extra_kws, (list, tuple)) else None,
+                    global_identify_rules=self.task_data.get("global_identify_rules") if isinstance(self.task_data.get("global_identify_rules"), list) else None,
+                    trace_tag="drama_plan", parent_dir=root_parent_ctx, sibling_names=root_video_names, dir_summary=root_dir_summary, existing_dest_episodes=extract_existing_dest_episodes(dest_filename_list),
+                )
+                if not target and bool((self.task_data.get("extra") or {}).get("ai_fallback_enabled")):
+                    from app.extensions.runtime.guessit_fallback import resolve_drama_ai_fallback_target
+
+                    ai_circuit = self.task_data.setdefault("_drama_ai_circuit", {"failures": 0})
+                    target = resolve_drama_ai_fallback_target(
+                        origin_name,
+                        media_type=tmdb_media_type,
+                        tmdb_id=self.task_data.get("tmdb_id"),
+                        tmdb_title=tmdb_series_title,
+                        tmdb_year=tmdb_year,
+                        parent_dir=str(self.task_data.get("taskname") or ""),
+                        tv_rename_template=str(self.task_data.get("guessit_tmdb_tv_rename_template") or "").strip() or None,
+                        movie_rename_template=str(self.task_data.get("guessit_tmdb_movie_rename_template") or "").strip() or None,
+                        sibling_names=[_get_name(x) for x in share_files[:8] if _get_name(x)],
+                        circuit_state=ai_circuit,
+                    )
+                    if target:
+                        self._line(f"AI 兜底识别: {origin_name} → {target}")
+                if not target:
+                    self._line(f"Guessit 未命中规范季集，保持原名: {origin_name}")
+                return target or mr.sub(pattern, replace, origin_name)
+            except Exception as exc:
+                logger.debug("drama guessit/AI target skipped %s: %s", origin_name, exc)
+                return mr.sub(pattern, replace, origin_name)
+        return mr.sub(pattern, replace, origin_name)
+
+    def _plan_transfer_finalize_plan(
+        self,
+        *,
+        candidates: list[dict[str, Any]],
+        dest_file_list: list[dict[str, Any]],
+        mr: MagicRename,
+        taskname: str,
+        replace: str,
+        ignore_extension: bool,
+        start_index: int,
+        selected_fids: set[str] | None,
+        to_ts: Any,
+    ) -> list[DramaPlanItem]:
+        if selected_fids is None and self.quality_policy is not None and self.quality_policy.enabled and candidates:
+            candidates = self._select_best_quality_entries(
+                candidates,
+                label_fn=lambda item: str(item.get("file_name") or ""),
+            )
+            committed_candidates: list[dict[str, Any]] = []
+            flat_parent_hint = str(getattr(self, "_share_title", "") or "").replace("\\", "/").replace("/", " ").strip()
+            for item in candidates:
+                if self._commit_quality_decision(
+                    item.get("q_decision"),
+                    origin_name=str(item.get("file_name") or ""),
+                    file_size=item.get("size"),
+                    context_label=str(item.get("file_name") or ""),
+                    parent_path=flat_parent_hint,
+                    context_hint=taskname,
+                ):
+                    committed_candidates.append(item)
+            candidates = committed_candidates
+
+        def _to_size(v):
+            try:
+                return int(v)
+            except Exception as exc:
+                logger.debug("解析文件大小失败 %r: %s", v, exc)
+                return None
+
+        best: dict[str, tuple[tuple[float, float], int]] = {}
+        for idx, f in enumerate(candidates):
+            target = str(f.get("file_name_re") or "")
+            if not target:
+                continue
+            key = os.path.splitext(target)[0] if ignore_extension else target
+            sz = _to_size(f.get("size"))
+            ts = to_ts(f.get("updated_at"))
+            score = (float(sz) if sz is not None else float("-inf"), ts if ts is not None else float("-inf"))
+            prev = best.get(key)
+            if prev is None or score > prev[0] or (score == prev[0] and idx > prev[1]):
+                best[key] = (score, idx)
+        keep_idx = set(v[1] for v in best.values())
+        candidates = [f for idx, f in enumerate(candidates) if idx in keep_idx]
+
+        if re.search(r"\{I+\}", replace or ""):
+            dest_for_index = [{"file_name": _get_name(raw), "dir": _is_dir(raw)} for raw in dest_file_list if _get_name(raw)]
+            mr.set_dir_file_list(dest_for_index, replace, start_index=start_index)
+            mr.sort_file_list(candidates, start_index=start_index)
+
+        plan: list[DramaPlanItem] = []
+        for f in candidates:
+            plan.append(
+                DramaPlanItem(
+                    fid=str(f["fid"]),
+                    fid_token=(str(f.get("fid_token")) if f.get("fid_token") is not None else None),
+                    origin_name=str(f["file_name"]),
+                    target_name=str(f["file_name_re"]),
+                    ep_key=f.get("ep_key"),
+                    quality_fallback=bool(f.get("quality_fallback") or False),
+                    replace_target=f.get("replace_target"),
+                    quality_label=str(f.get("quality_label") or ""),
+                )
+            )
+        return plan
+
+    def _sync_share_dir_stage_items(
+        self,
+        *,
+        sorted_items: list[dict[str, Any]],
+        share_dir_name: str,
+        effective_share_parent: str,
+        share_ctx_hint: str,
+        dest_file_names: set[str],
+        ignore_extension: bool,
+        allow_archives: bool,
+        file_pattern: re.Pattern[str] | None,
+        rename_cfg: dict[str, Any],
+        sibling_video_names: list[str],
+        subdir_summary: Any,
+        bypass_library_dedup: bool,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        from app.services.library_episode_dedup import is_transfer_junk
+
+        dir_raws: list[dict[str, Any]] = []
+        staged_files: list[dict[str, Any]] = []
+        selected_fids = self._selected_fid_set()
+        task_exclude_kws = self._task_exclude_keywords()
+
+        for raw in sorted_items:
+            name = _get_name(raw)
+            fid = _get_fid(raw)
+            if not name or not fid:
+                continue
+            if _is_dir(raw):
+                dir_raws.append(raw)
+                continue
+            if file_pattern and not file_pattern.search(name):
+                self._line(f"跳过: 未命中过滤规则 {share_dir_name}/{name}")
+                continue
+            if is_transfer_junk(name, allow_archives=allow_archives):
+                self._line(f"跳过: 过滤非媒体/归档文件 {share_dir_name}/{name}")
+                continue
+            if not _has_file_extension(name):
+                self._line(f"跳过: 无扩展名文件 {name}")
+                continue
+            is_video_or_archive = _is_video_name(name) or (allow_archives and _is_archive_name(name))
+            if selected_fids is None and task_exclude_kws:
+                from app.services.monitor_organize.episode_seq import match_exclude_keyword
+
+                hit_ex_kw = match_exclude_keyword(name, task_exclude_kws)
+                if hit_ex_kw:
+                    self._line(f"跳过: 命中任务排除关键词「{hit_ex_kw}」 {share_dir_name}/{name}")
+                    continue
+            if (
+                rename_cfg["variety_extra_policy"] == "exclude"
+                and not rename_cfg["conv_pattern"].strip()
+                and is_video_or_archive
+            ):
+                from app.extensions.runtime.guessit_fallback import check_variety_extra_excluded
+
+                ex_hit, ex_kw = check_variety_extra_excluded(
+                    name,
+                    variety_extra_policy=rename_cfg["variety_extra_policy"],
+                    variety_extra_keywords=rename_cfg["variety_extra_keywords"],
+                )
+                if ex_hit:
+                    self._line(f"跳过: 已按同步综艺加更排除策略跳过（命中 {ex_kw}） {share_dir_name}/{name}")
+                    continue
+            if (
+                selected_fids is None
+                and _is_video_name(name)
+                and self._should_skip_tmdb_season_unmatched(
+                    name,
+                    parent_dir=str(share_dir_name or self.task_data.get("taskname") or ""),
+                    variety_episode_mode=rename_cfg.get("variety_episode_mode"),
+                    tmdb_media_type=rename_cfg.get("tmdb_media_type"),
+                    tv_seasons_full=rename_cfg.get("tmdb_tv_seasons_full"),
+                    tmdb_title=str(rename_cfg.get("tmdb_series_title") or ""),
+                )
+            ):
+                self._line(f"跳过: TMDB 全季未匹配到任何候选剧集（已开启跳过未匹配） {share_dir_name}/{name}")
+                continue
+            target_name = (
+                self._resolve_subdir_target_name(name, cfg=rename_cfg, sibling_names=sibling_video_names, parent_dir=effective_share_parent, dir_summary=subdir_summary, existing_dest_episodes=extract_existing_dest_episodes(dest_file_names))
+                if is_video_or_archive
+                else name
+            )
+            existing_metas = [] if bypass_library_dedup else self._lookup_library_existing_metas(name)
+            if existing_metas:
+                if _normalize_name(name, ignore_extension) in dest_file_names:
+                    continue
+                if self._is_history_transferred(origin_name=name, target_name=""):
+                    self._line(f"跳过: 历史已转存 origin={name}")
+                    continue
+                skip_after, after_reason = self._check_library_episode_dedup(
+                    name, target_name, file_size=raw.get("size"), only_after_only=True
+                )
+                if skip_after:
+                    self._line(f"跳过: {after_reason} file={share_dir_name}/{name}")
+                    continue
+            else:
+                if (
+                    _normalize_name(name, ignore_extension) in dest_file_names
+                    or _normalize_name(target_name, ignore_extension) in dest_file_names
+                ):
+                    continue
+                if not bypass_library_dedup:
+                    if self._is_history_transferred(origin_name=name, target_name=target_name):
+                        self._line(f"跳过: 历史已转存 origin={name} target={target_name}")
+                        continue
+                    skip_ep, skip_ep_reason = self._check_library_episode_dedup(
+                        name, target_name, file_size=raw.get("size")
+                    )
+                    if skip_ep:
+                        self._line(f"跳过: {skip_ep_reason} file={share_dir_name}/{name}")
+                        continue
+            q_decision = self._precheck_quality_gate(
+                origin_name=name,
+                file_size=raw.get("size"),
+                context_label=f"{share_dir_name}/{name}",
+                existing_metas=existing_metas or None,
+                parent_path=effective_share_parent,
+                context_hint=share_ctx_hint,
+            )
+            if q_decision is not None and q_decision.action in (
+                "skip_cam_blocked", "skip_oversize", "skip_dv_excluded",
+                "skip_already_saved_ep", "skip_existing", "skip_existing_quality_ok",
+            ):
+                continue
+            staged_files.append({"raw": raw, "name": name, "fid": fid, "target_name": target_name, "q_decision": q_decision})
+        return dir_raws, staged_files

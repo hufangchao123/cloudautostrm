@@ -2,7 +2,8 @@
 import { ref, watch, computed, reactive } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { X, Folder, FolderOpen, Loader2, ArrowUp, RefreshCw, FileText } from 'lucide-vue-next'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { Folder, FolderOpen, Loader2, ArrowUp, RefreshCw, FileText } from 'lucide-vue-next'
 import { useToast } from '@/composables/useToast'
 import { useCreateSyncTaskMutation, useUpdateSyncTaskMutation } from '@/hooks/mutations/sync'
 import { useDriveAccountsQuery } from '@/hooks/queries/extensions'
@@ -87,6 +88,30 @@ const targetDriveType = computed(() => {
   return acc?.drive_type ?? ''
 })
 const showAutoWash = computed(() => targetDriveType.value === 'cloud139')
+
+function isNativeWriteSupported(driveType: string): boolean {
+  return (NATIVE_SYNC_DST_DRIVES as readonly string[]).includes(driveType)
+}
+
+function isTargetTypeUnsupported(t: 'local' | 'netdisk' | 'openlist'): boolean {
+  const s = sourceType.value
+  if (s === 'netdisk' && t !== 'netdisk') return true
+  if (s !== 'netdisk' && t === 'netdisk') return true
+  return false
+}
+
+function targetTypeOptionLabel(t: 'local' | 'netdisk' | 'openlist'): string {
+  const s = sourceType.value
+  if (t === 'local') {
+    return s === 'netdisk' ? '本地路径（原生网盘不支持直连本地，请改用 OpenList）' : '本地路径'
+  }
+  if (t === 'netdisk') {
+    if (s === 'local') return '网盘（不支持与本地直连，请改用 OpenList）'
+    if (s === 'openlist') return '网盘（不支持与 OpenList 混搭）'
+    return '网盘（原生直写仅支持天翼 189 / 115 / 移动 139）'
+  }
+  return s === 'netdisk' ? 'OpenList（不支持与原生网盘混搭，请将源端也改为 OpenList）' : 'OpenList'
+}
 
 const comboWarning = computed<{ level: 'warn' | 'info'; text: string; showOpenListAction?: boolean } | null>(() => {
   const s = sourceType.value
@@ -391,132 +416,105 @@ function closePicker() {
 
 <template>
   <!-- ===== Path Browser Modal ===== -->
-  <Teleport to="body">
-    <Transition name="fade">
-      <div v-if="pathPicker.visible" class="modal-backdrop fixed inset-0 z-[100] flex items-center justify-center p-3" @click.self="closePicker">
-        <div class="modal-surface relative z-10 w-[640px] max-w-[92vw] max-h-[82dvh] rounded-[24px] sm:rounded-[28px] overflow-hidden flex flex-col">
-          <!-- Header -->
-          <div class="modal-header flex items-center justify-between px-5 py-3.5">
-            <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">
-              浏览{{ pathPicker.endpoint === 'source' ? '源' : '目标' }}路径
-              <span class="ml-2 text-xs font-normal text-[hsl(var(--muted-foreground))]">
-                ({{ pathPicker.endpointType === 'local' ? '本地' : pathPicker.endpointType === 'netdisk' ? '网盘' : 'OpenList' }})
-              </span>
-            </h3>
-            <button class="rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] cursor-pointer" @click="closePicker">
-              <X class="h-4 w-4" />
-            </button>
-          </div>
-
-        <!-- Breadcrumb & toolbar -->
-        <div class="px-5 py-2 border-b border-[hsl(var(--border))] flex items-center gap-2">
+  <BaseModal
+    :open="pathPicker.visible"
+    :title="`浏览${pathPicker.endpoint === 'source' ? '源' : '目标'}路径`"
+    :subtitle="pathPicker.endpointType === 'local' ? '本地路径' : pathPicker.endpointType === 'netdisk' ? '原生网盘' : 'OpenList'"
+    :icon="FolderOpen"
+    width="max-w-[640px]"
+    z-class="z-[100]"
+    body-class="p-0 flex flex-col"
+    @close="closePicker"
+  >
+    <!-- Breadcrumb & toolbar -->
+    <div class="px-5 py-2 border-b border-[hsl(var(--border))] flex items-center gap-2 shrink-0">
+      <button
+        class="rounded p-1 hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"
+        title="返回上级"
+        @click="pickerGoUp"
+      >
+        <ArrowUp class="h-4 w-4" />
+      </button>
+      <button
+        class="rounded p-1 hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"
+        title="刷新"
+        @click="refreshPicker"
+      >
+        <RefreshCw class="h-4 w-4" />
+      </button>
+      <div class="flex-1 flex items-center gap-0.5 overflow-x-auto text-xs text-[hsl(var(--muted-foreground))]">
+        <button
+          class="hover:text-[hsl(var(--foreground))] hover:underline shrink-0 px-1"
+          @click="pathPicker.currentPath = '/'; refreshPicker()"
+        >/</button>
+        <template v-for="(seg, idx) in pathPicker.paths" :key="idx">
+          <span class="shrink-0">/</span>
           <button
-            class="rounded p-1 hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"
-            title="返回上级"
-            @click="pickerGoUp"
-          >
-            <ArrowUp class="h-4 w-4" />
-          </button>
-          <button
-            class="rounded p-1 hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"
-            title="刷新"
-            @click="refreshPicker"
-          >
-            <RefreshCw class="h-4 w-4" />
-          </button>
-          <div class="flex-1 flex items-center gap-0.5 overflow-x-auto text-xs text-[hsl(var(--muted-foreground))]">
-            <button
-              class="hover:text-[hsl(var(--foreground))] hover:underline shrink-0 px-1"
-              @click="pathPicker.currentPath = '/'; refreshPicker()"
-            >/</button>
-            <template v-for="(seg, idx) in pathPicker.paths" :key="idx">
-              <span class="shrink-0">/</span>
-              <button
-                class="hover:text-[hsl(var(--foreground))] hover:underline shrink-0 px-1 truncate max-w-[120px]"
-                :title="seg.name"
-                @click="pickerGoToBreadcrumb(idx)"
-              >{{ seg.name }}</button>
-            </template>
-          </div>
-        </div>
+            class="hover:text-[hsl(var(--foreground))] hover:underline shrink-0 px-1 truncate max-w-[120px]"
+            :title="seg.name"
+            @click="pickerGoToBreadcrumb(idx)"
+          >{{ seg.name }}</button>
+        </template>
+      </div>
+    </div>
 
-        <!-- Directory listing -->
-        <div class="flex-1 overflow-y-auto px-5 py-3 min-h-[200px]">
-          <div v-if="pathPicker.loading" class="flex items-center justify-center py-8">
-            <Loader2 class="h-5 w-5 animate-spin text-[hsl(var(--muted-foreground))]" />
-          </div>
-          <div v-else-if="pathPicker.error" class="text-xs text-red-500 py-4 text-center">{{ pathPicker.error }}</div>
-          <div v-else-if="pathPicker.items.length === 0" class="text-xs text-[hsl(var(--muted-foreground))] py-4 text-center">
-            当前目录为空
-          </div>
-          <div v-else class="space-y-0.5">
-            <div
-              v-for="(item, idx) in pathPicker.items.filter(i => i.is_dir)"
-              :key="'d-' + idx"
-              class="flex items-center gap-2 px-2 py-2 rounded cursor-pointer hover:bg-[hsl(var(--accent))] text-sm"
-              @click="pickerEnterDir(item)"
-            >
-              <Folder class="h-4 w-4 text-[hsl(var(--muted-foreground))] shrink-0" />
-              <span class="truncate text-[hsl(var(--foreground))] flex-1">{{ item.name }}</span>
-            </div>
-            <div
-              v-for="(item, idx) in pathPicker.items.filter(i => !i.is_dir)"
-              :key="'f-' + idx"
-              class="flex items-center gap-2 px-2 py-2 rounded text-sm opacity-60"
-            >
-              <FileText class="h-4 w-4 text-[hsl(var(--muted-foreground))] shrink-0" />
-              <span class="truncate text-[hsl(var(--foreground))] flex-1">{{ item.name }}</span>
-              <span v-if="item.size" class="text-xs text-[hsl(var(--muted-foreground))] shrink-0">
-                {{ item.size > 1048576 ? (item.size / 1048576).toFixed(1) + ' MB' : item.size > 1024 ? (item.size / 1024).toFixed(1) + ' KB' : item.size + ' B' }}
-              </span>
-            </div>
-          </div>
+    <!-- Directory listing -->
+    <div class="flex-1 overflow-y-auto px-5 py-3 min-h-[200px]">
+      <div v-if="pathPicker.loading" class="flex items-center justify-center py-8">
+        <Loader2 class="h-5 w-5 animate-spin text-[hsl(var(--muted-foreground))]" />
+      </div>
+      <div v-else-if="pathPicker.error" class="text-xs text-red-500 py-4 text-center">{{ pathPicker.error }}</div>
+      <div v-else-if="pathPicker.items.length === 0" class="text-xs text-[hsl(var(--muted-foreground))] py-4 text-center">
+        当前目录为空
+      </div>
+      <div v-else class="space-y-0.5">
+        <div
+          v-for="(item, idx) in pathPicker.items.filter(i => i.is_dir)"
+          :key="'d-' + idx"
+          class="flex items-center gap-2 px-2 py-2 rounded cursor-pointer hover:bg-[hsl(var(--accent))] text-sm"
+          @click="pickerEnterDir(item)"
+        >
+          <Folder class="h-4 w-4 text-[hsl(var(--muted-foreground))] shrink-0" />
+          <span class="truncate text-[hsl(var(--foreground))] flex-1">{{ item.name }}</span>
         </div>
-
-        <!-- Footer -->
-        <div class="px-5 py-3 border-t border-[hsl(var(--border))] flex items-center gap-2">
-          <Button size="sm" @click="pickerConfirm(false)">使用当前文件夹</Button>
-          <Button v-if="name.trim()" size="sm" variant="outline" @click="pickerConfirm(true)">
-            当前文件夹/{{ name.trim() }}
-          </Button>
-          <div class="flex-1" />
-          <span class="text-xs text-[hsl(var(--muted-foreground))] truncate max-w-[200px]" :title="pathPicker.currentPath">
-            {{ pathPicker.currentPath }}
+        <div
+          v-for="(item, idx) in pathPicker.items.filter(i => !i.is_dir)"
+          :key="'f-' + idx"
+          class="flex items-center gap-2 px-2 py-2 rounded text-sm opacity-60"
+        >
+          <FileText class="h-4 w-4 text-[hsl(var(--muted-foreground))] shrink-0" />
+          <span class="truncate text-[hsl(var(--foreground))] flex-1">{{ item.name }}</span>
+          <span v-if="item.size" class="text-xs text-[hsl(var(--muted-foreground))] shrink-0">
+            {{ item.size > 1048576 ? (item.size / 1048576).toFixed(1) + ' MB' : item.size > 1024 ? (item.size / 1024).toFixed(1) + ' KB' : item.size + ' B' }}
           </span>
         </div>
       </div>
+    </div>
+
+    <template #footer>
+      <div class="flex w-full flex-wrap items-center gap-2">
+        <Button size="sm" @click="pickerConfirm(false)">使用当前文件夹</Button>
+        <Button v-if="name.trim()" size="sm" variant="outline" @click="pickerConfirm(true)">
+          当前文件夹/{{ name.trim() }}
+        </Button>
+        <div class="flex-1" />
+        <span class="text-xs text-[hsl(var(--muted-foreground))] truncate max-w-[200px]" :title="pathPicker.currentPath">
+          {{ pathPicker.currentPath }}
+        </span>
       </div>
-    </Transition>
-  </Teleport>
+    </template>
+  </BaseModal>
 
-  <!-- ===== Main Dialog (unified 1:1 with ManualOrganize glass modal) ===== -->
-  <Teleport to="body">
-    <Transition name="fade">
-      <div v-if="open" role="dialog" aria-modal="true" class="modal-backdrop fixed inset-0 z-[80] flex items-end justify-center p-2 sm:items-center sm:p-5" @click.self="handleOverlayClick">
-        <!-- Panel -->
-        <div
-          class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-[700px] flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]"
-        >
-          <!-- Header -->
-          <div class="modal-header relative z-10 flex items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4">
-            <div class="flex min-w-0 items-center gap-2.5">
-              <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] ring-1 ring-[hsl(var(--primary)/0.22)]">
-                <RefreshCw class="h-3.5 w-3.5" />
-              </span>
-              <h2 class="truncate text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ title }}</h2>
-            </div>
-            <button
-              type="button"
-              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
-              aria-label="关闭"
-              @click="emit('close')"
-            >
-              <X class="h-4 w-4" />
-            </button>
-          </div>
-
-          <!-- Form -->
-          <div class="relative z-10 flex-1 overflow-y-auto overscroll-contain px-4 py-3.5 space-y-4 sm:px-5 sm:py-4">
+  <!-- ===== Main Dialog (BaseModal unified) ===== -->
+  <BaseModal
+    :open="open"
+    :title="title"
+    :icon="RefreshCw"
+    width="max-w-[700px]"
+    z-class="z-[80]"
+    body-class="px-4 py-3.5 space-y-4 sm:px-5 sm:py-4"
+    @close="handleOverlayClick"
+  >
             <!-- 基础信息 -->
             <div class="space-y-4">
               <h3 class="text-sm font-semibold text-[hsl(var(--foreground))] border-b border-[hsl(var(--border))] pb-2">基础信息</h3>
@@ -568,9 +566,15 @@ function closePicker() {
                   v-model="targetType"
                   class="flex h-10 w-full rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 text-sm text-[hsl(var(--foreground))]"
                 >
-                  <option value="local">本地路径</option>
-                  <option value="netdisk">网盘</option>
-                  <option value="openlist">OpenList</option>
+                  <option value="local" :disabled="!isEditing && isTargetTypeUnsupported('local')">
+                    {{ targetTypeOptionLabel('local') }}
+                  </option>
+                  <option value="netdisk" :disabled="!isEditing && isTargetTypeUnsupported('netdisk')">
+                    {{ targetTypeOptionLabel('netdisk') }}
+                  </option>
+                  <option value="openlist" :disabled="!isEditing && isTargetTypeUnsupported('openlist')">
+                    {{ targetTypeOptionLabel('openlist') }}
+                  </option>
                 </select>
               </div>
 
@@ -581,8 +585,13 @@ function closePicker() {
                   class="flex h-10 w-full rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 py-2 text-sm text-[hsl(var(--foreground))]"
                 >
                   <option :value="null">请选择账号</option>
-                  <option v-for="acc in availableAccounts" :key="acc.id" :value="acc.id">
-                    {{ acc.name }} ({{ acc.drive_type }})
+                  <option
+                    v-for="acc in availableAccounts"
+                    :key="acc.id"
+                    :value="acc.id"
+                    :disabled="!isEditing && !isNativeWriteSupported(acc.drive_type)"
+                  >
+                    {{ acc.name }} ({{ acc.drive_type }}){{ isNativeWriteSupported(acc.drive_type) ? '' : ' — 仅支持作源盘，直写请改用 OpenList' }}
                   </option>
                 </select>
               </div>
@@ -766,25 +775,20 @@ function closePicker() {
                 </div>
               </div>
             </div>
-          </div>
 
-          <!-- Footer -->
-          <div class="modal-footer relative z-10 flex items-center justify-end gap-2 px-4 py-3 sm:px-5">
-            <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="emit('close')">取消</Button>
-            <Button
-              variant="default"
-              size="sm"
-              class="rounded-xl"
-              :disabled="!name.trim() || isPending"
-              @click="handleSubmit"
-            >
-              {{ isPending ? '保存中...' : isEditing ? '保存修改' : '创建任务' }}
-            </Button>
-          </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+    <template #footer>
+      <Button variant="outline" size="sm" class="modal-btn rounded-xl" @click="emit('close')">取消</Button>
+      <Button
+        variant="default"
+        size="sm"
+        class="rounded-xl"
+        :disabled="!name.trim() || isPending"
+        @click="handleSubmit"
+      >
+        {{ isPending ? '保存中...' : isEditing ? '保存修改' : '创建任务' }}
+      </Button>
+    </template>
+  </BaseModal>
 </template>
 
 <style scoped>

@@ -106,3 +106,46 @@ def update_tmdb_setting(db: Session, *, payload: dict[str, Any] | None = None) -
     item.config_json = json.dumps(raw, ensure_ascii=False)
     db.flush()
     return item
+
+
+def test_tmdb_connectivity(*, api_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
+    """短会话/无长锁测试 TMDB API Key 连通性（草稿 Key 不落库、不覆写已保存配置）。"""
+    from app.core.net_safety import mask_secrets
+    from app.db.session import session_scope
+    from app.thirdparty.tmdb_client import TMDBClient
+
+    draft = str(api_key or "").strip()
+    if draft:
+        effective_key = draft
+        source = "draft"
+    else:
+        with session_scope() as db:
+            item = get_or_create_tmdb_setting(db)
+            cfg = get_tmdb_runtime_config(item)
+            effective_key = str(cfg.get("api_key") or "").strip()
+        source = "saved"
+
+    if not effective_key:
+        return {
+            "ok": False,
+            "latency_ms": 0,
+            "message": "请先输入 TMDB API Key（v3，32 位字符）",
+            "source": source,
+        }
+
+    if effective_key.startswith("eyJ") and len(effective_key) > 64:
+        return {
+            "ok": False,
+            "latency_ms": 0,
+            "message": "检测到您填写的是 TMDB v4 读取令牌（eyJ 开头），本系统需要 32 位 v3 API Key（可在 TMDB 设置 → API 页面复制）",
+            "source": source,
+        }
+
+    client = TMDBClient(api_key=effective_key)
+    ok, latency_ms, msg = client.probe_connectivity(timeout=timeout)
+    return {
+        "ok": bool(ok),
+        "latency_ms": max(0, int(latency_ms or 0)),
+        "message": mask_secrets(str(msg or ("连接正常" if ok else "连接失败"))),
+        "source": source,
+    }

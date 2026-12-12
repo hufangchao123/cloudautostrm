@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -470,7 +471,7 @@ async function pollQrcodeOnce(gen = pollGeneration) {
       nextDelay = null
       return
     }
-    // D-32: 瞬态网络/超时/5xx 退避重试，不永久终止且不弹英文 Network Error
+    // D-32: 瞬态网络/超时/5xx 退避重试，不长期终止且不弹英文 Network Error
     pollRetryDelay.value = Math.min((pollRetryDelay.value || 1000) * 2, 8000)
     payload.value = {
       ...payload.value,
@@ -544,11 +545,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="auth-fade">
-      <div v-if="open" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-        <div class="absolute inset-0 modal-backdrop" @click="handleClose" />
-        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-lg"
+      z-class="z-[85]"
+      @close="handleClose"
+    >
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div class="flex items-center gap-2">
@@ -726,10 +729,7 @@ onBeforeUnmount(() => {
               <Button variant="outline" size="sm" @click="handleClose">关闭</Button>
             </div>
           </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+        </BaseModal>
 </template>
 
 <style scoped>

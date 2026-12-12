@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import logging
 from typing import Any
 
 from sqlalchemy import delete, func, select
@@ -11,12 +12,14 @@ from sqlalchemy.orm import Session
 
 from app.models.playback_record import PlaybackRecord
 
+logger = logging.getLogger(__name__)
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def create_playback_record(db: Session, payload: dict[str, Any]) -> PlaybackRecord:
+def build_playback_record(payload: dict[str, Any]) -> PlaybackRecord:
     stage_sum = sum(
         int(payload.get(k) or 0)
         for k in ("auth_ms", "rate_limit_ms", "resolve_ms", "output_ms", "stream_ms", "match_ms", "source_ms", "restore_ms", "link_ms")
@@ -33,7 +36,7 @@ def create_playback_record(db: Session, payload: dict[str, Any]) -> PlaybackReco
     resolve_ok_val = payload.get("resolve_ok")
     if resolve_ok_val is None:
         resolve_ok_val = bool(status_code < 400 and not payload.get("error_stage"))
-    row = PlaybackRecord(
+    return PlaybackRecord(
         session_id=raw_sid,
         method=str(payload.get("method") or "GET").strip().upper()[:16] or "GET",
         bytes_sent=max(0, int(payload.get("bytes_sent") or 0)),
@@ -62,9 +65,111 @@ def create_playback_record(db: Session, payload: dict[str, Any]) -> PlaybackReco
         error_stage=str(payload.get("error_stage") or "")[:64] or None,
         error_reason=payload.get("error_reason"),
     )
+
+
+def create_playback_record(db: Session, payload: dict[str, Any]) -> PlaybackRecord:
+    row = build_playback_record(payload)
     db.add(row)
     db.flush()
     return row
+
+
+_PERSISTABLE_DATAPLANE_EVENTS = frozenset({"playback", "revproxy", "webdav"})
+
+
+def persist_dataplane_outcomes(items: list[Any], *, session_bind: Any = None) -> int:
+    """B-07: 将 Go 数据面批量上报的播放结果在单次短事务内落库至 playback_records（异常仅记 warning 不拖垮 UDS ACK）。"""
+    candidates = [
+        it
+        for it in (items or ())
+        if str(getattr(it, "event_type", "") or "").strip().lower() in _PERSISTABLE_DATAPLANE_EVENTS
+        and (str(getattr(it, "path", "") or "").strip() or str(getattr(it, "drive", "") or "").strip())
+    ]
+    if not candidates:
+        return 0
+    try:
+        from app.db.session import session_scope
+        from app.models.drive_account import DriveAccount
+        from app.services.playback_collector import _extract_file_and_title
+
+        aids = sorted({int(getattr(it, "account_id", 0) or 0) for it in candidates if int(getattr(it, "account_id", 0) or 0) > 0})
+        with session_scope(bind=session_bind, auto_commit=True) as db:
+            acc_names: dict[int, str] = {}
+            if aids:
+                for aid_val, aname in db.execute(select(DriveAccount.id, DriveAccount.name).where(DriveAccount.id.in_(aids))).all():
+                    acc_names[int(aid_val)] = str(aname or "")
+            rows: list[PlaybackRecord] = []
+            for it in candidates:
+                ev = str(getattr(it, "event_type", "") or "playback").strip().lower()
+                drive = str(getattr(it, "drive", "") or "").strip().lower()
+                resolved_dk = str(getattr(it, "resolved_drive_key", "") or drive).strip().lower()
+                raw_path = str(getattr(it, "path", "") or "").strip()
+                clean_rel = raw_path.lstrip("/")
+                if ev == "webdav":
+                    route = f"/dav/{clean_rel}" if clean_rel else "/dav/"
+                elif ev == "revproxy":
+                    route = f"/revproxy/{drive}/{clean_rel}" if drive else f"/revproxy/{clean_rel}"
+                else:
+                    route = f"/dl2/{drive}/{clean_rel}" if drive else f"/dl2/{clean_rel}"
+                file_path, media_title = _extract_file_and_title(raw_path or route)
+                raw_mode = str(getattr(it, "mode", "") or "").strip().lower()
+                is_streaming = bool(getattr(it, "is_streaming_link", False))
+                if is_streaming:
+                    proxy_mode = "hls_proxy" if raw_mode == "proxy" else "hls_302"
+                else:
+                    proxy_mode = "proxy" if raw_mode == "proxy" else "302"
+                status_code = int(getattr(it, "status_code", 0) or (200 if getattr(it, "ok", True) else 502))
+                resolve_ok = bool(getattr(it, "ok", True) and status_code < 400)
+                aid = int(getattr(it, "account_id", 0) or 0)
+                cache_hit = bool(getattr(it, "cache_hit", False))
+                raw_resolve = max(0.0, float(getattr(it, "resolve_ms", 0.0) or 0.0))
+                raw_ttfb = max(0.0, float(getattr(it, "ttfb_ms", 0.0) or 0.0))
+                raw_stream = max(0.0, float(getattr(it, "stream_ms", 0.0) or 0.0))
+                raw_latency = max(0.0, float(getattr(it, "latency_ms", 0.0) or 0.0))
+                resolve_ms_val = int(round(raw_resolve))
+                ttfb_ms_val = int(round(raw_ttfb))
+                stream_ms_val = int(round(raw_stream))
+                latency_ms_val = int(round(raw_latency))
+                link_ms_val = resolve_ms_val or ttfb_ms_val or (0 if cache_hit else latency_ms_val)
+                stored_resolve_ms = 0 if cache_hit else (resolve_ms_val or ttfb_ms_val or latency_ms_val)
+                if raw_ttfb > 0 or raw_stream > 0:
+                    total_ms_val = int(round(raw_ttfb + raw_stream))
+                else:
+                    total_ms_val = latency_ms_val
+                err_detail = str(getattr(it, "error_detail", "") or "").strip()
+                err_stage = None if resolve_ok else ("proxy" if (proxy_mode in ("proxy", "hls_proxy") and aid > 0) else "resolve")
+                err_reason = None if resolve_ok else (err_detail or f"HTTP {status_code}")[:1000]
+                rows.append(
+                    build_playback_record(
+                        {
+                            "method": str(getattr(it, "method", None) or "GET").strip().upper()[:16] or "GET",
+                            "route": route,
+                            "proxy_mode": proxy_mode,
+                            "file_path": file_path,
+                            "media_title": media_title,
+                            "client_ip": str(getattr(it, "client_ip", "") or "").strip() or None,
+                            "user_agent": str(getattr(it, "user_agent", "") or "").strip() or None,
+                            "cache_hit": cache_hit,
+                            "seed_source_drive": resolved_dk or drive or None,
+                            "seed_source_account": acc_names.get(aid) if aid > 0 else None,
+                            "status_code": status_code,
+                            "bytes_sent": max(0, int(getattr(it, "bytes_sent", 0) or 0)),
+                            "resolve_ok": resolve_ok,
+                            "resolve_reason": err_reason,
+                            "link_ms": link_ms_val,
+                            "resolve_ms": stored_resolve_ms,
+                            "stream_ms": stream_ms_val,
+                            "total_ms": total_ms_val,
+                            "error_stage": err_stage,
+                            "error_reason": err_reason,
+                        }
+                    )
+                )
+            db.add_all(rows)
+            return len(rows)
+    except Exception as exc:
+        logger.warning("persist_dataplane_outcomes failed count=%s err=%s", len(candidates), exc)
+        return 0
 
 
 def list_playback_records(
@@ -130,21 +235,11 @@ def _utc_dt(dt: datetime | None) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def get_playback_stats(db: Session, *, hours: int = 24, top_n: int = 10) -> dict[str, Any]:
-    h = max(1, min(24 * 90, int(hours)))
-    now = _now()
-    cutoff = now - timedelta(hours=h)
-    rows = list(db.scalars(select(PlaybackRecord).where(PlaybackRecord.created_at >= cutoff)).all())
-    total = len(rows)
-    hits = sum(1 for r in rows if r.cache_hit)
-    errors = sum(1 for r in rows if r.error_stage or (r.status_code and r.status_code >= 400))
-    by_drive: dict[str, int] = {}
-    by_error_stage: dict[str, int] = {}
-    by_client: dict[str, int] = {}
-    by_route: dict[str, int] = {}
-
-    # 趋势分桶：<= 72 小时按小时分桶，否则按天分桶，并补齐空桶便于图表展示
-    granularity = "hour" if h <= 72 else "day"
+def _init_playback_trend_buckets(
+    cutoff: datetime,
+    now: datetime,
+    granularity: str,
+) -> dict[str, dict[str, Any]]:
     buckets: dict[str, dict[str, Any]] = {}
     if granularity == "hour":
         cursor = cutoff.replace(minute=0, second=0, microsecond=0)
@@ -160,43 +255,116 @@ def get_playback_stats(db: Session, *, hours: int = 24, top_n: int = 10) -> dict
             key = cursor.strftime("%Y-%m-%d")
             buckets[key] = {"bucket": key, "total": 0, "cache_hits": 0, "errors": 0, "_ms_sum": 0}
             cursor += timedelta(days=1)
+    return buckets
 
+
+def get_playback_stats(db: Session, *, hours: int = 24, top_n: int = 10) -> dict[str, Any]:
+    h = max(1, min(24 * 90, int(hours)))
+    now = _now()
+    cutoff = now - timedelta(hours=h)
+
+    total = 0
+    hits = 0
+    errors = 0
+    sum_total_ms = 0
+    sum_auth_ms = 0
+    sum_resolve_ms = 0
+    sum_link_ms = 0
+    sum_stream_ms = 0
+    by_drive: dict[str, int] = {}
+    by_error_stage: dict[str, int] = {}
+    by_client: dict[str, int] = {}
+    by_route: dict[str, int] = {}
+
+    # 趋势分桶：<= 72 小时按小时分桶，否则按天分桶，并补齐空桶便于图表展示
+    granularity = "hour" if h <= 72 else "day"
+    buckets = _init_playback_trend_buckets(cutoff, now, granularity)
     hot_map: dict[str, dict[str, Any]] = {}
 
-    for r in rows:
-        dkey = r.seed_source_drive or "unknown"
+    # 最小列投影流式读取（跳过 error_reason 等大字段及 ORM 对象实例化）
+    stmt = select(
+        PlaybackRecord.cache_hit,
+        PlaybackRecord.error_stage,
+        PlaybackRecord.status_code,
+        PlaybackRecord.seed_source_drive,
+        PlaybackRecord.route,
+        PlaybackRecord.proxy_mode,
+        PlaybackRecord.user_agent,
+        PlaybackRecord.media_title,
+        PlaybackRecord.file_path,
+        PlaybackRecord.total_ms,
+        PlaybackRecord.auth_ms,
+        PlaybackRecord.resolve_ms,
+        PlaybackRecord.link_ms,
+        PlaybackRecord.stream_ms,
+        PlaybackRecord.created_at,
+    ).where(PlaybackRecord.created_at >= cutoff)
+
+    for (
+        cache_hit,
+        error_stage,
+        status_code,
+        seed_source_drive,
+        route,
+        proxy_mode,
+        user_agent,
+        media_title,
+        file_path,
+        total_ms,
+        auth_ms,
+        resolve_ms,
+        link_ms,
+        stream_ms,
+        created_at,
+    ) in db.execute(stmt):
+        total += 1
+        is_hit = bool(cache_hit)
+        is_err = bool(error_stage or (status_code and status_code >= 400))
+        if is_hit:
+            hits += 1
+        if is_err:
+            errors += 1
+        t_ms = int(total_ms or 0)
+        s_ms = int(stream_ms or 0)
+        l_ms = int(link_ms or 0)
+        sum_total_ms += t_ms
+        sum_auth_ms += int(auth_ms or 0)
+        sum_resolve_ms += int(resolve_ms or 0)
+        sum_link_ms += l_ms
+        sum_stream_ms += s_ms
+
+        dkey = seed_source_drive or "unknown"
         by_drive[dkey] = by_drive.get(dkey, 0) + 1
-        if r.error_stage:
-            by_error_stage[r.error_stage] = by_error_stage.get(r.error_stage, 0) + 1
-        ckey = _classify_client(r.user_agent)
+        if error_stage:
+            by_error_stage[error_stage] = by_error_stage.get(error_stage, 0) + 1
+        ckey = _classify_client(user_agent)
         by_client[ckey] = by_client.get(ckey, 0) + 1
-        rkey = (r.route or r.proxy_mode or "302").strip() or "302"
+        rkey = (route or proxy_mode or "302").strip() or "302"
         by_route[rkey] = by_route.get(rkey, 0) + 1
 
-        ts = _utc_dt(r.created_at)
+        ts = _utc_dt(created_at)
         bkey = ts.strftime("%m-%d %H:00") if granularity == "hour" else ts.strftime("%Y-%m-%d")
         slot = buckets.setdefault(bkey, {"bucket": bkey, "total": 0, "cache_hits": 0, "errors": 0, "_ms_sum": 0})
         slot["total"] += 1
-        if r.cache_hit:
+        if is_hit:
             slot["cache_hits"] += 1
-        if r.error_stage or (r.status_code and r.status_code >= 400):
+        if is_err:
             slot["errors"] += 1
-        # L2: 趋势与热点平均耗时按「换链/首包耗时」统计（剔除 stream_ms 整片传输时间，避免 1GB 传输拉歪平均耗时）
-        latency_ms = max(0, int(r.total_ms or 0) - int(r.stream_ms or 0))
-        if latency_ms == 0 and int(r.link_ms or 0) > 0:
-            latency_ms = int(r.link_ms or 0)
+        latency_ms = max(0, t_ms - s_ms)
+        if latency_ms == 0 and l_ms > 0:
+            latency_ms = l_ms
         slot["_ms_sum"] += latency_ms
 
-        title = (r.media_title or "").strip()
-        if not title and r.file_path:
-            title = r.file_path.rstrip("/").rsplit("/", 1)[-1]
+        title = (media_title or "").strip()
+        if not title and file_path:
+            title = file_path.rstrip("/").rsplit("/", 1)[-1]
         if title:
             hkey = title.lower()
             entry = hot_map.get(hkey)
             if entry is None:
                 entry = {
                     "title": title[:256],
-                    "file_path": r.file_path,
+                    "file_path": file_path,
                     "plays": 0,
                     "cache_hits": 0,
                     "_ms_sum": 0,
@@ -204,18 +372,13 @@ def get_playback_stats(db: Session, *, hours: int = 24, top_n: int = 10) -> dict
                 }
                 hot_map[hkey] = entry
             entry["plays"] += 1
-            if r.cache_hit:
+            if is_hit:
                 entry["cache_hits"] += 1
             entry["_ms_sum"] += latency_ms
             if ts > entry["last_played_at"]:
                 entry["last_played_at"] = ts
-                if r.file_path:
-                    entry["file_path"] = r.file_path
-
-    def _avg(attr: str) -> float:
-        if not total:
-            return 0.0
-        return round(sum(int(getattr(r, attr) or 0) for r in rows) / total, 1)
+                if file_path:
+                    entry["file_path"] = file_path
 
     trend = [
         {
@@ -250,11 +413,11 @@ def get_playback_stats(db: Session, *, hours: int = 24, top_n: int = 10) -> dict
         "cache_hit_rate": round(hits / total, 4) if total else 0.0,
         "errors": errors,
         "avg_ms": {
-            "total": _avg("total_ms"),
-            "auth": _avg("auth_ms"),
-            "resolve": _avg("resolve_ms"),
-            "link": _avg("link_ms"),
-            "stream": _avg("stream_ms"),
+            "total": round(sum_total_ms / total, 1) if total else 0.0,
+            "auth": round(sum_auth_ms / total, 1) if total else 0.0,
+            "resolve": round(sum_resolve_ms / total, 1) if total else 0.0,
+            "link": round(sum_link_ms / total, 1) if total else 0.0,
+            "stream": round(sum_stream_ms / total, 1) if total else 0.0,
         },
         "by_drive": by_drive,
         "by_error_stage": by_error_stage,
@@ -398,39 +561,66 @@ def parse_quality_hours(raw: str | int | None, *, default: int = 24) -> int:
         return default
 
 
-def _work_title_of_record(r: PlaybackRecord) -> str:
-    title = str(r.media_title or "").strip()
+def _work_title_from_fields(media_title: str | None, file_path: str | None, route: str | None) -> str:
+    title = str(media_title or "").strip()
     if title:
         return title
-    fp = str(r.file_path or "").strip()
+    fp = str(file_path or "").strip()
     if fp:
         base = fp.replace("\\", "/").rsplit("/", 1)[-1]
         if "." in base:
             base = base.rsplit(".", 1)[0]
         if base:
             return base
-    return str(r.route or "未知作品").strip() or "未知作品"
+    return str(route or "未知作品").strip() or "未知作品"
+
+
+def _work_title_of_record(r: PlaybackRecord) -> str:
+    return _work_title_from_fields(r.media_title, r.file_path, r.route)
+
+
+def _is_transcode_fields(route: str | None, proxy_mode: str | None, file_path: str | None) -> bool:
+    r_low = str(route or "").lower()
+    mode = str(proxy_mode or "").lower()
+    fp = str(file_path or "").lower()
+    return any(tok in r_low or tok in mode or tok in fp for tok in ("hls", "transcode", "m3u8", "adaptive"))
 
 
 def _is_transcode_record(r: PlaybackRecord) -> bool:
-    route = str(r.route or "").lower()
-    mode = str(r.proxy_mode or "").lower()
-    fp = str(r.file_path or "").lower()
-    return any(tok in route or tok in mode or tok in fp for tok in ("hls", "transcode", "m3u8", "adaptive"))
+    return _is_transcode_fields(r.route, r.proxy_mode, r.file_path)
+
+
+_QUALITY_SUMMARY_MAX_ROWS = 50000
 
 
 def get_playback_quality_summary(db: Session, *, hours: str | int = 24) -> dict[str, Any]:
     h = parse_quality_hours(hours, default=24)
     cutoff = _now() - timedelta(hours=h)
-    rows = list(
-        db.scalars(
-            select(PlaybackRecord)
-            .where(PlaybackRecord.created_at >= cutoff)
-            .order_by(PlaybackRecord.id.desc())
-        ).all()
+    stmt = (
+        select(
+            PlaybackRecord.media_title,
+            PlaybackRecord.file_path,
+            PlaybackRecord.route,
+            PlaybackRecord.proxy_mode,
+            PlaybackRecord.seed_source_drive,
+            PlaybackRecord.cache_hit,
+            PlaybackRecord.link_ms,
+            PlaybackRecord.resolve_ms,
+            PlaybackRecord.stream_ms,
+            PlaybackRecord.total_ms,
+            PlaybackRecord.status_code,
+            PlaybackRecord.error_stage,
+            PlaybackRecord.error_reason,
+            PlaybackRecord.resolve_reason,
+            PlaybackRecord.resolve_ok,
+            PlaybackRecord.created_at,
+        )
+        .where(PlaybackRecord.created_at >= cutoff)
+        .order_by(PlaybackRecord.id.desc())
+        .limit(_QUALITY_SUMMARY_MAX_ROWS)
     )
 
-    total_plays = len(rows)
+    total_plays = 0
     total_errors = 0
     total_4xx = 0
     total_5xx = 0
@@ -443,8 +633,26 @@ def get_playback_quality_summary(db: Session, *, hours: str | int = 24) -> dict[
 
     works_map: dict[str, dict[str, Any]] = {}
 
-    for r in rows:
-        work = _work_title_of_record(r)
+    for (
+        media_title,
+        file_path,
+        route,
+        proxy_mode,
+        seed_source_drive,
+        cache_hit,
+        link_ms,
+        resolve_ms,
+        stream_ms,
+        total_ms,
+        status_code,
+        error_stage,
+        error_reason,
+        resolve_reason,
+        resolve_ok,
+        created_at,
+    ) in db.execute(stmt):
+        total_plays += 1
+        work = _work_title_from_fields(media_title, file_path, route)
         g = works_map.get(work)
         if g is None:
             g = {
@@ -459,37 +667,44 @@ def get_playback_quality_summary(db: Session, *, hours: str | int = 24) -> dict[
                 "_ttfb_cnt": 0,
                 "_cache_hits": 0,
                 "_transcodes": 0,
-                "last_played_at": _utc_dt(r.created_at).isoformat().replace("+00:00", "Z"),
-                "sample_path": r.file_path or r.route or "",
+                "last_played_at": _utc_dt(created_at).isoformat().replace("+00:00", "Z"),
+                "sample_path": file_path or route or "",
                 "last_error": None,
                 "drives": set(),
             }
             works_map[work] = g
 
         g["plays"] += 1
-        if r.seed_source_drive:
-            g["drives"].add(str(r.seed_source_drive))
-        pm = str(r.proxy_mode or "302").strip() or "302"
+        if seed_source_drive:
+            g["drives"].add(str(seed_source_drive))
+        pm = str(proxy_mode or "302").strip() or "302"
         g["proxy_mode_distribution"][pm] = g["proxy_mode_distribution"].get(pm, 0) + 1
         global_proxy_modes[pm] = global_proxy_modes.get(pm, 0) + 1
 
-        if r.cache_hit:
+        if cache_hit:
             g["_cache_hits"] += 1
             total_cache_hits += 1
 
-        if _is_transcode_record(r):
+        if _is_transcode_fields(route, proxy_mode, file_path):
             g["_transcodes"] += 1
             total_transcodes += 1
 
-        ttfb = int(r.link_ms or 0) or int(r.resolve_ms or 0) or int(r.total_ms or 0)
+        t_ms = int(total_ms or 0)
+        s_ms = int(stream_ms or 0)
+        l_ms = int(link_ms or 0)
+        r_ms = int(resolve_ms or 0)
+        if s_ms > 0 and t_ms >= s_ms:
+            ttfb = (t_ms - s_ms) or l_ms or r_ms
+        else:
+            ttfb = l_ms or r_ms or t_ms
         if ttfb > 0:
             g["_ttfb_sum"] += ttfb
             g["_ttfb_cnt"] += 1
             ttfb_sum += ttfb
             ttfb_cnt += 1
 
-        code = int(r.status_code or 0)
-        is_err = bool(r.error_stage) or code >= 400 or (r.resolve_ok is False)
+        code = int(status_code or 0)
+        is_err = bool(error_stage) or code >= 400 or (resolve_ok is False)
         if is_err:
             g["errors"] += 1
             total_errors += 1
@@ -499,11 +714,11 @@ def get_playback_quality_summary(db: Session, *, hours: str | int = 24) -> dict[
             elif code >= 500:
                 g["errors_5xx"] += 1
                 total_5xx += 1
-            stage = str(r.error_stage or (f"http_{code}" if code >= 400 else "resolve_failed"))
+            stage = str(error_stage or (f"http_{code}" if code >= 400 else "resolve_failed"))
             g["error_stage_distribution"][stage] = g["error_stage_distribution"].get(stage, 0) + 1
             global_error_stages[stage] = global_error_stages.get(stage, 0) + 1
             if not g["last_error"]:
-                g["last_error"] = str(r.error_reason or r.resolve_reason or stage)[:180]
+                g["last_error"] = str(error_reason or resolve_reason or stage)[:180]
 
     works_out: list[dict[str, Any]] = []
     for g in works_map.values():

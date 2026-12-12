@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, ref, watch } from 'vue'
 import { ChevronDown, ChevronRight, RefreshCw, X } from 'lucide-vue-next'
 
@@ -100,12 +101,13 @@ watch(
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" role="dialog" aria-modal="true" class="fixed inset-0 z-[82] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 modal-backdrop" @click="emit('close')" />
-      <aside
-        class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]"
-      >
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-4xl"
+      z-class="z-[82]"
+      @close="emit('close')"
+    >
         <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
           <div class="min-w-0">
             <h2 class="truncate text-[15px] font-semibold tracking-tight sm:text-base">{{ title }}</h2>
@@ -235,7 +237,5 @@ watch(
             </table>
           </div>
         </div>
-      </aside>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

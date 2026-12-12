@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { nextTick, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialogState } from '@/composables/useConfirmDialog'
@@ -24,41 +25,17 @@ watch(
     dialogSurfaceRef.value?.focus()
   },
 )
-
-function onWindowKeydown(e: KeyboardEvent) {
-  if (!state.open) return
-  if (e.key === 'Escape') {
-    e.preventDefault()
-    e.stopPropagation()
-    cancelAction()
-  }
-}
-
-onMounted(() => {
-  window.addEventListener('keydown', onWindowKeydown, true)
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onWindowKeydown, true)
-})
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="fade">
-      <div
-        v-if="state.open"
-        class="fixed inset-0 z-[110] flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm"
-        @click.self="cancelAction"
-      >
-        <div
-          ref="dialogSurfaceRef"
-          tabindex="-1"
-          class="modal-surface w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-[24px] p-5 shadow-2xl outline-none sm:rounded-[28px] sm:p-6"
-          role="dialog"
-          aria-modal="true"
-          :aria-label="state.title"
-        >
+  <BaseModal
+      :open="Boolean(state.open)"
+      hide-header
+      width="max-w-md"
+      z-class="z-[110]"
+      content-class="overflow-y-auto p-5 sm:p-6"
+      @close="cancelAction"
+    >
           <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">
             {{ state.title }}
           </h3>
@@ -104,8 +81,5 @@ onBeforeUnmount(() => {
               {{ state.confirmText }}
             </Button>
           </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+        </BaseModal>
 </template>

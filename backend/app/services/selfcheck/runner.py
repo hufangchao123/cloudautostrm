@@ -72,7 +72,7 @@ _CHECK_FIX_ROUTES: dict[str, tuple[str, str]] = {
     "data.strm_prefix": ("/drives/strm", "修复 STRM 前缀"),
     "data.naming_conflicts": ("/organize/records", "处理命名冲突"),
     "data.three_way_reconcile": ("/drives/strm?section=reconcile", "打开三方对账"),
-    "data.library_health": ("/settings?section=media_library", "查看库健康"),
+    "data.library_health": ("/settings?section=media_library&sub=dedup", "前往媒体库维护"),
     "resource.db_integrity": ("/logs?tab=backup", "数据库维护"),
     "resource.backup": ("/logs?tab=backup", "配置自动备份"),
 }

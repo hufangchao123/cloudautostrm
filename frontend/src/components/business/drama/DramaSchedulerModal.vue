@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { onBeforeUnmount, reactive, watch } from 'vue'
-import { CalendarCheck, HelpCircle, Save, X } from 'lucide-vue-next'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import CronPresetInput from '@/components/ui/CronPresetInput.vue'
+import { reactive, watch } from 'vue'
+import { CalendarCheck, Save, X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
@@ -22,13 +24,6 @@ const emit = defineEmits<{
   (e: 'toggle-skip-transferred', nextVal: boolean): void
 }>()
 
-const CRON_PRESETS = [
-  { label: '每 2 小时', value: '0 */2 * * *' },
-  { label: '每 6 小时', value: '0 */6 * * *' },
-  { label: '每 12 小时', value: '0 */12 * * *' },
-  { label: '每天 03:00', value: '0 3 * * *' },
-]
-
 const draft = reactive({
   enabled: false,
   crontab: '',
@@ -47,25 +42,6 @@ watch(
   { immediate: true },
 )
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open) {
-    emit('close')
-  }
-}
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) window.addEventListener('keydown', handleKeydown)
-    else window.removeEventListener('keydown', handleKeydown)
-  },
-  { immediate: true },
-)
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown)
-})
-
 function handleSubmit() {
   emit('save-scheduler', {
     enabled: draft.enabled,
@@ -76,16 +52,13 @@ function handleSubmit() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-      role="dialog"
-      aria-modal="true"
-      aria-label="全局调度与转存策略"
-      @click.self="emit('close')"
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-lg"
+      z-class="z-50"
+      @close="emit('close')"
     >
-      <div class="modal-surface flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <!-- 顶栏 -->
         <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
           <div class="flex min-w-0 items-center gap-3">
@@ -122,26 +95,10 @@ function handleSubmit() {
               <ToggleSwitch v-model="draft.enabled" :disabled="!canWrite" />
             </div>
 
-            <div class="grid gap-3 sm:grid-cols-2">
+            <div class="space-y-3">
               <div class="space-y-1.5">
-                <label class="flex items-center gap-1 text-xs font-medium text-[hsl(var(--muted-foreground))]">
-                  <span>Crontab 表达式</span>
-                  <a
-                    href="http://tool.lu/crontab"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="在线校验 Crontab 表达式（新页面打开）"
-                    class="transition-colors hover:text-[hsl(var(--primary))]"
-                  >
-                    <HelpCircle class="h-3.5 w-3.5" />
-                  </a>
-                </label>
-                <Input
-                  v-model="draft.crontab"
-                  :disabled="!canWrite"
-                  placeholder="0 */6 * * *"
-                  class="font-mono text-xs"
-                />
+                <label class="block text-xs font-medium text-[hsl(var(--muted-foreground))]">巡检周期</label>
+                <CronPresetInput v-model="draft.crontab" :disabled="!canWrite" placeholder="0 */6 * * *" compact />
               </div>
               <div class="space-y-1.5">
                 <label class="block text-xs font-medium text-[hsl(var(--muted-foreground))]">时区</label>
@@ -152,20 +109,6 @@ function handleSubmit() {
                   class="text-xs"
                 />
               </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="text-[11px] text-[hsl(var(--muted-foreground))]">常用周期：</span>
-              <button
-                v-for="preset in CRON_PRESETS"
-                :key="preset.value"
-                type="button"
-                class="rounded-full border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))] transition hover:border-[hsl(var(--primary))] hover:text-[hsl(var(--foreground))] cursor-pointer"
-                :disabled="!canWrite"
-                @click="draft.crontab = preset.value"
-              >
-                {{ preset.label }}
-              </button>
             </div>
           </div>
 
@@ -199,7 +142,5 @@ function handleSubmit() {
             {{ savingScheduler ? '保存中...' : '保存调度配置' }}
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

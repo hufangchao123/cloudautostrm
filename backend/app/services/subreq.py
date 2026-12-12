@@ -294,6 +294,13 @@ def reject_subreq(db: Session, row: SubreqRequest, *, actor_user_id: int | None 
     return row
 
 
+def get_subreq_channel_by_key(db: Session, channel_key: str) -> SubreqChannelState | None:
+    key = str(channel_key or "").strip().lower()
+    if not key:
+        return None
+    return db.execute(select(SubreqChannelState).where(SubreqChannelState.channel == key)).scalars().first()
+
+
 def list_subreqs(
     db: Session,
     *,

@@ -145,8 +145,25 @@ watch(
 )
 
 const selectedCategory = ref<'' | TaskCategory>('')
+const onlyBroken = ref(false)
 const selectedDriveType = ref('')
 const selectedAccountName = ref('')
+
+function applyRouteBrokenFilter(filterVal: unknown, categoryVal: unknown) {
+  const f = String(filterVal || '').trim().toLowerCase()
+  const c = String(categoryVal || '').trim().toLowerCase()
+  if (f === 'broken' || c === 'broken') {
+    selectedCategory.value = 'active'
+    onlyBroken.value = true
+  }
+}
+applyRouteBrokenFilter(route.query.filter, route.query.category)
+watch(
+  () => [route.query.filter, route.query.category],
+  ([f, c]) => {
+    applyRouteBrokenFilter(f, c)
+  },
+)
 const showProgressBoard = ref(false)
 const dramaProgress = ref<DramaProgressSummaryResult | null>(null)
 const dramaProgressById = computed(() => {
@@ -306,9 +323,13 @@ async function loadDramaProgress() {
   }
 }
 
+function handleQualityFlushed() {
+  if (showProgressBoard.value) void loadDramaProgress()
+}
+
 onMounted(() => {
   if (redirectLegacyMagnetRoute(route.query.tab, route.query.sub)) return
-  void loadDramaProgress()
+  if (showProgressBoard.value) void loadDramaProgress()
   void peekOfflineSummary()
   if (String(route.query.tab || '') === 'offline') {
     scrollToOfflineSection()
@@ -424,11 +445,15 @@ const driveTypeOptions = computed(() => {
 const accountOptions = computed(() => {
   const counts = new Map<string, { count: number; driveType: string }>()
   let unassigned = 0
+  let unassignedAuto = 0
   for (const task of tasks.value || []) {
     const resolved = getTaskAccount(task)
     if (selectedDriveType.value && resolved.driveType !== selectedDriveType.value) continue
     if (!resolved.accountName) {
       unassigned += 1
+      if (!String(task.shareurl || '').trim() && !String(task.account_name || '').trim()) {
+        unassignedAuto += 1
+      }
       continue
     }
     const entry = counts.get(resolved.accountName) || { count: 0, driveType: resolved.driveType }
@@ -443,7 +468,13 @@ const accountOptions = computed(() => {
       count: meta.count,
     }))
   if (unassigned > 0) {
-    options.push({ value: UNASSIGNED_ACCOUNT, label: '未识别账号', count: unassigned })
+    const unassignedLabel =
+      unassignedAuto === unassigned
+        ? '自动选号'
+        : unassignedAuto > 0
+          ? '自动选号 / 待匹配'
+          : '未识别账号'
+    options.push({ value: UNASSIGNED_ACCOUNT, label: unassignedLabel, count: unassigned })
   }
   return options
 })
@@ -464,7 +495,7 @@ watch(accountOptions, (options) => {
 })
 
 const hasActiveFilters = computed(() =>
-  Boolean(searchQuery.value.trim() || selectedCategory.value || selectedDriveType.value || selectedAccountName.value),
+  Boolean(searchQuery.value.trim() || selectedCategory.value || onlyBroken.value || selectedDriveType.value || selectedAccountName.value),
 )
 
 const filteredTasks = computed(() => {
@@ -472,6 +503,7 @@ const filteredTasks = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   const filtered = list.filter((t) => {
     if (selectedCategory.value && getTaskCategory(t) !== selectedCategory.value) return false
+    if (onlyBroken.value && !String(t.shareurl_ban || '').trim()) return false
     const matchesKeyword = !q || t.taskname.toLowerCase().includes(q) || t.shareurl.toLowerCase().includes(q) || t.savepath.toLowerCase().includes(q)
     const resolved = getTaskAccount(t)
     const matchesDriveType = !selectedDriveType.value || resolved.driveType === selectedDriveType.value
@@ -485,6 +517,7 @@ const filteredTasks = computed(() => {
 function clearFilters() {
   searchQuery.value = ''
   selectedCategory.value = ''
+  onlyBroken.value = false
   selectedDriveType.value = ''
   selectedAccountName.value = ''
 }
@@ -822,6 +855,15 @@ async function handleCloneTask(task: TaskItem) {
               <Button v-if="canWriteTask" size="sm" variant="outline" class="rounded-full" :disabled="repairMutation.isPending.value" @click="handleRepairBanned">
                 <Wrench class="mr-1 h-3.5 w-3.5" /> 修复失效
               </Button>
+              <Button
+                size="sm"
+                :variant="onlyBroken ? 'default' : 'outline'"
+                class="rounded-full"
+                data-testid="tasks-only-broken-toggle"
+                @click="onlyBroken = !onlyBroken"
+              >
+                仅失效链接
+              </Button>
               <Button v-if="canWriteTask" size="sm" variant="outline" class="rounded-full" :disabled="stopMutation.isPending.value" @click="handleStopCompleted">
                 <Square class="mr-1 h-3.5 w-3.5" /> 停止完结
               </Button>
@@ -1125,7 +1167,7 @@ async function handleCloneTask(task: TaskItem) {
                     @clone="handleCloneTask"
                     @delete="handleDeleteConfirm"
                     @toggle-status="handleToggleStatus"
-                    @quality-flushed="loadDramaProgress"
+                    @quality-flushed="handleQualityFlushed"
                   />
                 </div>
                 <div v-else class="glass-panel overflow-hidden">
@@ -1153,7 +1195,7 @@ async function handleCloneTask(task: TaskItem) {
                       @clone="handleCloneTask"
                       @delete="handleDeleteConfirm"
                       @toggle-status="handleToggleStatus"
-                      @quality-flushed="loadDramaProgress"
+                      @quality-flushed="handleQualityFlushed"
                     />
                   </div>
                 </div>

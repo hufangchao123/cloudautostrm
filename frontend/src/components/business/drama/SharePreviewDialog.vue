@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -62,6 +63,10 @@ const props = withDefaults(defineProps<Props>(), {
   selectableFiles: false,
   zIndex: 100,
 })
+
+const resolvedZClass = computed(() =>
+  props.zIndex >= 110 ? 'z-[110]' : props.zIndex >= 100 ? 'z-[100]' : 'z-[90]',
+)
 
 export interface SharePreviewTransferSelectedPayload {
   fids: string[]
@@ -237,10 +242,15 @@ function formatTime(ts: any): string {
 function buildParams(overrides: Record<string, any> = {}) {
   const ctx = props.previewContext || {}
   const trimmedCode = passcodeInput.value.trim()
+  const stackPath = dirStack.value
+    .map((d) => String(d?.name || '').trim())
+    .filter(Boolean)
+    .join('/')
   return {
     shareurl: String(props.shareurl || '').trim(),
     passcode: trimmedCode || undefined,
     account_name: ctx.account_name ?? undefined,
+    dir_path: stackPath || undefined,
     max_items: 200,
     taskname: ctx.taskname || undefined,
     pattern: ctx.pattern || undefined,
@@ -371,10 +381,14 @@ watch(
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="visible" class="fixed inset-0 flex items-end justify-center p-0 sm:items-center sm:p-4" :style="{ zIndex }">
-      <div class="modal-backdrop absolute inset-0" @click="close" />
-      <div class="modal-surface relative z-10 flex max-h-[90dvh] w-full max-w-[720px] flex-col overflow-hidden rounded-t-[24px] rounded-b-none sm:max-h-[82dvh] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(visible)"
+      hide-header
+      width="max-w-[720px]"
+      :z-class="resolvedZClass"
+      content-class="rounded-t-[24px] rounded-b-none sm:max-h-[82dvh]"
+      @close="close"
+    >
         <div class="modal-bar flex items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <div class="min-w-0">
             <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">分享链接预览（共 {{ total }} 个文件）</h3>
@@ -586,7 +600,5 @@ watch(
             </Button>
           </div>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

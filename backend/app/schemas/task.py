@@ -139,6 +139,8 @@ class TaskOut(BaseModel):
     tmdb_media_type: str | None = None
     tmdb_status: str | None = None
     tmdb_is_ended: bool | None = None
+    tmdb_poster_path: str | None = None
+    tmdb_next_air_date: str | None = None
     subscription_completed: bool = False
     drama_update_progress: DramaUpdateProgressOut | None = None
     enabled: bool

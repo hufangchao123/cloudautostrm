@@ -74,6 +74,11 @@ export type TaskSuggestionItem = {
   requires_offline?: boolean
   offline_targets?: Array<{ account_name: string; drive_type: string }>
   verify?: boolean | null
+  verifyStatus?: 'verifying' | 'verified' | 'unverified'
+  rank_score?: number | null
+  quality_label?: string | null
+  episode_hint?: string | null
+  merged_sources?: string[]
   maxFileSize?: number | null
   isLargest?: boolean
 }

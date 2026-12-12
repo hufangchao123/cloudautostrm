@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
@@ -50,6 +52,7 @@ import {
   resumeSchedulerGlobal,
   revokeAuthSession,
   revokeOtherAuthSessions,
+  uploadBackupSnapshotZip,
   type AuthSessionItem,
   type BackupRestoreMode,
   type BackupRestoreResult,
@@ -70,6 +73,7 @@ import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
 import SettingsSubRail, { type SettingsSubRailItem } from '@/components/business/settings/SettingsSubRail.vue'
 import { SettingCard } from '@/components/ui/setting-card'
 import SelfcheckCard from '@/components/business/ops/SelfcheckCard.vue'
+import BackupScheduleCard from '@/components/business/ops/BackupScheduleCard.vue'
 import SchedulerCalendarSection from '@/components/business/ops/SchedulerCalendarSection.vue'
 import AuditLogSection from '@/components/business/settings/AuditLogSection.vue'
 import CacheSection from '@/components/business/settings/CacheSection.vue'
@@ -101,7 +105,7 @@ const AUDIT_ONLY_TABS = new Set<OpsTab>(['audit', 'diagnostics', 'backup'])
 const ALL_TABS: SettingsSubRailItem[] = [
   { key: 'logs', label: '运行日志', description: '各模块执行记录与进行中任务', icon: ScrollText },
   { key: 'audit', label: '审计日志', description: '用户登录与敏感操作审计', icon: ShieldCheck },
-  { key: 'playback', label: '播放记录', description: '播放日志、画质升级与 302 遥测', icon: PlayCircle },
+  { key: 'playback', label: '播放记录', description: '播放统计、播放会话日志与播放质量', icon: PlayCircle },
   { key: 'scheduler', label: '调度管理', description: '全局自动调度总闸与 24h 定时日历', icon: CalendarClock },
   { key: 'probes', label: '自检与探针', description: '系统自检与依赖连通性探测', icon: Activity },
   { key: 'diagnostics', label: '诊断与写锁', description: '实时写锁、调度遥测与诊断包', icon: Stethoscope },
@@ -437,10 +441,10 @@ function stepLogDetail(delta: -1 | 1) {
 async function copyLogDetailJson() {
   if (!selectedLogDetail.value) return
   const text = JSON.stringify(selectedLogDetail.value, null, 2)
-  try {
-    await navigator.clipboard.writeText(text)
+  const ok = await copyToClipboard(text)
+  if (ok) {
     toast.success('已复制日志明细 JSON')
-  } catch {
+  } else {
     toast.error('复制失败，请手动选中复制')
   }
 }
@@ -452,22 +456,10 @@ function logEntryLevelClass(level: string) {
   return 'text-sky-500'
 }
 
-function handleDrawerKeydown(ev: KeyboardEvent) {
-  if (!detailDrawerOpen.value) return
-  if (ev.key === 'Escape') {
-    ev.preventDefault()
-    closeLogDrawer()
-  }
-}
-
-watch(detailDrawerOpen, (open) => {
-  document.body.style.overflow = open ? 'hidden' : ''
-})
-
 async function handlePurgeLogs() {
   const ok = await confirmDialog({
     title: '确认清理 30 天前的运行日志？',
-    description: '将永久删除 30 天以前的历史运行日志与明细，不影响最近 30 天的记录。',
+    description: '将彻底删除 30 天以前的历史运行日志与明细，不影响最近 30 天的记录。',
     confirmText: '确认清理',
     variant: 'destructive',
   })
@@ -483,6 +475,12 @@ async function handlePurgeLogs() {
 
 // ---------------- Tab 2: Global Scheduler Pause ----------------
 const quotaLoading = ref(false)
+const schedulerCalendarRef = ref<InstanceType<typeof SchedulerCalendarSection> | null>(null)
+const schedulerRefreshing = computed(() => quotaLoading.value || Boolean(schedulerCalendarRef.value?.loading))
+
+async function refreshSchedulerTab() {
+  await Promise.all([loadQuota(), schedulerCalendarRef.value?.refresh?.()])
+}
 const quotaStatus = ref<QuotaRuntimeStatus | null>(null)
 const quotaForm = reactive({
   pause_reason: '',
@@ -539,6 +537,9 @@ async function loadProbesAndMetrics(forceRefresh = false) {
 // ---------------- Tab 4: Backup, Config-as-Code & Security ----------------
 const backupLoading = ref(false)
 const creatingBackup = ref(false)
+const uploadingBackup = ref(false)
+const backupZipInputRef = ref<HTMLInputElement | null>(null)
+const configJsonInputRef = ref<HTMLInputElement | null>(null)
 const backups = ref<BackupSnapshotItem[]>([])
 const securityStatus = ref<SecurityStatusResult | null>(null)
 const sessions = ref<AuthSessionItem[]>([])
@@ -576,6 +577,36 @@ async function handleCreateBackup() {
     toast.error(extractErrorMessage(err, '创建备份失败'))
   } finally {
     creatingBackup.value = false
+  }
+}
+
+function triggerUploadBackupZip() {
+  if (!canWriteUser.value || uploadingBackup.value) return
+  backupZipInputRef.value?.click()
+}
+
+async function handleBackupZipSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!file) return
+  if (!file.name.toLowerCase().endsWith('.zip')) {
+    toast.error('仅支持上传 .zip 格式的备份快照文件')
+    return
+  }
+  if (file.size > 50 * 1024 * 1024) {
+    toast.error('备份快照超过 50 MB 大小限制')
+    return
+  }
+  uploadingBackup.value = true
+  try {
+    const res = await uploadBackupSnapshotZip(file)
+    toast.success('本地备份快照上传成功', { description: res.filename })
+    await loadBackupAndSecurity()
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '上传备份快照失败'))
+  } finally {
+    uploadingBackup.value = false
   }
 }
 
@@ -662,13 +693,49 @@ async function handleDeleteBackup(filename: string) {
   }
 }
 
-async function handleExportConfig() {
+async function handleExportConfig(downloadFile = false) {
   try {
     const cfg = await exportDeclarativeConfig()
-    configJsonText.value = JSON.stringify(cfg, null, 2)
-    toast.success('已导出声明式配置（敏感凭据已自动脱敏）')
+    const text = JSON.stringify(cfg, null, 2)
+    configJsonText.value = text
+    if (downloadFile) {
+      const blob = new Blob([text], { type: 'application/json;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')
+      a.href = url
+      a.download = `cloudautostrm-config-${stamp}.json`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      toast.success('已下载脱敏配置 .json 文件')
+    } else {
+      toast.success('已导出配置（敏感凭据已自动脱敏）')
+    }
   } catch (err) {
     toast.error(extractErrorMessage(err, '导出配置失败'))
+  }
+}
+
+function triggerSelectConfigJson() {
+  if (!canWriteUser.value) return
+  configJsonInputRef.value?.click()
+}
+
+async function handleConfigJsonSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!file) return
+  try {
+    const text = await file.text()
+    JSON.parse(text)
+    configJsonText.value = text
+    toast.info(`已载入 ${file.name}，正在预览配置差异...`)
+    await handleImportConfig(true)
+  } catch (err) {
+    toast.error(extractErrorMessage(err, '所选文件不是有效的 JSON 配置文件'))
   }
 }
 
@@ -812,14 +879,11 @@ onMounted(() => {
   applyRouteQueryFilters()
   void maybeAutoAckFromRoute()
   switchTab(activeTab.value, false)
-  window.addEventListener('keydown', handleDrawerKeydown)
 })
 
 onBeforeUnmount(() => {
   pageDisposed = true
   stopRunningPoll()
-  window.removeEventListener('keydown', handleDrawerKeydown)
-  document.body.style.overflow = ''
 })
 </script>
 
@@ -1169,22 +1233,13 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- F-140: 日志明细居中宽弹窗（纯前端 Teleport + 遮罩点击/ESC 关闭 + 独立滚动 + 上/下一条切换） -->
-        <Teleport to="body">
-          <Transition name="fade">
-            <div
-              v-if="detailDrawerOpen"
-              class="fixed inset-0 z-[82] flex items-end justify-center p-2 sm:items-center sm:p-5"
-              role="dialog"
-              aria-modal="true"
-              aria-label="运行日志明细"
-            >
-              <div
-                class="absolute inset-0 modal-backdrop transition-opacity"
-                @click="closeLogDrawer"
-              />
-              <aside
-                class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]"
-              >
+        <BaseModal
+      :open="Boolean(detailDrawerOpen)"
+      hide-header
+      width="max-w-3xl"
+      z-class="z-[82]"
+      @close="closeLogDrawer"
+    >
                 <!-- 弹窗顶栏 -->
                 <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
                   <div class="min-w-0">
@@ -1293,10 +1348,7 @@ onBeforeUnmount(() => {
                     </div>
                   </template>
                 </div>
-              </aside>
-            </div>
-          </Transition>
-        </Teleport>
+              </BaseModal>
       </div>
 
       <!-- ================= Tab 2: 调度管理（全局自动调度总闸 + 24h 日历） ================= -->
@@ -1323,8 +1375,8 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <div class="flex items-center gap-2">
-              <Button size="sm" variant="ghost" class="h-8 px-2.5 text-xs" :disabled="quotaLoading" @click="loadQuota">
-                <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': quotaLoading }" />
+              <Button size="sm" variant="ghost" class="h-8 px-2.5 text-xs" :disabled="schedulerRefreshing" @click="refreshSchedulerTab">
+                <RefreshCw class="mr-1 h-3.5 w-3.5" :class="{ 'animate-spin': schedulerRefreshing }" />
                 刷新
               </Button>
               <Button v-if="canWriteTask" size="sm" :variant="quotaStatus.config.scheduler_paused ? 'default' : 'outline'" @click="handleTogglePause">
@@ -1344,7 +1396,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <SchedulerCalendarSection />
+        <SchedulerCalendarSection ref="schedulerCalendarRef" hide-refresh />
       </div>
 
       <!-- ================= Tab 3: 自检与探针 ================= -->
@@ -1432,6 +1484,7 @@ onBeforeUnmount(() => {
       <!-- ================= Tab 6: 备份与安全 ================= -->
       <div v-if="activeTab === 'backup'" class="space-y-6">
         <CredentialsHealthCard :can-write="canWriteUser" />
+        <BackupScheduleCard :can-write-task="canWriteTask" :can-write-user="canWriteUser" />
         <SettingCard title="一键备份与恢复" description="打包 SQLite 在线快照、加密密钥文件与系统配置，并附带完整性校验清单" :icon="Archive">
           <div class="flex flex-wrap items-center gap-2.5">
             <Input v-model="backupTag" placeholder="可选标签（如 before-upgrade）" class="h-9 w-56 text-xs" />
@@ -1439,6 +1492,24 @@ onBeforeUnmount(() => {
               <Archive class="mr-1 h-3.5 w-3.5" />
               {{ creatingBackup ? '打包中...' : '立即创建快照' }}
             </Button>
+            <Button
+              v-if="canWriteUser"
+              size="sm"
+              variant="outline"
+              :disabled="uploadingBackup"
+              @click="triggerUploadBackupZip"
+            >
+              <Loader2 v-if="uploadingBackup" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              <Upload v-else class="mr-1 h-3.5 w-3.5" />
+              {{ uploadingBackup ? '上传校验中...' : '上传本地 .zip 快照' }}
+            </Button>
+            <input
+              ref="backupZipInputRef"
+              type="file"
+              accept=".zip,application/zip"
+              class="hidden"
+              @change="handleBackupZipSelected"
+            />
             <Button size="sm" variant="outline" :disabled="backupLoading" @click="loadBackupAndSecurity">刷新列表</Button>
           </div>
 
@@ -1528,20 +1599,33 @@ onBeforeUnmount(() => {
           </div>
         </SettingCard>
 
-        <SettingCard title="配置导出与导入" description="脱敏导出或导入系统、302 播放与调度配置，支持先预览差异再应用，避免误覆盖" :icon="FileCode2">
+        <SettingCard title="配置导出与导入" description="脱敏导出或导入系统、302 播放与调度配置，支持直接下载/上传 .json 文件并先预览差异再应用，避免误覆盖" :icon="FileCode2">
           <div class="flex flex-wrap gap-2">
-            <Button size="sm" variant="outline" @click="handleExportConfig">
-              <Download class="mr-1 h-3.5 w-3.5" /> 导出当前配置 JSON
+            <Button size="sm" variant="outline" @click="handleExportConfig(false)">
+              <FileCode2 class="mr-1 h-3.5 w-3.5" /> 读取到文本框
             </Button>
+            <Button size="sm" variant="outline" @click="handleExportConfig(true)">
+              <Download class="mr-1 h-3.5 w-3.5" /> 下载 .json 文件
+            </Button>
+            <Button v-if="canWriteUser" size="sm" variant="outline" @click="triggerSelectConfigJson">
+              <Upload class="mr-1 h-3.5 w-3.5" /> 选择 .json 文件导入
+            </Button>
+            <input
+              ref="configJsonInputRef"
+              type="file"
+              accept=".json,application/json"
+              class="hidden"
+              @change="handleConfigJsonSelected"
+            />
             <Button v-if="canWriteUser" size="sm" variant="outline" @click="handleImportConfig(true)">
-              <Upload class="mr-1 h-3.5 w-3.5" /> 预览差异（不修改）
+              预览差异（不修改）
             </Button>
             <Button v-if="canWriteUser" size="sm" @click="handleImportConfig(false)">应用导入配置</Button>
           </div>
           <textarea
             v-model="configJsonText"
             rows="7"
-            placeholder="点击「导出当前配置 JSON」或粘贴配置文件 JSON..."
+            placeholder="点击上方「读取到文本框」/「选择 .json 文件导入」，或直接粘贴配置 JSON..."
             class="w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--background))] p-3 font-mono text-xs"
           />
           <pre v-if="configDiffPreview" class="max-h-48 overflow-auto rounded-xl bg-[hsl(var(--muted)/0.45)] p-3 font-mono text-[11px]">{{

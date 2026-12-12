@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 
-from fastapi import APIRouter, Body, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_scoped,
+    require_permissions,
+    require_permissions_scoped,
+)
 from app.core.errors import bad_request, forbidden, not_found
 from app.core.net_safety import get_client_ip
 from app.core.permissions import AUDIT_READ, TASK_READ, TASK_WRITE, USER_WRITE
-from app.db.session import get_db
-from app.services import audit, backup_scheduler
+from app.db.session import get_db, session_scope
+from app.services import audit, backup_scheduler, backup_upload
 from app.services import backup_restore as service
 
 router = APIRouter()
@@ -65,6 +72,88 @@ def create_backup(
         success=True,
     )
     db.commit()
+    return res
+
+
+def _write_backup_upload_audit(
+    request: Request,
+    *,
+    actor_user_id: int,
+    filename: str,
+    size_bytes: int,
+    file_count: int,
+) -> None:
+    """短会话写入 backup.upload 审计日志（兼容测试 dependency_overrides[get_db]，严禁长 I/O 占池）。"""
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None) or {}
+    override_get_db = overrides.get(get_db)
+    if callable(override_get_db):
+        gen = override_get_db()
+        db = next(gen)
+        try:
+            audit.write_audit_log(
+                db,
+                actor_user_id=actor_user_id,
+                action="backup.upload",
+                target_type="backup",
+                target_id=filename,
+                ip=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                success=True,
+                detail=f"size={size_bytes} files={file_count}",
+            )
+            db.commit()
+        finally:
+            next(gen, None)
+        return
+    with session_scope(auto_commit=True) as adb:
+        audit.write_audit_log(
+            adb,
+            actor_user_id=actor_user_id,
+            action="backup.upload",
+            target_type="backup",
+            target_id=filename,
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            success=True,
+            detail=f"size={size_bytes} files={file_count}",
+        )
+
+
+@router.post("/upload", dependencies=[Depends(require_permissions_scoped(USER_WRITE))])
+async def upload_backup_zip(
+    request: Request,
+    file: UploadFile = File(...),
+    current: CurrentUser = Depends(get_current_user_scoped),
+):
+    """受权上传本地 .zip 备份快照至受管备份目录（长 I/O 零 get_db、线程池校验落盘、流式解压上限、manifest.json 与结构强检）。"""
+    max_bytes = backup_upload.MAX_BACKUP_UPLOAD_BYTES
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise bad_request("BACKUP_UPLOAD_TOO_LARGE", f"备份文件超过上限（最大 {max_bytes // (1024 * 1024)} MB）")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    try:
+        res = await asyncio.to_thread(
+            backup_upload.save_uploaded_backup_zip,
+            original_filename=file.filename or "",
+            content=raw,
+        )
+    except ValueError as exc:
+        raise bad_request("BACKUP_UPLOAD_INVALID", str(exc)) from exc
+    await asyncio.to_thread(
+        _write_backup_upload_audit,
+        request,
+        actor_user_id=current.user.id,
+        filename=res["filename"],
+        size_bytes=int(res["size_bytes"]),
+        file_count=len(res.get("files") or []),
+    )
     return res
 
 

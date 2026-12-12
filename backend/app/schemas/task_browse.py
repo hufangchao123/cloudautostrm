@@ -11,6 +11,7 @@ class SharePreviewIn(BaseModel):
     pwd: str | None = Field(default=None, max_length=64)
     account_name: str | None = Field(default=None, max_length=128)
     pdir_fid: str | None = None
+    dir_path: str | None = Field(default=None, max_length=1024)
     max_items: int = Field(default=200, ge=1, le=2000)
     taskname: str | None = Field(default=None, max_length=255)
     pattern: str | None = Field(default=None, max_length=255)

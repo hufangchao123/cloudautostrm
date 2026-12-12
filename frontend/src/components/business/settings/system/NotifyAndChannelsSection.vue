@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Bell,
@@ -435,22 +436,10 @@ async function sendTestForEvent(key: string) {
   }
 }
 
-function onEditorKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && editorState.visible) {
-    e.preventDefault()
-    closeTemplateEditor()
-  }
-}
-
 onMounted(() => {
   if (canReadNotify.value) {
     void loadTemplates()
   }
-  window.addEventListener('keydown', onEditorKeydown)
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onEditorKeydown)
 })
 </script>
 
@@ -708,16 +697,13 @@ onBeforeUnmount(() => {
     </SettingsSubRail>
 
     <!-- MP v2 风格：通知模板弹窗编辑器（点击变量药丸插入 + 实时渲染预览 + 发送测试） -->
-    <Teleport to="body">
-      <Transition name="fade">
-        <div
-          v-if="editorState.visible"
-          role="dialog"
-          aria-modal="true"
-          class="fixed inset-0 z-[88] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-          @click.self="closeTemplateEditor"
-        >
-          <div class="modal-surface flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(editorState.visible)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-[88]"
+      @close="closeTemplateEditor"
+    >
           <!-- Header -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-3.5 py-3 sm:px-5 sm:py-3.5">
             <div class="flex min-w-0 items-center gap-2.5">
@@ -834,10 +820,7 @@ onBeforeUnmount(() => {
               </Button>
             </div>
           </div>
-        </div>
-      </div>
-      </Transition>
-    </Teleport>
+        </BaseModal>
   </div>
 </template>
 

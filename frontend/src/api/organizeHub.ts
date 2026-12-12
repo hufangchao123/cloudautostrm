@@ -11,6 +11,7 @@ import type {
   OrganizeBatchItem,
   OrganizeBatchRollbackResult,
   OrganizeRecordsResponse,
+  OrganizeWorkItemsResponse,
   StorageBrowseResponse,
   StorageSearchResponse,
   StorageSourceItem,
@@ -39,8 +40,23 @@ export async function fetchOrganizeRecords(
   return data
 }
 
-export async function previewRecordDelete(payload: { record_ids: string[]; mode: ThoroughDeleteMode }) {
-  const { data } = await http.post<ThoroughDeletePreviewResult>('/organize-hub/records/delete-preview', payload, SILENT)
+export async function fetchOrganizeWorkItems(workKey: string, limit = 500, signal?: AbortSignal) {
+  const { data } = await http.get<OrganizeWorkItemsResponse>('/organize-hub/records/work-items', {
+    ...SILENT,
+    params: { work_key: workKey, limit },
+    signal,
+  })
+  return data
+}
+
+export async function previewRecordDelete(
+  payload: { record_ids: string[]; mode: ThoroughDeleteMode },
+  signal?: AbortSignal,
+) {
+  const { data } = await http.post<ThoroughDeletePreviewResult>('/organize-hub/records/delete-preview', payload, {
+    ...SILENT,
+    signal,
+  })
   return data
 }
 
@@ -48,6 +64,7 @@ export async function executeRecordDelete(payload: {
   record_ids: string[]
   mode: ThoroughDeleteMode
   pause_related_tasks: boolean
+  allow_permanent_delete?: boolean
 }) {
   const { data } = await http.post<ThoroughDeleteExecuteResult>('/organize-hub/records/delete', payload, SILENT)
   return data
@@ -144,17 +161,21 @@ export async function browseStorageDir(
   return data
 }
 
-export async function searchStorageFiles(params: {
-  source_key: string
-  path?: string
-  q: string
-  case_sensitive?: boolean
-  cloud_live?: boolean
-}) {
+export async function searchStorageFiles(
+  params: {
+    source_key: string
+    path?: string
+    q: string
+    case_sensitive?: boolean
+    cloud_live?: boolean
+  },
+  signal?: AbortSignal,
+) {
   const { data } = await http.get<StorageSearchResponse>('/organize-hub/files/search', {
     params,
     ...SILENT,
     timeout: params.cloud_live ? 45000 : 20000,
+    signal,
   })
   return data
 }
@@ -174,12 +195,18 @@ export async function evictGhostCache(payload: { source_key: string; path: strin
   return data
 }
 
-export async function previewStorageDelete(payload: {
-  source_key: string
-  items: Array<{ path: string; name?: string; fid?: string; is_dir?: boolean }>
-  mode: ThoroughDeleteMode
-}) {
-  const { data } = await http.post<ThoroughDeletePreviewResult>('/organize-hub/files/delete-preview', payload, SILENT)
+export async function previewStorageDelete(
+  payload: {
+    source_key: string
+    items: Array<{ path: string; name?: string; fid?: string; is_dir?: boolean }>
+    mode: ThoroughDeleteMode
+  },
+  signal?: AbortSignal,
+) {
+  const { data } = await http.post<ThoroughDeletePreviewResult>('/organize-hub/files/delete-preview', payload, {
+    ...SILENT,
+    signal,
+  })
   return data
 }
 
@@ -188,6 +215,7 @@ export async function executeStorageDelete(payload: {
   items: Array<{ path: string; name?: string; fid?: string; is_dir?: boolean }>
   mode: ThoroughDeleteMode
   pause_related_tasks: boolean
+  allow_permanent_delete?: boolean
 }) {
   const { data } = await http.post<ThoroughDeleteExecuteResult>('/organize-hub/files/delete', payload, SILENT)
   return data

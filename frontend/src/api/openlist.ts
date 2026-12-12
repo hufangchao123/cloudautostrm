@@ -1,5 +1,9 @@
 import { http } from '@/api/http'
-import type { OpenListConfig } from '@/types/openlist'
+import type {
+  OpenListConfig,
+  OpenListEscapeHatchTestIn,
+  OpenListEscapeHatchTestOut,
+} from '@/types/openlist'
 import type { PathBrowseResponse } from '@/types/pathBrowse'
 
 export async function fetchOpenListConfig() {
@@ -7,12 +11,21 @@ export async function fetchOpenListConfig() {
   return data
 }
 
-export async function patchOpenListConfig(payload: { url?: string | null; token?: string | null }) {
+export async function patchOpenListConfig(payload: {
+  url?: string | null
+  token?: string | null
+  fallback_mappings?: Record<string, string>
+}) {
   const { data } = await http.patch<OpenListConfig>('/openlist/config', payload)
   return data
 }
 
 export async function browseOpenList(payload: { path: string; refresh?: boolean; max_items?: number }) {
   const { data } = await http.post<PathBrowseResponse>('/openlist/browse', payload)
+  return data
+}
+
+export async function testOpenListEscapeHatch(payload: OpenListEscapeHatchTestIn) {
+  const { data } = await http.post<OpenListEscapeHatchTestOut>('/openlist/test-escape-hatch', payload)
   return data
 }

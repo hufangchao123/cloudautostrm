@@ -1,9 +1,4 @@
 import { http } from '@/api/http'
-import type { components, paths } from '@/types/api.gen'
-
-// T12: OpenAPI 生成类型锚定（tasks 核心路由与 Schema）
-export type OpenApiTaskOut = components['schemas']['TaskOut']
-export type OpenApiTasksListResponse = paths['/api/tasks']['get']['responses'][200]['content']['application/json']
 import type {
   DriveBrowseResponse,
   FlushPendingQualityWaitResponse,
@@ -133,6 +128,7 @@ export async function previewShare(payload: {
   pwd?: string | null
   account_name?: string | null
   pdir_fid?: string | null
+  dir_path?: string | null
   max_items?: number
   taskname?: string
   pattern?: string | null

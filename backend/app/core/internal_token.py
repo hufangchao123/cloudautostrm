@@ -15,6 +15,7 @@ import os
 from fastapi import Request
 
 from app.core.errors import forbidden
+from app.core.net_safety import is_verified_local_uds_scope
 
 CORE_INTERNAL_TOKEN_HEADER = "X-Core-Internal-Token"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
@@ -35,12 +36,16 @@ def build_internal_auth_headers(extra: dict[str, str] | None = None) -> dict[str
 
 
 def verify_internal_loopback_request(request: Request) -> None:
-    """校验内部协同请求来自本机回环且携带有效 X-Core-Internal-Token（当 CORE_INTERNAL_TOKEN 已配置时）。"""
+    """校验内部协同请求来自本机回环或本机 UDS，并校验 X-Core-Internal-Token（UDS 分支强制非空 Token Fail-Closed）。"""
     host = str(getattr(getattr(request, "client", None), "host", "") or "").strip().lower()
-    if host not in _LOOPBACK_HOSTS:
+    is_loopback = host in _LOOPBACK_HOSTS
+    is_uds = (not is_loopback) and is_verified_local_uds_scope(getattr(request, "scope", None))
+    if not is_loopback and not is_uds:
         raise forbidden("AUTH_FORBIDDEN", "仅允许本机回环调用")
 
     expected = get_core_internal_token()
+    if is_uds and not expected:
+        raise forbidden("AUTH_FORBIDDEN", "UDS 内部协同缺少有效令牌")
     if expected:
         raw_headers = getattr(request, "headers", None)
         provided = ""

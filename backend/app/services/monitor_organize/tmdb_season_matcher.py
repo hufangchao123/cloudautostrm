@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from difflib import SequenceMatcher
 import logging
 import os
@@ -459,9 +459,15 @@ def match_file_to_tmdb_episode(
 
     if sig.air_date is not None:
         max_win = max(int(date_tolerance_days or 0), 3)
-        for ep in index.all_episodes:
-            if ep.air_date is not None and abs((ep.air_date - sig.air_date).days) <= max_win:
-                _add_cand(ep)
+        if index.by_date:
+            for delta in range(-max_win, max_win + 1):
+                target_dt = sig.air_date + timedelta(days=delta)
+                for ep in index.by_date.get(target_dt, ()):
+                    _add_cand(ep)
+        else:
+            for ep in index.all_episodes:
+                if ep.air_date is not None and abs((ep.air_date - sig.air_date).days) <= max_win:
+                    _add_cand(ep)
 
     if not candidates and sig.clean_title:
         # 无日期候选时，按标题相似度在全部 Episode 中召回 Top 20

@@ -18,6 +18,7 @@ cachetools==5.5.2
 rsa==4.9.1
 APScheduler==3.10.4
 guessit==3.8.0
+anitopy==2.1.1
 emoji==2.12.1
 pywebpush==2.0.3
 telethon==1.38.1

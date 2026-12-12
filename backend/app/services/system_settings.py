@@ -5,6 +5,7 @@ import logging
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.system_config import SystemConfig
@@ -29,13 +30,22 @@ def _load_json(payload: str | None) -> dict[str, Any]:
 
 
 def get_or_create_system_config(db: Session, *, config_key: str) -> SystemConfig:
-    item = db.execute(select(SystemConfig).where(SystemConfig.config_key == str(config_key)).limit(1)).scalars().first()
+    key = str(config_key)
+    item = db.execute(select(SystemConfig).where(SystemConfig.config_key == key).limit(1)).scalars().first()
     if item is not None:
         return item
-    item = SystemConfig(config_key=str(config_key), config_json=json.dumps({}, ensure_ascii=False))
-    db.add(item)
-    db.flush()
-    return item
+    item = SystemConfig(config_key=key, config_json=json.dumps({}, ensure_ascii=False))
+    try:
+        with db.begin_nested():
+            db.add(item)
+            db.flush()
+        return item
+    except IntegrityError as exc:
+        logger.debug("concurrent insert for system_config key=%s, re-selecting: %s", key, exc)
+        existing = db.execute(select(SystemConfig).where(SystemConfig.config_key == key).limit(1)).scalars().first()
+        if existing is not None:
+            return existing
+        raise
 
 
 def load_save_rule_config(item: SystemConfig) -> dict[str, object]:

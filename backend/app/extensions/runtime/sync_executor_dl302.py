@@ -27,7 +27,6 @@ from app.extensions.runtime.sync_plugin_registry import SyncPluginRegistry
 from app.models.sync_execution import SyncExecution
 from app.models.sync_execution_file import SyncExecutionFile
 from app.models.sync_task import SyncTask
-from app.thirdparty.dl302_grpc_client import is_grpc_error, is_transient_grpc_error
 from app.models.sync_task_lock import SyncTaskLock
 from app.services.account_write_coordinator import (
     acquire_account_write,
@@ -36,20 +35,16 @@ from app.services.account_write_coordinator import (
 )
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 from app.services.notifications.sync_notify import send_sync_execution_notification
+from app.services.media_parser.types import VIDEO_EXTS as _VIDEO_EXTS_SYNC
 from app.services.sync_tasks import (
     get_netdisk_sync_base_path,
     is_path_within_base,
     local_sync_root,
     validate_netdisk_sync_account,
 )
-from app.thirdparty.dl302_grpc_client import cancel_copy_task, get_copy_task, list_copy_task_items, submit_copy_task
 
 logger = logging.getLogger(__name__)
 _NATIVE_SYNC_DST_DRIVES = ("cloud189", "115", "cloud139")
-_VIDEO_EXTS_SYNC = frozenset({
-    ".mp4", ".mkv", ".avi", ".mov", ".ts", ".flv", ".wmv", ".webm",
-    ".m4v", ".m2ts", ".rmvb", ".mpg", ".mpeg", ".vob", ".3gp",
-})
 
 
 def _normalize_fake_ext(raw: str | None) -> str:
@@ -127,49 +122,14 @@ class Dl302Strategy:
     only_paths: tuple[str, ...] = ()
 
 
-class SyncCancelled(Exception):
-    def __init__(self, message: str = "cancelled"):
-        super().__init__(message)
-        self.message = message
-
-
-class _CancelChecker:
-    def __init__(self, sync_execution_id: int):
-        self.sync_execution_id = int(sync_execution_id)
-        self._cancelled = False
-        self._message: str | None = None
-        self._last_check_ts = 0.0
-
-    @property
-    def message(self) -> str | None:
-        return self._message
-
-    def is_cancelled(self) -> bool:
-        if self._cancelled:
-            return True
-        now_ts = time.time()
-        if now_ts - self._last_check_ts < 0.8:
-            return False
-        self._last_check_ts = now_ts
-        with SessionLocal() as rdb:
-            row = (
-                rdb.execute(
-                    select(SyncExecution.cancel_requested_at, SyncExecution.cancel_message).where(SyncExecution.id == self.sync_execution_id)
-                )
-                .first()
-            )
-        if not row:
-            return False
-        cancel_requested_at, cancel_message = row
-        if cancel_requested_at is None:
-            return False
-        self._cancelled = True
-        self._message = str(cancel_message).strip() if cancel_message else None
-        return True
-
-    def raise_if_cancelled(self) -> None:
-        if self.is_cancelled():
-            raise SyncCancelled(self._message or "cancelled")
+from app.services.transfer_pipeline_common import (
+    SyncCancelChecker as _CancelChecker,
+    SyncCancelled,
+    lock_retry_sleep_seconds,
+    read_with_short_session,
+    write_sync_logs_v2_safe,
+    write_with_short_session,
+)
 
 
 class Dl302SyncExecutor:
@@ -183,38 +143,24 @@ class Dl302SyncExecutor:
 
     @staticmethod
     def _read_with_session(loader):
-        with SessionLocal() as db:
-            return loader(db)
+        return read_with_short_session(loader)
 
     @classmethod
     def _lock_retry_sleep_seconds(cls, attempt: int) -> float:
-        sleep_s = float(cls._sqlite_write_backoff_seconds or 0.0) * (2 ** max(0, int(attempt) - 1))
-        max_sleep_s = float(cls._sqlite_write_max_backoff_seconds or 0.0)
-        if max_sleep_s > 0:
-            sleep_s = min(sleep_s, max_sleep_s)
-        return max(0.0, sleep_s)
+        return lock_retry_sleep_seconds(
+            attempt,
+            base_backoff_s=float(cls._sqlite_write_backoff_seconds or 0.0),
+            max_backoff_s=float(cls._sqlite_write_max_backoff_seconds or 0.0),
+        )
 
     @classmethod
     def _write_with_session(cls, writer):
-        attempts = max(1, int(cls._sqlite_write_attempts or 1))
-        last_exc: Exception | None = None
-        for attempt in range(1, attempts + 1):
-            with SessionLocal() as db:
-                try:
-                    result = writer(db)
-                    db.commit()
-                    return result
-                except Exception as exc:
-                    db.rollback()
-                    if attempt >= attempts or not is_lock_error(exc):
-                        raise
-                    last_exc = exc
-            sleep_s = cls._lock_retry_sleep_seconds(attempt)
-            if sleep_s > 0:
-                time.sleep(sleep_s)
-        if last_exc is not None:
-            raise last_exc
-        raise OperationalError("sqlite write retry exhausted", None, None)
+        return write_with_short_session(
+            writer,
+            attempts=int(cls._sqlite_write_attempts or 1),
+            base_backoff_s=float(cls._sqlite_write_backoff_seconds or 0.0),
+            max_backoff_s=float(cls._sqlite_write_max_backoff_seconds or 0.0),
+        )
 
     def run_sync_task(
         self,
@@ -314,15 +260,8 @@ class Dl302SyncExecutor:
         log.max_lines = max(0, int(getattr(settings, "sync_run_log_db_max_lines", 2000) or 0))
         log.head_keep = max(0, int(getattr(settings, "sync_run_log_db_head_lines", 200) or 0))
         cancel_checker = _CancelChecker(int(execution.id))
-        dl302_task_id = ""
-        cancel_sent = False
-        last_status = ""
-        last_task_message = ""
-        last_task_message_ts = 0.0
-        item_event_cache: dict[str, tuple[str, str, int, int, str]] = {}
         last_stats: dict[str, Any] = dict(initial_stats)
         cached_items: list[Any] = []
-        last_items_fetch_ts = 0.0
         last_persisted_log_version = -1
 
         def _run_log_if_changed() -> str | None:
@@ -331,18 +270,6 @@ class Dl302SyncExecutor:
                 return None
             last_persisted_log_version = int(log.version)
             return log.render()
-
-        def _final_items_for_refresh() -> list[Any]:
-            # 停止/异常时 cached_items 可能是节流下的旧快照，优先拉一次最新状态
-            if dl302_task_id:
-                try:
-                    resp = list_copy_task_items(task_id=dl302_task_id)
-                    fetched = list(getattr(resp, "items", []) or [])
-                    if fetched:
-                        return fetched
-                except Exception as fetch_exc:
-                    logger.debug("fetch final copy task items skipped task_id=%s err=%s", dl302_task_id, fetch_exc)
-            return list(cached_items)
 
         def persist_execution_state(*, stats_payload: dict[str, Any] | None = None, message: str | None = None) -> None:
             nonlocal last_stats
@@ -454,200 +381,23 @@ class Dl302SyncExecutor:
                     ),
                 )
 
-            log.set_stage("submit")
-            log.section("提交 dl302 复制任务")
-            log.line(f"源端: type={source.type} drive={source.drive_type} account={source.account_name or '-'} path={source.path}")
-            log.line(f"目标端: type={target.type} drive={target.drive_type} account={target.account_name or '-'} path={target.path}")
-            persist_execution_state(stats_payload=initial_stats)
-            submit_resp = submit_copy_task(
-                src_drive_type=source.drive_type,
-                src_account=source.account_name,
-                src_path=source.path,
-                dst_drive_type=target.drive_type,
-                dst_account=target.account_name,
-                dst_path=target.path,
-                conflict_policy=conflict_policy,
-                concurrency=int(getattr(strategy, "concurrency", 4) or 4),
-                auto_wash=bool(getattr(strategy, "auto_wash", True)),
+            raise ApiError(
+                code="SYNC_BACKEND_UNAVAILABLE",
+                http_status=400,
+                message=(
+                    f"当前纯 Python 同步引擎仅支持网盘间原生跨盘同步（source={source.type}, target={target.type}），"
+                    "旧版内置 Go dl302 已移除"
+                ),
             )
-            dl302_task_id = str(getattr(submit_resp, "task_id", "") or "").strip()
-            if not dl302_task_id:
-                raise RuntimeError("dl302 copy task id 为空")
-            log.line(f"dl302_task_id={dl302_task_id}")
-            persisted_stats = dict(initial_stats)
-            persisted_stats["dl302_task_id"] = dl302_task_id
-            persist_execution_state(stats_payload=persisted_stats, message=dl302_task_id)
-            self._emit_progress(log, persisted_stats)
-            last_stats = dict(persisted_stats)
-
-            task_resp = None
-            items = list(cached_items)
-            task_status = "pending"
-            while True:
-                cancel_checker.raise_if_cancelled()
-                try:
-                    task_resp = get_copy_task(task_id=dl302_task_id)
-                    task_status = str(getattr(task_resp, "status", "") or "").strip() or "pending"
-                    fetched_items = False
-                    items = cached_items
-                    if self._should_fetch_copy_task_items(
-                        task_resp,
-                        task_status=task_status,
-                        has_cached_items=bool(cached_items),
-                        last_fetch_ts=last_items_fetch_ts,
-                    ):
-                        items_resp = list_copy_task_items(task_id=dl302_task_id)
-                        items = list(getattr(items_resp, "items", []) or [])
-                        cached_items = items
-                        last_items_fetch_ts = time.monotonic()
-                        fetched_items = True
-                except Exception as exc:
-                    if self._is_transient_rpc_error(exc):
-                        log.line(f"dl302 轮询超时，稍后重试: {self._rpc_error_text(exc)}")
-                        self._persist_progress(execution_id=int(execution.id), log=log, stats=last_stats, run_log=_run_log_if_changed())
-                        time.sleep(1.5)
-                        continue
-                    raise
-
-                stats = self._build_stats(task_resp, items, dl302_task_id=dl302_task_id, prev_stats=last_stats)
-                task_message = str(getattr(task_resp, "message", "") or "").strip()
-                recent_events = last_stats.get("recent_events")
-                if isinstance(recent_events, list):
-                    stats["recent_events"] = list(recent_events)
-                if fetched_items:
-                    self._sync_file_rows(int(execution.id), items, active_only=task_status in {"pending", "running"})
-
-                if task_status != last_status:
-                    log.set_stage(self._map_stage(task_status))
-                    log.line(
-                        f"dl302 状态: {task_status} "
-                        f"items={int(stats.get('done_files', 0) or 0)}/{int(stats.get('total_files', 0) or 0)} "
-                        f"bytes={int(stats.get('done_bytes', 0) or 0)}/{int(stats.get('total_bytes', 0) or 0)}"
-                    )
-                    last_status = task_status
-
-                if task_message and task_message != "ok" and task_message != last_task_message:
-                    now_ts = time.monotonic()
-                    if not last_task_message or (now_ts - float(last_task_message_ts)) >= 5.0:
-                        log.line(f"dl302 进度: {task_message}")
-                        last_task_message = task_message
-                        last_task_message_ts = now_ts
-
-                if fetched_items:
-                    for item in items:
-                        path = self._item_path(item)
-                        status = str(getattr(item, "status", "") or "").strip() or "pending"
-                        signature = self._item_event_signature(item)
-                        prev = item_event_cache.get(path)
-                        if prev == signature:
-                            continue
-                        item_event_cache[path] = signature
-                        mapped_status = self._map_item_status(status)
-                        msg = self._item_event_message(item)
-                        if status in {"running", "done", "failed", "skipped", "cancelled"}:
-                            if status in {"failed", "cancelled"}:
-                                suffix = f" msg={msg}" if msg else ""
-                                log.line(f"文件状态: {status} path={path}{suffix}")
-                            event = self._build_progress_event(item, path=path, status=mapped_status, message=msg or None)
-                            self._push_recent_event(stats, event)
-                            self._emit_progress(log, stats, event=event)
-
-                if cancel_checker.is_cancelled() and not cancel_sent:
-                    try:
-                        cancel_copy_task(task_id=dl302_task_id)
-                        cancel_sent = True
-                        log.line("已向 dl302 发送取消请求")
-                    except Exception as exc:
-                        log.line(f"dl302 取消请求失败: {str(exc).strip() or type(exc).__name__}")
-
-                self._persist_progress(execution_id=int(execution.id), log=log, stats=stats, run_log=_run_log_if_changed())
-                self._emit_progress(log, stats)
-                last_stats = dict(stats)
-
-                if task_status in {"done", "failed", "cancelled"}:
-                    break
-
-                time.sleep(1.0)
-
-            final_resp = task_resp
-            final_items = list(items or [])
-            final_stats = self._build_stats(final_resp, final_items, dl302_task_id=dl302_task_id, prev_stats=last_stats)
-            recent_events = last_stats.get("recent_events")
-            if isinstance(recent_events, list):
-                final_stats["recent_events"] = list(recent_events)
-            self._sync_file_rows(int(execution.id), final_items, active_only=False)
-
-            final_status = str(getattr(final_resp, "status", "") or "").strip() or "failed"
-            if final_status == "done":
-                log.set_stage("done")
-                log.section("同步完成")
-                log.line(
-                    f"完成: items={int(getattr(final_resp, 'done_items', 0) or 0)}/{int(getattr(final_resp, 'total_items', 0) or 0)} "
-                    f"bytes={int(getattr(final_resp, 'done_bytes', 0) or 0)}/{int(getattr(final_resp, 'total_bytes', 0) or 0)}"
-                )
-                execution.status = "success"
-                execution.message = "success"
-                try:
-                    self._run_sync_plugins(
-                        task=task,
-                        source=source,
-                        target=target,
-                        strategy=strategy,
-                        execution_id=int(execution.id),
-                        stats=final_stats,
-                        log=log,
-                    )
-                finally:
-                    log.set_stage("done")
-            elif final_status == "cancelled":
-                self._mark_inflight_rows_aborted(int(execution.id))
-                log.set_stage("aborted")
-                log.section("已停止")
-                log.line(str(getattr(final_resp, "message", "") or "cancelled"))
-                execution.status = "aborted"
-                execution.message = str(getattr(final_resp, "message", "") or "cancelled")
-            else:
-                last_error = str(getattr(final_resp, "last_error", "") or getattr(final_resp, "message", "") or "failed").strip() or "failed"
-                log.set_stage("error")
-                log.section("异常")
-                log.line(last_error)
-                execution.status = "failed"
-                execution.message = last_error
-
-            # 无论 done/cancelled/failed，只要有成功复制的文件就刷新对应目录的 lsdir 缓存
-            try:
-                self._trigger_post_sync_lsdir_refresh(target=target, items=final_items, log=log)
-            except Exception as exc:
-                log.line(f"WARN: ls_dir 缓存刷新触发失败 err={str(exc).strip() or type(exc).__name__}")
-
-            execution.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            execution.stage = log.stage
-            final_stats["active_files"] = {}
-            final_stats["log_version"] = int(log.version)
-            execution.stats_json = json.dumps(final_stats, ensure_ascii=False)
-            execution.run_log = log.render()
-            execution.heartbeat_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            self._write_with_session(lambda db: db.merge(execution))
-            self._write_sync_logs_v2_safe(int(execution.id), execution.run_log)
-            _release_lock()
-            if execution.status != "aborted":
-                with SessionLocal() as ndb:
-                    send_sync_execution_notification(ndb, ndb.get(SyncTask, task_id), ndb.get(SyncExecution, int(execution.id)))
-            return execution
         except SyncCancelled as exc:
             message = str(getattr(exc, "message", None) or str(exc) or "cancelled").strip() or "cancelled"
-            if dl302_task_id and not cancel_sent:
-                try:
-                    cancel_copy_task(task_id=dl302_task_id)
-                except Exception as cancel_exc:
-                    logger.debug("cancel dl302 copy task skipped task_id=%s err=%s", dl302_task_id, cancel_exc)
             self._mark_inflight_rows_aborted(int(execution.id))
             log.set_stage("aborted")
             log.section("已停止")
             log.line(message)
             # 已复制成功的文件仍需刷新目录缓存（尽力而为）
             try:
-                aborted_items = _final_items_for_refresh()
+                aborted_items = list(cached_items)
                 self._sync_file_rows(int(execution.id), aborted_items, active_only=False)
                 self._mark_inflight_rows_aborted(int(execution.id))
                 self._trigger_post_sync_lsdir_refresh(target=target, items=aborted_items, log=log)
@@ -669,20 +419,13 @@ class Dl302SyncExecutor:
             _release_lock()
             return execution
         except Exception as exc:
-            # D-38: 若底层仍触及已移除的 Go dl302 stub（RuntimeError），统一翻译为业务码 SYNC_BACKEND_UNAVAILABLE (400)
-            if isinstance(exc, RuntimeError) and ("dl302" in str(exc) or "v2.33" in str(exc)):
-                exc = ApiError(
-                    code="SYNC_BACKEND_UNAVAILABLE",
-                    http_status=400,
-                    message=f"同步后端不可用：{exc}（纯 Python 原生跨盘同步当前支持目标：天翼云盘 cloud189、115 网盘）",
-                )
             message = str(getattr(exc, "message", None) or str(exc) or type(exc).__name__).strip()
             log.set_stage("error")
             log.section("异常")
             log.line(message)
             # 已复制成功的文件仍需刷新目录缓存并收敛残留 pending/syncing 行（尽力而为）
             try:
-                err_items = _final_items_for_refresh()
+                err_items = list(cached_items)
                 self._sync_file_rows(int(execution.id), err_items, active_only=False)
                 self._mark_inflight_rows_failed(int(execution.id), message)
                 self._trigger_post_sync_lsdir_refresh(target=target, items=err_items, log=log)
@@ -1244,14 +987,7 @@ class Dl302SyncExecutor:
 
     @staticmethod
     def _write_sync_logs_v2_safe(sync_execution_id: int, run_log: str | None) -> None:
-        try:
-            from app.services.execution_logs_v2 import persist_sync_execution_logs_v2
-
-            with SessionLocal() as w:
-                persist_sync_execution_logs_v2(w, sync_execution_id=sync_execution_id, run_log=run_log)
-                w.commit()
-        except Exception as exc:
-            logger.debug("dl302 同步日志拆表 v2 写入跳过 sync_execution_id=%s err=%s", sync_execution_id, exc)
+        write_sync_logs_v2_safe(sync_execution_id, run_log)
 
     def _build_endpoint(self, task: SyncTask, *, side: str) -> Dl302Endpoint:
         if side == "source":
@@ -1427,128 +1163,6 @@ class Dl302SyncExecutor:
             logger.debug("跨盘同步后投递 CAS 自动化防抖队列失败 account_id=%s err=%s", endpoint.account_id, cas_exc)
         persist_state()
 
-    def _is_transient_rpc_error(self, exc: Exception) -> bool:
-        return is_transient_grpc_error(exc)
-
-    def _rpc_error_text(self, exc: Exception) -> str:
-        if not is_grpc_error(exc):
-            return str(exc).strip() or type(exc).__name__
-        code_fn = getattr(exc, "code", None)
-        details_fn = getattr(exc, "details", None)
-        code = code_fn() if callable(code_fn) else None
-        details = details_fn() if callable(details_fn) else ""
-        detail_text = str(details or "").strip()
-        if detail_text:
-            return f"{code.name if code else 'RPC_ERROR'}: {detail_text}"
-        return code.name if code else (str(exc).strip() or type(exc).__name__)
-
-    def _map_stage(self, status: str) -> str:
-        return {
-            "pending": "queue",
-            "running": "copy",
-            "done": "done",
-            "failed": "error",
-            "cancelled": "aborted",
-        }.get(str(status or "").strip(), "copy")
-
-    def _build_stats(self, task_resp, items, *, dl302_task_id: str, prev_stats: dict[str, Any] | None = None) -> dict[str, Any]:
-        skipped = 0
-        copied = 0
-        failed = 0
-        computed_done_bytes = 0
-        for item in items:
-            status = self._map_item_status(str(getattr(item, "status", "") or "").strip())
-            if status == "skipped":
-                skipped += 1
-            elif status == "success":
-                copied += 1
-                computed_done_bytes += int(getattr(item, "size", 0) or 0)
-            elif status == "failed":
-                failed += 1
-            elif status == "syncing":
-                computed_done_bytes += self._item_progress_bytes(item)
-        prev_stats = prev_stats or {}
-        prev_copied = max(0, int(prev_stats.get("copied_files", 0) or 0))
-        prev_skipped = max(0, int(prev_stats.get("skipped_files", 0) or 0))
-        done_total = max(0, int(getattr(task_resp, "done_items", 0) or 0))
-        known_skipped = max(skipped, prev_skipped)
-        known_copied = max(copied, prev_copied)
-        known_done = known_copied + known_skipped
-        if done_total > known_done:
-            # Running-state item queries may omit successful/skipped rows entirely.
-            # Keep known skipped counts and attribute the unresolved done delta to copied
-            # until a terminal full refresh arrives.
-            known_copied += done_total - known_done
-        done_bytes = int(getattr(task_resp, "done_bytes", 0) or 0)
-        if computed_done_bytes > done_bytes:
-            done_bytes = computed_done_bytes
-        total_bytes = int(getattr(task_resp, "total_bytes", 0) or 0)
-        if total_bytes > 0 and done_bytes > total_bytes:
-            done_bytes = total_bytes
-        return {
-            "total_files": int(getattr(task_resp, "total_items", 0) or 0),
-            "done_files": done_total,
-            "copied_files": known_copied,
-            "deleted_files": 0,
-            "skipped_files": known_skipped,
-            "failed_files": int(getattr(task_resp, "failed_items", 0) or failed),
-            "total_bytes": total_bytes,
-            "done_bytes": done_bytes,
-            "dl302_task_id": dl302_task_id,
-        }
-
-    def _copy_task_items_poll_interval_seconds(self, total_items: int) -> float:
-        total = max(0, int(total_items or 0))
-        if total >= 5000:
-            return 10.0
-        if total >= 2000:
-            return 6.0
-        if total >= 500:
-            return 3.0
-        return 1.0
-
-    def _should_fetch_copy_task_items(
-        self,
-        task_resp,
-        *,
-        task_status: str,
-        has_cached_items: bool,
-        last_fetch_ts: float,
-    ) -> bool:
-        if task_status in {"done", "failed", "cancelled"}:
-            return True
-        if not has_cached_items:
-            return True
-        total_items = int(getattr(task_resp, "total_items", 0) or 0)
-        return (time.monotonic() - float(last_fetch_ts)) >= self._copy_task_items_poll_interval_seconds(total_items)
-
-    def _build_progress_event(self, item, *, path: str, status: str, message: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "action": "copy",
-            "status": str(status or "").strip() or "pending",
-            "path": str(path or "").strip(),
-        }
-        size = int(getattr(item, "size", 0) or 0)
-        if size > 0:
-            payload["size"] = size
-        stage = str(getattr(item, "stage", "") or "").strip()
-        if stage:
-            payload["stage"] = stage
-            payload["stage_label"] = self._stage_label(stage)
-        stage_done = int(getattr(item, "stage_done", 0) or 0)
-        stage_total = int(getattr(item, "stage_total", 0) or 0)
-        if stage_done > 0:
-            payload["stage_done"] = stage_done
-        if stage_total > 0:
-            payload["stage_total"] = stage_total
-        progress_percent = self._item_progress_percent(item)
-        if progress_percent is not None:
-            payload["progress_percent"] = progress_percent
-        if message:
-            payload["message"] = str(message)
-        return payload
-
     def _item_progress_percent(self, item) -> float | None:
         total = int(getattr(item, "stage_total", 0) or 0)
         done = int(getattr(item, "stage_done", 0) or 0)
@@ -1556,36 +1170,6 @@ class Dl302SyncExecutor:
             return None
         done = max(0, min(done, total))
         return round((done / total) * 100.0, 1)
-
-    def _item_progress_bytes(self, item) -> int:
-        size = int(getattr(item, "size", 0) or 0)
-        stage_total = int(getattr(item, "stage_total", 0) or 0)
-        if size <= 0 and stage_total > 0:
-            size = stage_total
-        if size < 0:
-            size = 0
-        status = str(getattr(item, "status", "") or "").strip()
-        if status == "done":
-            return size
-        if status != "running":
-            return 0
-        total = stage_total if stage_total > 0 else size
-        done = int(getattr(item, "stage_done", 0) or 0)
-        done = max(0, done)
-        if total > 0:
-            done = min(done, total)
-        if size > 0:
-            done = min(done, size)
-        stage = str(getattr(item, "stage", "") or "").strip()
-        if stage == "downloading":
-            return done // 3
-        if stage == "hashing":
-            return size // 3 + done // 3
-        if stage == "uploading":
-            return (2 * size) // 3 + done // 3
-        if stage in {"rapid_upload", "export_rapid", "done"}:
-            return size
-        return min(done, size) if size > 0 else done
 
     def _item_event_message(self, item) -> str:
         status = str(getattr(item, "status", "") or "").strip()
@@ -1633,15 +1217,6 @@ class Dl302SyncExecutor:
             "wash_upload": "洗码重传",
             "done": "完成",
         }.get(normalized, normalized)
-
-    def _item_event_signature(self, item) -> tuple[str, str, int, int, str]:
-        return (
-            str(getattr(item, "status", "") or "").strip(),
-            str(getattr(item, "stage", "") or "").strip(),
-            int(getattr(item, "stage_done", 0) or 0),
-            int(getattr(item, "stage_total", 0) or 0),
-            str(getattr(item, "last_error", "") or "").strip(),
-        )
 
     def _push_recent_event(self, stats: dict[str, Any], event: dict[str, Any], *, limit: int = 100) -> None:
         items = stats.get("recent_events")

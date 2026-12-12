@@ -24,6 +24,58 @@ const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
 
+const TMDB_GENRE_CHIPS: Array<{ id: string; label: string }> = [
+  { id: '16', label: '动画 (16)' },
+  { id: '99', label: '纪录片 (99)' },
+  { id: '10764', label: '真人秀/综艺 (10764)' },
+  { id: '10767', label: '脱口秀 (10767)' },
+  { id: '878', label: '科幻 (878)' },
+  { id: '28', label: '动作 (28)' },
+  { id: '35', label: '喜剧 (35)' },
+  { id: '18', label: '剧情 (18)' },
+  { id: '9648', label: '悬疑 (9648)' },
+  { id: '80', label: '犯罪 (80)' },
+  { id: '10749', label: '爱情 (10749)' },
+  { id: '14', label: '奇幻 (14)' },
+  { id: '10751', label: '家庭/儿童 (10751)' },
+]
+
+const TMDB_LANG_CHIPS: Array<{ code: string; label: string }> = [
+  { code: 'zh', label: '中文 (zh)' },
+  { code: 'cn', label: '粤语/华语 (cn)' },
+  { code: 'en', label: '英语 (en)' },
+  { code: 'ja', label: '日语 (ja)' },
+  { code: 'ko', label: '韩语 (ko)' },
+]
+
+const activeRowRef = reactive<{ group: CategoryMediaType; index: number }>({ group: 'movie', index: 0 })
+
+function toggleTokenInField(row: EditableRule, field: 'genreIds' | 'languages', token: string) {
+  const list = splitList(row[field])
+  const idx = list.indexOf(token)
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(token)
+  row[field] = list.join(', ')
+}
+
+function applyQuickChip(field: 'genreIds' | 'languages', token: string) {
+  if (!canWrite.value) return
+  const list = ruleList(activeRowRef.group)
+  const target = list[activeRowRef.index] || list[0]
+  if (!target) {
+    toast.info('请先点击「新增规则」创建一条规则，再点选常用标签')
+    return
+  }
+  toggleTokenInField(target, field, token)
+}
+
+function isTokenActive(field: 'genreIds' | 'languages', token: string): boolean {
+  const list = ruleList(activeRowRef.group)
+  const target = list[activeRowRef.index] || list[0]
+  if (!target) return false
+  return splitList(target[field]).includes(token)
+}
+
 const rules = reactive({
   loading: false,
   saving: false,
@@ -195,13 +247,31 @@ onMounted(() => {
                   <input v-model="row.target" class="field-input h-8 text-xs" :disabled="!canWrite" :placeholder="group.targetPlaceholder" />
                 </td>
                 <td class="px-3 py-1.5">
-                  <input v-model="row.genreIds" class="field-input h-8 text-xs" :disabled="!canWrite" :placeholder="group.genrePlaceholder" />
+                  <input
+                    v-model="row.genreIds"
+                    class="field-input h-8 text-xs"
+                    :disabled="!canWrite"
+                    :placeholder="group.genrePlaceholder"
+                    @focus="activeRowRef.group = group.key; activeRowRef.index = index"
+                  />
                 </td>
                 <td class="px-3 py-1.5">
-                  <input v-model="row.languages" class="field-input h-8 text-xs" :disabled="!canWrite" :placeholder="group.langPlaceholder" />
+                  <input
+                    v-model="row.languages"
+                    class="field-input h-8 text-xs"
+                    :disabled="!canWrite"
+                    :placeholder="group.langPlaceholder"
+                    @focus="activeRowRef.group = group.key; activeRowRef.index = index"
+                  />
                 </td>
                 <td class="px-3 py-1.5">
-                  <input v-model="row.countries" class="field-input h-8 text-xs" :disabled="!canWrite" :placeholder="group.countryPlaceholder" />
+                  <input
+                    v-model="row.countries"
+                    class="field-input h-8 text-xs"
+                    :disabled="!canWrite"
+                    :placeholder="group.countryPlaceholder"
+                    @focus="activeRowRef.group = group.key; activeRowRef.index = index"
+                  />
                 </td>
                 <td class="px-3 py-1.5">
                   <div class="flex items-center justify-end gap-1">
@@ -237,6 +307,50 @@ onMounted(() => {
           </table>
         </div>
       </section>
+
+      <div class="rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] p-3.5 space-y-2.5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-semibold text-[hsl(var(--foreground))]">
+            常用 TMDB 题材类型 ID / 语种速查（点击自动填入当前光标所在规则行：{{ activeRowRef.group === 'movie' ? '电影' : '剧集' }} #{{ activeRowRef.index + 1 }}）
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">题材类型：</span>
+          <button
+            v-for="chip in TMDB_GENRE_CHIPS"
+            :key="chip.id"
+            type="button"
+            class="rounded-full border px-2 py-0.5 text-[11px] transition cursor-pointer disabled:opacity-50"
+            :class="
+              isTokenActive('genreIds', chip.id)
+                ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] font-medium'
+                : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            :disabled="!canWrite"
+            @click="applyQuickChip('genreIds', chip.id)"
+          >
+            {{ chip.label }}
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] text-[hsl(var(--muted-foreground))]">原始语种：</span>
+          <button
+            v-for="chip in TMDB_LANG_CHIPS"
+            :key="chip.code"
+            type="button"
+            class="rounded-full border px-2 py-0.5 text-[11px] transition cursor-pointer disabled:opacity-50"
+            :class="
+              isTokenActive('languages', chip.code)
+                ? 'border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] font-medium'
+                : 'border-[hsl(var(--border))] bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'
+            "
+            :disabled="!canWrite"
+            @click="applyQuickChip('languages', chip.code)"
+          >
+            {{ chip.label }}
+          </button>
+        </div>
+      </div>
 
       <div class="flex flex-wrap items-center justify-end gap-2">
         <Button variant="outline" size="sm" :disabled="rules.loading" @click="loadRules">

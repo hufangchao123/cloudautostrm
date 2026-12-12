@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   AlertTriangle,
@@ -80,20 +81,8 @@ function stopPoll() {
   pollAttempts = 0
 }
 
-function handleConfirmKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && confirmOpen.value && !submitting.value) {
-    e.preventDefault()
-    confirmOpen.value = false
-  }
-}
-
-onMounted(() => {
-  window.addEventListener('keydown', handleConfirmKeydown)
-})
-
 onBeforeUnmount(() => {
   disposed = true
-  window.removeEventListener('keydown', handleConfirmKeydown)
   stopPoll()
 })
 
@@ -542,16 +531,14 @@ onMounted(() => {
     </template>
 
     <!-- 居中毛玻璃二次确认弹窗 -->
-    <Teleport to="body">
-      <div
-        v-if="confirmOpen"
-        class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-        role="dialog"
-        aria-modal="true"
-        aria-label="确认执行网盘重复去重"
-        @click.self="confirmOpen = false"
-      >
-        <div class="modal-surface flex max-h-[85dvh] w-full max-w-lg flex-col overflow-hidden rounded-[24px] sm:rounded-[28px] border border-[hsl(var(--border))] shadow-2xl">
+    <BaseModal
+      :open="Boolean(confirmOpen)"
+      hide-header
+      width="max-w-lg"
+      z-class="z-50"
+      content-class="border border-[hsl(var(--border))]"
+      @close="confirmOpen = false"
+    >
           <div class="modal-header flex items-center justify-between gap-3 px-5 py-4">
             <div class="flex items-center gap-2.5">
               <div class="flex h-9 w-9 items-center justify-center rounded-2xl bg-rose-500/12 text-rose-600 dark:text-rose-400">
@@ -581,7 +568,7 @@ onMounted(() => {
               </div>
             </div>
             <p class="text-[11px] text-[hsl(var(--muted-foreground))] leading-relaxed">
-              所有云端删除均通过网盘回收站（115/夸克/UC 原生回收站，永久删除类网盘移入 <code>/_回收/</code> 30 天隔离区），支持随时还原；执行期间可随时点击「安全暂停」。
+              所有云端删除均通过网盘回收站（115/夸克/UC 原生回收站，无回收站类网盘移入 <code>/_回收/</code> 30 天隔离区），支持随时还原；执行期间可随时点击「安全暂停」。
             </p>
           </div>
           <div class="modal-footer flex items-center justify-end gap-2 px-5 py-3.5">
@@ -592,8 +579,6 @@ onMounted(() => {
               {{ submitting ? '提交中...' : '确认移入回收站并去重' }}
             </Button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
   </div>
 </template>

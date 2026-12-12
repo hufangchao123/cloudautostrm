@@ -110,7 +110,7 @@ def _variant_rank(period_items: list[dict[str, Any]], item: dict[str, Any]) -> i
             ("", "彩蛋"): 12,
         }.get((item["part"], item["variant"]), 13)
     return _RANK_NO_PARTS.get(item["variant"], 13)
-_VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv", ".rmvb", ".webm", ".iso"}
+from app.services.media_parser.types import VIDEO_EXTS as _VIDEO_EXTS
 
 
 def _entries_from_ls(raw: Any) -> list[dict[str, Any]]:
@@ -913,11 +913,8 @@ def renumber_variety(
         }
     )
 
-    final_status = (
-        "cancelled"
-        if cancelled
-        else ("success" if failed == 0 else ("partial" if changed > 0 else "failed"))
-    )
+    _emit_renumber_mutation(resolved, root, items, changed, db=db)
+    final_status = "cancelled" if cancelled else ("success" if failed == 0 else ("partial" if changed > 0 else "failed"))
     return {
         "ok": (failed == 0 and not cancelled),
         "status": final_status,
@@ -937,6 +934,57 @@ def renumber_variety(
         "cancelled": cancelled,
         "items": (items + excluded_items)[:500],
     }
+
+
+def _emit_renumber_mutation(
+    account_name: str,
+    root: str,
+    items: list[dict[str, Any]],
+    changed: int,
+    *,
+    account_id: int = 0,
+    drive_type: str = "",
+    db: Session | None = None,
+) -> None:
+    if changed <= 0:
+        return
+    try:
+        from app.services.storage_mutation_bus import emit_simple_mutation
+
+        acc_str = str(account_name or "").strip()
+        is_local = acc_str.lower() == "local"
+        eff_acc_id = int(account_id or 0)
+        eff_drive = str(drive_type or "").strip()
+        if not is_local and eff_acc_id <= 0 and acc_str:
+            from sqlalchemy import select as sa_select
+            from app.models.drive_account import DriveAccount
+
+            if db is not None:
+                row = db.execute(sa_select(DriveAccount.id, DriveAccount.drive_type).where(DriveAccount.name == acc_str)).first()
+            else:
+                from app.db.session import SessionLocal
+
+                with SessionLocal() as rdb:
+                    row = rdb.execute(sa_select(DriveAccount.id, DriveAccount.drive_type).where(DriveAccount.name == acc_str)).first()
+            if row is not None:
+                eff_acc_id = int(row[0] or 0)
+                eff_drive = eff_drive or str(row[1] or "")
+        touched = list(dict.fromkeys([root] + [str(it.get("dst_dir") or it.get("dir") or root) for it in items if isinstance(it, dict)]))[:64]
+        emit_simple_mutation(
+            source="variety_renumber",
+            ops=["rename", "move"],
+            paths=touched or [root],
+            account_id=0 if is_local else eff_acc_id,
+            account_name="" if is_local else acc_str,
+            drive_type="" if is_local else eff_drive,
+            storage_kind="local" if is_local else "cloud",
+            write_through_done=is_local,
+            flush_cache_first=False,
+            rebuild_strm=not is_local,
+            refresh_media=True,
+        )
+    except Exception as exc:
+        logger.debug("variety_renumber mutation bus emit skipped: %s", exc)
 
 
 def _serialize_renumber_job(bg: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:

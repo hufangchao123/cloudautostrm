@@ -1,12 +1,5 @@
 import { http } from '@/api/http'
 import type { OutboundProbesStats } from '@/api/diagnostics'
-import type { paths } from '@/types/api.gen'
-
-// T12: OpenAPI 生成类型锚定（operation-logs 路由与运行中进度结构）
-export type OperationLogsApiGetResponse =
-  paths['/api/operation-logs']['get']['responses'][200]['content']['application/json']
-export type RunningOperationsApiGetResponse =
-  paths['/api/operation-logs/running']['get']['responses'][200]['content']['application/json']
 
 // ---------------- F-037 Operation Logs ----------------
 export interface OperationLogItem {
@@ -835,14 +828,38 @@ export async function restoreRedundantItem(logId: number) {
   return data
 }
 
-export async function purgeRedundantItems(payload: { keep_days: number; dry_run: boolean }) {
-  const { data } = await http.post<{
-    ok: boolean
-    dry_run: boolean
-    candidates_count: number
-    purged: number
-    message: string
-  }>('/monitor-organize/redundant/purge', payload)
+export interface RedundantPurgeCandidate {
+  id: number
+  account_name?: string
+  origin_name?: string
+  dst_path: string
+  size: number
+  created_at: string | null
+}
+
+export interface RedundantPurgeResult {
+  ok: boolean
+  status?: 'success' | 'partial' | 'failed'
+  dry_run: boolean
+  keep_days?: number
+  candidates_count: number
+  total_bytes?: number
+  purged: number
+  requires_permanent_confirm?: boolean
+  permanent_drive_accounts?: string[]
+  candidates?: RedundantPurgeCandidate[]
+  errors?: string[]
+  message: string
+}
+
+export async function purgeRedundantItems(payload: {
+  keep_days: number
+  dry_run: boolean
+  item_ids?: number[] | null
+  allow_permanent_delete?: boolean
+  cleanup_missing_ghosts?: boolean
+}) {
+  const { data } = await http.post<RedundantPurgeResult>('/monitor-organize/redundant/purge', payload)
   return data
 }
 
@@ -1125,6 +1142,47 @@ export async function downloadBackupSnapshotBlob(filename: string) {
   const { data } = await http.get<Blob>(`/backup/${encodeURIComponent(filename)}/download`, {
     responseType: 'blob',
   })
+  return data
+}
+
+export async function uploadBackupSnapshotZip(file: File) {
+  const formData = new FormData()
+  formData.append('file', file)
+  const { data } = await http.post<BackupSnapshotItem & { ok: boolean; files: string[] }>('/backup/upload', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })
+  return data
+}
+
+export interface BackupScheduleStatus {
+  enabled: boolean
+  hour: number
+  minute: number
+  keep: number
+  include_secrets: boolean
+  timezone?: string
+  next_run_at?: string | null
+  last_run?: {
+    at?: string | null
+    status?: string
+    message?: string
+    filename?: string | null
+  } | null
+}
+
+export async function fetchBackupSchedule() {
+  const { data } = await http.get<BackupScheduleStatus>('/backup/schedule')
+  return data
+}
+
+export async function updateBackupSchedule(payload: {
+  enabled?: boolean
+  hour?: number
+  minute?: number
+  keep?: number
+  include_secrets?: boolean
+}) {
+  const { data } = await http.put<BackupScheduleStatus>('/backup/schedule', payload)
   return data
 }
 
@@ -1631,6 +1689,12 @@ export async function createKeywordSub(payload: Record<string, any>) {
   const { data } = await http.post<KeywordSubscriptionItem>('/subscriptions/keyword', payload)
   return data
 }
+export async function updateKeywordSub(id: number, payload: Record<string, any>) {
+  const { data } = await http.patch<KeywordSubscriptionItem>(`/subscriptions/keyword/${id}`, payload, {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
 export async function deleteKeywordSub(id: number) {
   await http.delete(`/subscriptions/keyword/${id}`)
 }
@@ -1645,6 +1709,12 @@ export async function fetchRssSubs() {
 }
 export async function createRssSub(payload: Record<string, any>) {
   const { data } = await http.post<RssSubscriptionItem>('/subscriptions/rss', payload)
+  return data
+}
+export async function updateRssSub(id: number, payload: Record<string, any>) {
+  const { data } = await http.patch<RssSubscriptionItem>(`/subscriptions/rss/${id}`, payload, {
+    headers: { 'X-Silent-Toast': '1' },
+  })
   return data
 }
 export async function deleteRssSub(id: number) {
@@ -1667,11 +1737,34 @@ export async function createTmdbSub(payload: Record<string, any>) {
   const { data } = await http.post<TmdbSubscriptionItem>('/subscriptions/tmdb', payload)
   return data
 }
+export async function updateTmdbSub(id: number, payload: Record<string, any>) {
+  const { data } = await http.patch<TmdbSubscriptionItem>(`/subscriptions/tmdb/${id}`, payload, {
+    headers: { 'X-Silent-Toast': '1' },
+  })
+  return data
+}
 export async function deleteTmdbSub(id: number) {
   await http.delete(`/subscriptions/tmdb/${id}`)
 }
 export async function syncTmdbSub(id: number) {
   const { data } = await http.post<Record<string, any>>(`/subscriptions/tmdb/${id}/sync`)
+  return data
+}
+export async function createTaskFromExtendedSubItem(payload: {
+  source: 'keyword' | 'rss' | 'tmdb'
+  subscription_id: number
+  title: string
+  media_type?: string
+  tmdb_id?: number | null
+  shareurl?: string | null
+  rss_item_id?: number | null
+  match_index?: number | null
+}) {
+  const { data } = await http.post<{ ok: boolean; task_id: number | null; action?: string; message: string }>(
+    '/subscriptions/extended/create-task',
+    payload,
+    { headers: { 'X-Silent-Toast': '1' } },
+  )
   return data
 }
 

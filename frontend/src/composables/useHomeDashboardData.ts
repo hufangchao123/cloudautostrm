@@ -60,7 +60,12 @@ export function useHomeDashboardData() {
     const ids = Array.from(
       new Set(
         dramaTasks.value
-          .filter((t) => String(t.tmdb_media_type || '').toLowerCase() === 'tv')
+          .filter(
+            (t) =>
+              String(t.tmdb_media_type || '').toLowerCase() === 'tv' &&
+              !t.tmdb_poster_path &&
+              !t.tmdb_next_air_date,
+          )
           .map((t) => Number(t.tmdb_id) || 0)
           .filter((n) => Number.isFinite(n) && n > 0),
       ),
@@ -149,7 +154,9 @@ export function useHomeDashboardData() {
     for (const task of dramaTasks.value) {
       const tmdbId = Number(task.tmdb_id) || 0
       if (!tmdbId) continue
-      const airDate = String(tmdbDetailsById[tmdbId]?.data?.next_episode_to_air?.air_date || '').trim()
+      const airDate = String(
+        task.tmdb_next_air_date || tmdbDetailsById[tmdbId]?.data?.next_episode_to_air?.air_date || '',
+      ).trim()
       if (airDate === todayStr) count += 1
     }
     return count
@@ -189,6 +196,8 @@ export function useHomeDashboardData() {
 
   function posterUrlForTask(task: TaskItem | undefined): string {
     if (!task) return ''
+    const cachedPoster = String(task.tmdb_poster_path || '').trim()
+    if (cachedPoster) return `${TMDB_POSTER_W154}${cachedPoster}`
     const tmdbId = Number(task.tmdb_id) || 0
     if (!tmdbId) return ''
     const p = String(tmdbDetailsById[tmdbId]?.data?.poster_path || '').trim()

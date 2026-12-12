@@ -637,6 +637,43 @@ def _execute_write_microbatch(
     outcomes: list[_ItemOutcome] = []
     for item in items:
         parent_rel = "/".join(item.parent_parts)
+        # v3.3.0 WP-4: prev_hash is None 且非 dry_run 时省去第 1 次前置 lstat，保留单次安全 lstat + .strmtmp 原子写
+        if item.prev_hash is None and not dry_run:
+            try:
+                ensured_parent = dir_cache.resolve_parent(item.parent_parts, ensure_exists=True)
+                if ensured_parent is None:
+                    outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "skip_unsafe"))
+                    continue
+                final_target = ensured_parent / item.filename
+                st_after = None
+                try:
+                    st_after = os.lstat(final_target)
+                except FileNotFoundError:
+                    st_after = None
+                if st_after is not None:
+                    if stat.S_ISLNK(st_after.st_mode):
+                        logger.warning("跳过符号链接 STRM 目标路径：%s", item.safe_rel[:180])
+                        outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "skip_unsafe"))
+                        continue
+                    if not stat.S_ISREG(st_after.st_mode):
+                        logger.warning("目标 STRM 路径非普通文件已跳过 path=%s", item.safe_rel[:180])
+                        outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "os_error"))
+                        continue
+                    try:
+                        if final_target.read_text(encoding="utf-8", errors="replace") == item.desired:
+                            outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "unchanged"))
+                            continue
+                    except OSError as read_exc:
+                        logger.debug("读取存量 STRM 文件失败将尝试覆写 path=%s err=%s", item.safe_rel[:180], read_exc)
+                _atomic_write_text(final_target, item.desired)
+                outcomes.append(
+                    _ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "updated" if st_after is not None else "added")
+                )
+            except OSError as write_exc:
+                logger.warning("写入单个 STRM 文件失败已跳过（不影响整轮重建）path=%s err=%s", item.safe_rel[:180], write_exc)
+                outcomes.append(_ItemOutcome(item.safe_rel, parent_rel, item.desired, item.desired_hash, "os_error"))
+            continue
+
         try:
             parent_dir = dir_cache.resolve_parent(item.parent_parts, ensure_exists=False)
         except OSError as exc:
@@ -772,26 +809,40 @@ def write_strm_files_streaming(
     max_workers: int | None = None,
     chunk_size: int = _DEFAULT_WRITE_CHUNK_SIZE,
     streaming_mode: bool = True,
+    scan_disk_orphans: bool | None = None,
 ) -> dict[str, Any]:
     """流式分批 + 有界并发 `.strm` 差量落盘、孤儿安全清理与原子清单持久化。"""
     strm = _facade()
     started_mono = time.monotonic()
-
     validate_strm_root_path(root_dir)
     root = Path(root_dir).resolve()
     if not dry_run:
         root.mkdir(parents=True, exist_ok=True)
-
     norm_mode = strm._normalize_strm_mode(mode)
     manifest_path = root / f"{strm._MANIFEST_PREFIX}{norm_mode}.json"
     hashes_path = root / f"{strm._HASHES_PREFIX}{norm_mode}.json"
-
-    has_valid_manifest, loaded_manifest = strm._load_manifest_with_state(manifest_path)
-    previous_files = set(loaded_manifest)
-    previous_hashes = strm._load_hashes_manifest(hashes_path)
-
     eff_workers = resolve_strm_write_workers(max_workers)
     eff_chunk_size = max(64, min(10000, int(chunk_size or _DEFAULT_WRITE_CHUNK_SIZE)))
+
+    from app.services.dl302_strm_parts import manifest_store as mstore, seen_index as sidx
+
+    use_db_stream, db_has_valid, prev_db_count = sidx.probe_db_manifest_streaming(
+        root=root, norm_mode=norm_mode, manifest_path=manifest_path
+    )
+    if use_db_stream:
+        return sidx.write_strm_files_db_streaming(
+            root=root, norm_mode=norm_mode, entries=entries, has_valid_manifest=db_has_valid,
+            prev_db_count=prev_db_count, prune_orphans=prune_orphans, merge_manifest=merge_manifest,
+            dry_run=dry_run, protected_keys=protected_keys, prune_predicate=prune_predicate,
+            prefix_url=prefix_url, progress_cb=progress_cb, heartbeat_cb=heartbeat_cb,
+            post_stream_safety_cb=post_stream_safety_cb, cancel_event=cancel_event, total_hint=total_hint,
+            eff_workers=eff_workers, eff_chunk_size=eff_chunk_size, streaming_mode=streaming_mode,
+            scan_disk_orphans=scan_disk_orphans, started_mono=started_mono,
+        )
+
+    has_valid_manifest, previous_files, previous_hashes = mstore.load_manifest_for_writer(
+        root=root, norm_mode=norm_mode, manifest_path=manifest_path, hashes_path=hashes_path
+    )
     dir_cache = _SafeDirCache(root)
 
     current_hashes: dict[str, str] = {}
@@ -926,30 +977,23 @@ def write_strm_files_streaming(
         eff_prune, eff_predicate = post_stream_safety_cb()
         eff_prune = bool(eff_prune)
 
-    # Phase B: 孤儿检测与安全清理（顺序执行以保证同目录 sidecar 与空父目录清理完全确定性）
-    # STAGING-B1 & STAGING-B2 写盘引擎纵深防误删不变量：
-    # 1. 首次运行（本地无有效历史 manifest，无论本轮生成 0 条还是 >=1 条）强制降级 eff_prune=False，
-    #    仅落盘本轮新生成的 .strm 并建立首份 manifest，绝不清扫外部已有 /strm 目录。
-    # 2. 即使存在历史 manifest，若本轮生成 0 条且历史 manifest 也为空，同样禁用清理。
+    # Phase B: 孤儿检测与安全清理（STAGING-B1 & STAGING-B2 写盘引擎纵深防误删不变量）
     writer_prune_downgraded_reason: str | None = None
     if eff_prune and not has_valid_manifest:
         eff_prune = False
         writer_prune_downgraded_reason = "first_sync_no_manifest"
-        logger.warning(
-            "STRM 写盘纵深守卫触发：首次运行尚无有效历史 manifest（generated=%d），已强制禁用孤儿清理以保护外部目录 root=%s",
-            len(current_hashes),
-            root,
-        )
+        logger.warning("STRM 写盘纵深守卫触发：首次运行尚无有效历史 manifest（generated=%d），已禁用孤儿清理 root=%s", len(current_hashes), root)
     elif eff_prune and len(current_hashes) == 0 and len(previous_files) == 0:
         eff_prune = False
         writer_prune_downgraded_reason = "empty_output_no_previous_manifest"
-        logger.warning(
-            "STRM 写盘纵深守卫触发：本轮生成 0 条且历史 manifest 为空，已强制禁用孤儿清理以保护外部目录 root=%s",
-            root,
-        )
+        logger.warning("STRM 写盘纵深守卫触发：本轮生成 0 条且历史 manifest 为空，已禁用孤儿清理 root=%s", root)
     disk_strm_files: set[str] = set()
+    disk_orphan_scan_skipped = False
     if eff_prune and not eff_merge and root.exists():
-        disk_strm_files = strm._iter_disk_strm_rel_paths(root)
+        if scan_disk_orphans is False or (scan_disk_orphans is None and len(previous_files) >= sidx.STRM_DISK_SCAN_MAX_ENTRIES):
+            disk_orphan_scan_skipped = True
+        else:
+            disk_strm_files = strm._iter_disk_strm_rel_paths(root)
 
     protected_set = set(protected_keys or ())
     current_keys_view = current_hashes.keys()
@@ -971,11 +1015,7 @@ def write_strm_files_streaming(
                 continue
         orphan_candidates.append(rel_candidate)
     if skipped_unmanaged_external > 0:
-        logger.info(
-            "STRM 孤儿清理已保护跳过 %d 个外部未纳管 .strm（非本系统 /dl2/ 归属） root=%s",
-            skipped_unmanaged_external,
-            root,
-        )
+        logger.info("STRM 孤儿清理已保护跳过 %d 个外部未纳管 .strm root=%s", skipped_unmanaged_external, root)
 
     removed_files = 0
     removed_sidecars = 0
@@ -984,8 +1024,7 @@ def write_strm_files_streaming(
         if not dry_run and manifest_path.exists():
             try:
                 ts = datetime.now().strftime("%Y%m%d%H%M%S")
-                backup_manifest = root / f"{manifest_path.name}.bak-{ts}"
-                backup_manifest.write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8")
+                (root / f"{manifest_path.name}.bak-{ts}").write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8")
             except OSError:
                 logger.warning("清理孤儿前备份 manifest 失败", exc_info=True)
         for relative_strm_path in orphan_candidates:
@@ -998,10 +1037,9 @@ def write_strm_files_streaming(
                     removed_files += 1
                     removed_sidecars += sidecar_cnt
                     pruned_paths.append(relative_strm_path)
-                    rem_parent = posixpath.dirname(str(relative_strm_path or "").replace("\\", "/")).strip("/")
-                    removed_dirs.add(rem_parent or ".")
+                    removed_dirs.add(posixpath.dirname(str(relative_strm_path or "").replace("\\", "/")).strip("/") or ".")
 
-    # Phase C: 合并最终 Manifest & Hashes 并原子落盘（避免大库复制 3 份清单）
+    # Phase C: 合并最终 Manifest & Hashes 并原子落盘
     if eff_merge or not eff_prune:
         final_hashes = previous_hashes
         final_hashes.update(current_hashes)
@@ -1016,25 +1054,14 @@ def write_strm_files_streaming(
         final_manifest_keys = set(current_keys_view)
 
     final_manifest = sorted(final_manifest_keys)
-
     if not dry_run and (bool(final_manifest) or has_valid_manifest):
-        _atomic_write_text(
-            manifest_path,
-            json.dumps(final_manifest, ensure_ascii=False, separators=(",", ":")),
+        mstore.persist_full_write_manifest(
+            root=root, norm_mode=norm_mode, manifest_path=manifest_path, hashes_path=hashes_path,
+            final_manifest=final_manifest, final_hashes=final_hashes, pruned_paths=pruned_paths,
+            replace_all=bool(eff_prune and not eff_merge and not protected_set and not callable(eff_predicate)),
         )
-        try:
-            _atomic_write_text(
-                hashes_path,
-                json.dumps(final_hashes, ensure_ascii=False, separators=(",", ":")),
-            )
-        except OSError as hash_exc:
-            logger.warning("写入 STRM 哈希快照失败 path=%s err=%s", hashes_path, hash_exc)
 
     elapsed_sec = max(0.0001, time.monotonic() - started_mono)
-    write_duration_ms = int(round(elapsed_sec * 1000))
-    write_rate_per_sec = round(processed_items / elapsed_sec, 1) if processed_items > 0 else 0.0
-
-    # 若完成前传过 total_hint 且实际条目数小于预估值，补发一次精确终态进度
     if progress_cb is not None and processed_items > 0:
         try:
             progress_cb(processed_items, processed_items, last_rel_seen)
@@ -1042,28 +1069,18 @@ def write_strm_files_streaming(
             logger.debug("strm write final progress_cb error: %s", final_cb_exc)
 
     return {
-        "generated_files": len(final_manifest),
-        "generated_dirs": len(generated_dirs),
-        "added_files": added_files,
-        "updated_files": updated_files,
-        "removed_files": removed_files,
-        "removed_sidecars": removed_sidecars,
-        "unchanged_files": unchanged_files,
-        "skipped_os_errors": skipped_os_errors,
+        "generated_files": len(final_manifest), "generated_dirs": len(generated_dirs),
+        "added_files": added_files, "updated_files": updated_files,
+        "removed_files": removed_files, "removed_sidecars": removed_sidecars,
+        "unchanged_files": unchanged_files, "skipped_os_errors": skipped_os_errors,
         "skipped_orphans": (0 if eff_prune else len(orphan_candidates)) + protected_skipped,
         "skipped_unmanaged_external": skipped_unmanaged_external,
-        "prune_downgraded_reason": writer_prune_downgraded_reason,
-        "pruned_paths": pruned_paths[:50],
-        "changed_urls": changed_urls,
-        "changed_strm_paths": changed_strm_paths,
-        "all_urls": all_urls,
-        "changed_dirs": sorted(changed_dirs),
-        "removed_dirs": sorted(removed_dirs),
-        "candidates": processed_items,
-        "write_workers": eff_workers,
-        "write_duration_ms": write_duration_ms,
-        "write_rate_per_sec": write_rate_per_sec,
-        "streaming_mode": bool(streaming_mode),
-        "chunks_processed": chunks_processed,
-        "cancelled": cancelled,
+        "prune_downgraded_reason": writer_prune_downgraded_reason, "pruned_paths": pruned_paths[:50],
+        "changed_urls": changed_urls, "changed_strm_paths": changed_strm_paths, "all_urls": all_urls,
+        "changed_dirs": sorted(changed_dirs), "removed_dirs": sorted(removed_dirs),
+        "candidates": processed_items, "write_workers": eff_workers,
+        "write_duration_ms": int(round(elapsed_sec * 1000)),
+        "write_rate_per_sec": round(processed_items / elapsed_sec, 1) if processed_items > 0 else 0.0,
+        "streaming_mode": bool(streaming_mode), "chunks_processed": chunks_processed, "cancelled": cancelled,
+        "disk_orphan_scan_skipped": disk_orphan_scan_skipped,
     }

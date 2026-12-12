@@ -19,8 +19,14 @@ from app.services.drive_token_lock import acquire_token_lock_with_wait, release_
 logger = logging.getLogger(__name__)
 
 _persist_lock = threading.Lock()
+_persist_success_seq = 0
 _thread_state = threading.local()
 _EPHEMERAL_PREVIEW_GUARD: ContextVar[bool] = ContextVar("ephemeral_preview_credential_guard", default=False)
+
+
+def get_persist_success_seq() -> int:
+    """返回凭据落库成功单调序号，供非 Factory 短生命周期适配器判断是否需要精准清理 AdapterFactory 缓存。"""
+    return _persist_success_seq
 
 
 @contextmanager
@@ -142,6 +148,8 @@ def persist_adapter_runtime_config(
                 account.config_json = json.dumps(merged, ensure_ascii=False)
                 account.cookie = AdapterRegistry.serialize_config(dt, merged)
                 db.commit()
+                global _persist_success_seq
+                _persist_success_seq += 1
                 logger.info("[credential_store] 凭证已落库 drive_type=%s account=%s", dt, account.name)
                 return True
             finally:

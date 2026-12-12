@@ -73,10 +73,18 @@ export interface OrganizeRecordsCounts {
   local: number
   needs_confirm: number
   failed: number
+  skipped?: number
   today: number
   ai_fallback?: number
   ai_hit?: number
   ai_miss?: number
+}
+
+export interface OrganizeWorkItemsResponse {
+  work_key: string
+  items: OrganizeRecordItem[]
+  total: number
+  truncated: boolean
 }
 
 export interface OrganizeRecordsResponse {
@@ -100,6 +108,20 @@ export interface ThoroughDeletePreviewResult {
   strm_files: string[]
   strm_file_count: number
   related_tasks: Array<{ id: number; taskname: string; enabled: boolean; savepath: string }>
+  blocked_by_protection?: boolean
+  protected_conflicts?: Array<{ path: string; protected_root: string; reason: string }>
+  exceeds_batch_limit?: boolean
+  max_batch?: number
+  dir_count?: number
+  recursive_file_count?: number
+  recursive_total_bytes?: number
+  has_non_empty_dir?: boolean
+  requires_permanent_confirm?: boolean
+  permanent_drive_types?: string[]
+  will_soft_delete?: boolean
+  soft_delete_drive_types?: string[]
+  delete_semantics?: string
+  supports_recycle?: boolean
   warnings: string[]
 }
 
@@ -302,8 +324,11 @@ export interface OrganizeBatchItem {
   move_count: number
   can_rollback: boolean
   rolled_back: boolean
+  rollback_partial?: boolean
+  remaining_count?: number
   created_at: string | null
-  sample_moves: Array<{ origin_path: string; target_path: string }>
+  sample_moves: Array<{ origin_path: string; target_path: string; rolled_back?: boolean; rollback_error?: string }>
+  moves?: Array<{ origin_path: string; target_path: string; rolled_back?: boolean; rollback_error?: string }>
 }
 
 export interface OrganizeBatchRollbackResult {

@@ -13,6 +13,7 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -168,6 +169,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
     MARKET_AUTH_SIGN_SALT = "sekaMdYYLIZfbCfm"
     MARKET_APP_VERSION = "12.1.0"
     MARKET_SOURCE_ID = "1097"
+    _DIR_FID_CACHE_TTL_SECONDS = 300.0
+    _DIR_FID_CACHE_MAXSIZE = 512
     SIGNIN_ACTIVITY_ID = "sign_in_3"
     MAIL_SIGNIN_ACTIVITY_ID = "newsign_139mail"
     SIGN_IN_TOTAL_BUDGET_SECONDS = 40.0
@@ -259,9 +262,9 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         self._account = ""
         self._user_domain_id = ""
 
-        self._session = requests.Session()
+        self._session = self._apply_proxy_to_session(requests.Session())
         self._session.headers.update(dict(self.DEFAULT_HEADERS))
-        self._market_session = requests.Session()
+        self._market_session = self._apply_proxy_to_session(requests.Session())
         self._apply_auth_headers()
         if self._debug:
             logger.setLevel(logging.DEBUG)
@@ -273,6 +276,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         self._red_packet_mobile = ""
         self._red_packet_jwt_token = ""
         self._sign_in_deadline_ts: float | None = None
+        self._dir_fid_cache_lock = threading.Lock()
+        self._dir_fid_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
     @staticmethod
     def _md5(value: str) -> str:
@@ -870,13 +875,13 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             except Exception as exc:
                 logger.debug("[cloud139] 持久化刷新 authorization 失败: %s", exc)
 
-    def _refresh_authorization_token(self) -> str:
+    def _refresh_authorization_token(self, *, force: bool = False) -> str:
         lock = getattr(self, "_refresh_lock", None)
         if lock is None:
             lock = threading.Lock()
             self._refresh_lock = lock
         with lock:
-            return self._refresh_authorization_token_unlocked()
+            return self._refresh_authorization_token_unlocked(force=force)
 
     def _extract_auth_expiration_ms(self, auth_value: str) -> Optional[int]:
         parts = self._decode_basic_auth_parts(auth_value)
@@ -890,14 +895,14 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 logger.debug("[cloud139] parse authorization expiration skipped: %s", exc)
         return None
 
-    def _refresh_authorization_token_unlocked(self) -> str:
+    def _refresh_authorization_token_unlocked(self, *, force: bool = False) -> str:
         cur_auth = self._normalize_basic_auth(self._authorization)
         parts = self._decode_basic_auth_parts(cur_auth)
         if len(parts) < 3:
             raise RuntimeError("authorization 格式无效")
-        now_ms = int(time.time() * 1000)
+        refresh_window_ms, now_ms = 15 * 24 * 60 * 60 * 1000, int(time.time() * 1000)
         cur_exp = self._extract_auth_expiration_ms(cur_auth)
-        if cur_exp is not None and (cur_exp - now_ms) > 5 * 24 * 60 * 60 * 1000:
+        if not force and cur_exp is not None and (cur_exp - now_ms) > refresh_window_ms:
             return cur_auth
 
         from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
@@ -933,9 +938,9 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             account = str(parts[1] or "")
             token = str(parts[2] or "")
             exp_after_sync = self._extract_auth_expiration_ms(self._authorization)
-            if exp_after_sync is not None:
+            if not force and exp_after_sync is not None:
                 now_ms = int(time.time() * 1000)
-                if exp_after_sync - now_ms > 5 * 24 * 60 * 60 * 1000:
+                if exp_after_sync - now_ms > refresh_window_ms:
                     return self._normalize_basic_auth(self._authorization)
                 if exp_after_sync <= now_ms:
                     raise RuntimeError("authorization 已过期")
@@ -959,11 +964,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                     self._aes_ecb_encrypt(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), self.REFRESH_TOKEN_AES_KEY.encode("utf-8"))
                 ).decode("utf-8")
                 refresh_resp = self._request_json(
-                    "POST",
-                    f"{self.USER_NJS_URL}/user/auth/refreshToken",
-                    headers=refresh_headers,
-                    json_body={"data": encrypted},
-                    timeout=30,
+                    "POST", f"{self.USER_NJS_URL}/user/auth/refreshToken",
+                    headers=refresh_headers, json_body={"data": encrypted}, timeout=30, _allow_auth_retry=False,
                 )
                 code = str((refresh_resp or {}).get("code") or "")
                 data = (refresh_resp or {}).get("data") or {}
@@ -1056,28 +1058,33 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         json_body: dict[str, Any] | None = None,
         data: Any = None,
         cookies: dict[str, str] | None = None,
-        timeout: int | float = 20,
-        session: requests.Session | None = None,
+        timeout: int | float = 20, session: requests.Session | None = None,
+        _auth_retry: bool = False, _allow_auth_retry: bool = True,
     ) -> Any:
-        self._throttle_request()
-        client = session or self._session
-        effective_timeout = self._effective_timeout(float(timeout))
-        request_kwargs: dict[str, Any] = {
-            "method": method,
-            "url": url,
-            "headers": headers,
-            "params": params,
-            "cookies": cookies,
-            "timeout": effective_timeout,
-        }
-        if data is None:
-            request_kwargs["json"] = json_body
-        else:
-            request_kwargs["data"] = data
-        req_method = request_kwargs.pop("method")
-        req_url = request_kwargs.pop("url")
-        resp = self._request_with_retry(req_method, req_url, session=client, **request_kwargs)
-        resp.raise_for_status()
+        # v3.0.0 (PB-13 / B-5): _request_with_retry 内置节流；401 强制单次刷新重放（刷新接口禁重入防死锁），失败保留原始 401/429
+        client, effective_timeout = session or self._session, self._effective_timeout(float(timeout))
+        request_kwargs: dict[str, Any] = {"headers": headers, "params": params, "cookies": cookies, "timeout": effective_timeout}
+        request_kwargs["json" if data is None else "data"] = json_body if data is None else data
+        resp = self._request_with_retry(method, url, session=client, **request_kwargs)
+        if getattr(resp, "status_code", None) == 401 and _allow_auth_retry and not _auth_retry and self._authorization and "refreshtoken" not in str(url).lower():
+            try:
+                refreshed_auth = self._refresh_authorization_token(force=True)
+                if refreshed_auth:
+                    new_headers = dict(headers) if isinstance(headers, dict) else None
+                    if new_headers is not None and any(k.lower() == "authorization" for k in new_headers):
+                        for k in list(new_headers):
+                            if k.lower() == "authorization":
+                                new_headers[k] = refreshed_auth
+                    return self._request_json(method, url, headers=new_headers, params=params, json_body=json_body, data=data, cookies=cookies, timeout=timeout, session=session, _auth_retry=True, _allow_auth_retry=False)
+            except Exception as ref_exc:
+                logger.warning("[cloud139] PB-13 401 自动续期失败，保留原始 401 响应: %s", ref_exc)
+        try:
+            resp.raise_for_status()
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status in (401, 403):
+                self._invalidate_dir_fid_cache()
+            raise
         try:
             return resp.json()
         except Exception as exc:
@@ -1095,19 +1102,9 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         timeout: int | float = 20,
         session: requests.Session | None = None,
     ) -> str:
-        self._throttle_request()
         client = session or self._session
         effective_timeout = self._effective_timeout(float(timeout))
-        resp = self._request_with_retry(
-            method,
-            url,
-            session=client,
-            headers=headers,
-            params=params,
-            data=data,
-            cookies=cookies,
-            timeout=effective_timeout,
-        )
+        resp = self._request_with_retry(method, url, session=client, headers=headers, params=params, data=data, cookies=cookies, timeout=effective_timeout)
         resp.raise_for_status()
         return resp.text or ""
 
@@ -1201,7 +1198,15 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         code = str((payload or {}).get("code") or "")
         success = bool((payload or {}).get("success"))
         if not success and code not in ("", "0", "0000"):
-            raise RuntimeError((payload or {}).get("desc") or (payload or {}).get("message") or f"hcy 接口错误: {code}")
+            msg = str((payload or {}).get("desc") or (payload or {}).get("message") or "").strip()
+            if code:
+                err_text = f"[code={code}] {msg}" if msg else f"[code={code}] hcy 接口错误"
+            else:
+                err_text = msg or "hcy 接口错误"
+            low = err_text.lower()
+            if any(k in low for k in ("401", "403", "token", "session", "unauthorized", "auth", "登录", "鉴权")):
+                self._invalidate_dir_fid_cache()
+            raise RuntimeError(err_text)
         return (payload or {}).get("data") if isinstance(payload, dict) and "data" in payload else payload
 
     def personal_kd_post(self, path: str, body: dict[str, Any], sign_catalog_id: str = "/") -> Any:
@@ -2497,7 +2502,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
             raise RuntimeError("缺少账号信息，无法登录果园")
         if not token:
             raise RuntimeError("缺少果园 token")
-        session = requests.Session()
+        session = self._apply_proxy_to_session(requests.Session())
         login_url = (
             f"{self.FRUIT_BASE_URL}login/caiyunsso.do?token={quote(token, safe='')}"
             f"&account={quote(account, safe='')}&targetSourceId={self.FRUIT_TARGET_SOURCE_ID}"
@@ -2827,8 +2832,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
 
     def _login_red_packet(self) -> dict[str, Any]:
         token = self._query_market_sso_token(self.RED_PACKET_SOURCE_ID)
-        resp = requests.post(
-            f"{self.RED_PACKET_BASE_URL}/ticket/login",
+        resp = self._request_with_account_proxy(
+            "POST", f"{self.RED_PACKET_BASE_URL}/ticket/login",
             headers=self._red_packet_login_headers(),
             json={"token": token, "sourceId": self.RED_PACKET_SOURCE_ID},
             timeout=self._effective_timeout(20),
@@ -3388,8 +3393,135 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {"list": []}}
 
+    def _ensure_dir_fid_cache_state(self) -> tuple[threading.Lock, OrderedDict[str, tuple[float, str]]]:
+        lock = getattr(self, "_dir_fid_cache_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._dir_fid_cache_lock = lock
+        cache = getattr(self, "_dir_fid_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._dir_fid_cache = cache
+        return lock, cache
+
+    @staticmethod
+    def _normalize_dir_cache_path(dir_path: str) -> str:
+        cleaned = re.sub(r"/{2,}", "/", f"/{str(dir_path or '').strip()}").rstrip("/")
+        return cleaned or "/"
+
+    def _invalidate_dir_fid_cache(self, path_prefix: str | None = None) -> None:
+        lock, cache = self._ensure_dir_fid_cache_state()
+        with lock:
+            if path_prefix is None:
+                cache.clear()
+                return
+            raw = str(path_prefix).strip()
+            if not raw:
+                cache.clear()
+                return
+            norm = self._normalize_dir_cache_path(raw)
+            if norm == "/":
+                cache.clear()
+                return
+            matched_paths = [k for k, (_, v) in cache.items() if k == norm or k.startswith(norm + "/") or v == raw]
+            for mp in list(matched_paths):
+                for k in list(cache.keys()):
+                    if k == mp or k.startswith(mp + "/"):
+                        cache.pop(k, None)
+
+    def _get_cached_dir_fid(self, clean_path: str) -> str | None:
+        norm = self._normalize_dir_cache_path(clean_path)
+        if norm == "/":
+            return "/"
+        lock, cache = self._ensure_dir_fid_cache_state()
+        now = time.monotonic()
+        with lock:
+            entry = cache.get(norm)
+            if entry is None:
+                return None
+            expires_at, fid = entry
+            if now < expires_at and fid:
+                cache.move_to_end(norm)
+                return fid
+            cache.pop(norm, None)
+            return None
+
+    def _set_cached_dir_fid(self, clean_path: str, fid: str) -> None:
+        norm = self._normalize_dir_cache_path(clean_path)
+        clean_fid = str(fid or "").strip()
+        if norm == "/" or not clean_fid or clean_fid in ("/", "0"):
+            return
+        lock, cache = self._ensure_dir_fid_cache_state()
+        with lock:
+            cache[norm] = (time.monotonic() + self._DIR_FID_CACHE_TTL_SECONDS, clean_fid)
+            cache.move_to_end(norm)
+            while len(cache) > self._DIR_FID_CACHE_MAXSIZE:
+                cache.popitem(last=False)
+
+    def _resolve_longest_cached_ancestor(self, segments: list[str]) -> tuple[int, str]:
+        for idx in range(len(segments), 0, -1):
+            prefix = "/" + "/".join(segments[:idx])
+            cached = self._get_cached_dir_fid(prefix)
+            if cached:
+                return idx, cached
+        return 0, "/"
+
+    _TRANSIENT_OR_AUTH_STATUS_RE = re.compile(r"\b(?:401|403|412|429|500|502|503|504)\b")
+
+    @classmethod
+    def _is_not_found_error(cls, exc: Exception) -> bool:
+        if isinstance(exc, FileNotFoundError):
+            return True
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status in (401, 403, 412, 429, 500, 502, 503, 504):
+            return False
+        if status == 404:
+            return True
+        msg = str(exc or "").lower()
+        if cls._TRANSIENT_OR_AUTH_STATUS_RE.search(msg) or any(
+            kw in msg
+            for kw in (
+                "timeout",
+                "timed out",
+                "connectionerror",
+                "bad gateway",
+                "service unavailable",
+                "gateway timeout",
+                "rate limit",
+                "too many requests",
+                "unauthorized",
+                "forbidden",
+                "鉴权",
+                "未登录",
+                "token",
+                "限流",
+            )
+        ):
+            return False
+        if any(
+            kw in msg
+            for kw in (
+                "not found",
+                "object not found",
+                "file not found",
+                "not exist",
+                "no such file",
+                "不存在",
+                "已被删除",
+            )
+        ):
+            return True
+        m = re.search(r"\[code=([^\]]+)\]", msg)
+        if m and m.group(1).strip() in {"404", "file_not_found", "object_not_found", "not_found", "00010004"}:
+            return True
+        return False
+
     def _find_child_folder(self, parent_id: str, folder_name: str) -> str:
         listing = self.ls_dir(parent_id, max_items=0)
+        if int((listing or {}).get("code", 1)) != 0:
+            code = (listing or {}).get("code")
+            msg = str((listing or {}).get("message") or "ls_dir failed")
+            raise RuntimeError(f"ls_dir failed code={code}: {msg}")
         for item in (((listing or {}).get("data") or {}).get("list") or []):
             if not item.get("dir"):
                 continue
@@ -3397,23 +3529,42 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 return str(item.get("fid") or "")
         return ""
 
+    def _mkdir_walk_from(self, segments: list[str], start_idx: int, start_parent_id: str) -> str:
+        parent_id = start_parent_id
+        for idx in range(start_idx, len(segments)):
+            name = segments[idx]
+            cur_path = "/" + "/".join(segments[: idx + 1])
+            exists = self._find_child_folder(parent_id, name)
+            if exists:
+                self._set_cached_dir_fid(cur_path, exists)
+                parent_id = exists
+                continue
+            body = {"parentFileId": parent_id or "/", "name": name, "type": "folder"}
+            data = self._personal_kd_post("/hcy/file/create", body, parent_id or "/")
+            new_fid = str((data or {}).get("fileId") or (data or {}).get("id") or "")
+            if not new_fid:
+                raise RuntimeError("创建目录失败")
+            self._set_cached_dir_fid(cur_path, new_fid)
+            parent_id = new_fid
+        return parent_id
+
     def mkdir(self, dir_path: str) -> Dict:
         try:
-            normalized = re.sub(r"/{2,}", "/", f"/{str(dir_path or '').strip()}").rstrip("/")
+            normalized = self._normalize_dir_cache_path(dir_path)
             if normalized in ("", "/"):
                 return {"code": 0, "message": "success", "data": {"fid": "0"}}
-            parent_id = "/"
-            for name in [seg for seg in normalized.split("/") if seg]:
-                exists = self._find_child_folder(parent_id, name)
-                if exists:
-                    parent_id = exists
-                    continue
-                body = {"parentFileId": parent_id or "/", "name": name, "type": "folder"}
-                data = self._personal_kd_post("/hcy/file/create", body, parent_id or "/")
-                new_fid = str((data or {}).get("fileId") or (data or {}).get("id") or "")
-                if not new_fid:
-                    raise RuntimeError("创建目录失败")
-                parent_id = new_fid
+            segments = [seg for seg in normalized.split("/") if seg]
+            start_idx, start_parent_id = self._resolve_longest_cached_ancestor(segments)
+            if start_idx == len(segments):
+                return {"code": 0, "message": "success", "data": {"fid": str(start_parent_id if start_parent_id != "/" else "0")}}
+            try:
+                parent_id = self._mkdir_walk_from(segments, start_idx, start_parent_id)
+            except Exception as exc:
+                if start_idx > 0 and self._is_not_found_error(exc):
+                    self._invalidate_dir_fid_cache("/" + "/".join(segments[:start_idx]))
+                    parent_id = self._mkdir_walk_from(segments, 0, "/")
+                else:
+                    raise
             return {"code": 0, "message": "success", "data": {"fid": str(parent_id if parent_id != "/" else "0")}}
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {}}
@@ -3421,6 +3572,7 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
     def rename(self, fid: str, file_name: str) -> Dict:
         try:
             data = self._personal_kd_post("/hcy/file/update", {"fileId": str(fid), "name": str(file_name)}, "/")
+            self._invalidate_dir_fid_cache()
             return {"code": 0, "message": "success", "data": data or {}}
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {}}
@@ -3440,25 +3592,48 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                         break
                     if status in ("failed", "3"):
                         raise RuntimeError("删除任务失败")
+            self._invalidate_dir_fid_cache()
             return {"code": 0, "message": "success", "data": {}}
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {}}
 
+    def _get_fids_walk(self, segments: list[str], start_idx: int, start_parent_id: str) -> tuple[bool, str]:
+        parent_id = start_parent_id
+        for idx in range(start_idx, len(segments)):
+            name = segments[idx]
+            cur_path = "/" + "/".join(segments[: idx + 1])
+            found = self._find_child_folder(parent_id, name)
+            if not found:
+                return False, ""
+            self._set_cached_dir_fid(cur_path, found)
+            parent_id = found
+        return True, parent_id
+
     def get_fids(self, file_paths: List[str]) -> List[Dict]:
         result: list[dict[str, str]] = []
         for path in file_paths or []:
-            normalized = re.sub(r"/{2,}", "/", f"/{str(path or '').strip()}").rstrip("/")
+            normalized = self._normalize_dir_cache_path(path)
             if normalized in ("", "/"):
                 result.append({"file_path": "/", "fid": "0"})
                 continue
-            parent_id = "/"
-            ok = True
-            for name in [seg for seg in normalized.split("/") if seg]:
-                found = self._find_child_folder(parent_id, name)
-                if not found:
-                    ok = False
-                    break
-                parent_id = found
+            segments = [seg for seg in normalized.split("/") if seg]
+            start_idx, start_parent_id = self._resolve_longest_cached_ancestor(segments)
+            if start_idx == len(segments):
+                result.append({"file_path": normalized, "fid": str(start_parent_id if start_parent_id != "/" else "0")})
+                continue
+            try:
+                ok, parent_id = self._get_fids_walk(segments, start_idx, start_parent_id)
+            except Exception as exc:
+                if start_idx > 0 and self._is_not_found_error(exc):
+                    self._invalidate_dir_fid_cache("/" + "/".join(segments[:start_idx]))
+                    try:
+                        ok, parent_id = self._get_fids_walk(segments, 0, "/")
+                    except Exception as retry_exc:
+                        logger.debug("[cloud139] get_fids retry failed path=%s err=%s", normalized, retry_exc)
+                        ok, parent_id = False, ""
+                else:
+                    logger.debug("[cloud139] get_fids failed path=%s err=%s", normalized, exc)
+                    ok, parent_id = False, ""
             if ok:
                 result.append({"file_path": normalized, "fid": str(parent_id if parent_id != "/" else "0")})
         return result
@@ -3480,6 +3655,8 @@ class Cloud139Adapter(BaseCloudDriveAdapter):
                 if direct_url:
                     return direct_url
         except Exception as primary_exc:
+            if self._is_not_found_error(primary_exc):
+                raise FileNotFoundError(str(primary_exc)) from primary_exc
             logger.debug("[139] /hcy/file/getDownloadUrl failed fid=%s err=%s, trying legacy downloadRequest", fid, primary_exc)
             # 回退旧版 orchestration personalCloud downloadRequest
             account_id = str(self._account or self._phone or self._username or "").strip()

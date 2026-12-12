@@ -13,11 +13,11 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, require_permissions
+from app.core.deps import CurrentUser, get_current_user_scoped, require_permissions, require_permissions_scoped
 from app.core.net_safety import get_client_ip
 from app.core.permissions import TASK_READ, TASK_WRITE
 from app.db.session import get_db
-from app.services import audit, file_manager, manual_organize_ops, media_sync_hooks, organize_records
+from app.services import audit, file_manager, manual_organize_ops, organize_hub_short_session, organize_records
 
 router = APIRouter()
 
@@ -42,6 +42,7 @@ class RecordDeleteExecuteIn(BaseModel):
     record_ids: list[str] = Field(default_factory=list)
     mode: Literal["record_only", "record_and_media", "thorough"] = "record_only"
     pause_related_tasks: bool = True
+    allow_permanent_delete: bool = False
 
 
 class ManualOrganizeItemIn(BaseModel):
@@ -148,6 +149,7 @@ class FileDeleteExecuteIn(BaseModel):
     items: list[FileDeleteItemIn] = Field(default_factory=list)
     mode: Literal["record_only", "record_and_media", "thorough"] = "record_and_media"
     pause_related_tasks: bool = True
+    allow_permanent_delete: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +183,17 @@ def api_list_organize_records(
     )
 
 
+@router.get("/records/work-items")
+def api_list_work_record_items(
+    work_key: str = Query(..., min_length=3, max_length=300),
+    limit: int = Query(default=500, ge=1, le=500),
+    db: Session = Depends(get_db),
+    _: CurrentUser = Depends(require_permissions(TASK_READ)),
+) -> dict[str, Any]:
+    """v3.3.1 (INV-52): 拉取单部作品全部整理记录明细（供整部重整不截断于 8 条）。"""
+    return organize_records.list_work_record_items(db, work_key=work_key, limit=limit)
+
+
 @router.post("/records/delete-preview")
 def api_preview_record_delete(
     body: RecordDeletePreviewIn,
@@ -198,32 +211,19 @@ def api_preview_record_delete(
 def api_execute_record_delete(
     request: Request,
     body: RecordDeleteExecuteIn,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(get_current_user_scoped),
+    _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
-    res = organize_records.execute_thorough_delete(
-        db,
+    return organize_hub_short_session.execute_thorough_delete_short_session(
         record_ids=body.record_ids,
         mode=body.mode,
         pause_related_tasks=body.pause_related_tasks,
-        deleted_by=_actor_username(user),
-        defer_media_sync=True,
-    )
-    pending_sync = res.pop("_media_sync_payload", None)
-    audit.write_audit_log(
-        db,
+        allow_permanent_delete=body.allow_permanent_delete,
+        actor_username=_actor_username(user),
         actor_user_id=_actor_user_id(user),
-        action=f"organize_hub.records.delete.{body.mode}",
-        target_type="organize_records",
-        target_id=",".join(body.record_ids[:5]),
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
     )
-    db.commit()
-    if isinstance(pending_sync, dict):
-        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
-    return res
 
 
 @router.get("/library-index")
@@ -259,47 +259,19 @@ def api_preview_manual_organize(
 def api_apply_manual_organize(
     request: Request,
     body: ManualOrganizeIn,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(get_current_user_scoped),
+    _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
-    payload = body.model_dump()
-    actor = _actor_username(user)
-    if body.async_mode:
-        res = manual_organize_ops.submit_manual_organize_job(payload, actor=actor)
-        audit.write_audit_log(
-            db,
-            actor_user_id=_actor_user_id(user),
-            action="organize_hub.manual_organize.apply_async",
-            target_type=body.storage_kind,
-            target_id=str(body.account_id or body.account_name or "local"),
-            ip=get_client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            success=True,
-        )
-        db.commit()
-        return res
-
-    res = organize_records.apply_manual_organize(
-        db,
-        payload,
-        actor=actor,
-        defer_media_sync=True,
-    )
-    pending_sync = res.pop("_media_sync_payload", None)
-    audit.write_audit_log(
-        db,
-        actor_user_id=_actor_user_id(user),
-        action="organize_hub.manual_organize.apply",
-        target_type=body.storage_kind,
+    return organize_hub_short_session.apply_manual_organize_short_session(
+        payload=body.model_dump(),
+        async_mode=body.async_mode,
+        storage_kind=body.storage_kind,
         target_id=str(body.account_id or body.account_name or "local"),
+        actor_username=_actor_username(user),
+        actor_user_id=_actor_user_id(user),
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
     )
-    db.commit()
-    if isinstance(pending_sync, dict):
-        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
-    return res
 
 
 @router.get("/manual-organize/state")
@@ -352,65 +324,45 @@ def api_list_organize_batches(
 def api_rollback_organize_batch(
     request: Request,
     batch_id: int,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(get_current_user_scoped),
+    _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
-    res = manual_organize_ops.rollback_organize_batch(
-        db,
+    return organize_hub_short_session.rollback_organize_batch_short_session(
         batch_id=batch_id,
-        actor=_actor_username(user),
-        defer_media_sync=True,
-    )
-    pending_sync = res.pop("_media_sync_payload", None)
-    audit.write_audit_log(
-        db,
+        actor_username=_actor_username(user),
         actor_user_id=_actor_user_id(user),
-        action="organize_hub.manual_organize.rollback",
-        target_type="manual_organize_batch",
-        target_id=str(batch_id),
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
     )
-    db.commit()
-    if isinstance(pending_sync, dict):
-        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
-    return res
 
 
 @router.post("/manual-scrape")
 def api_run_manual_scrape(
     request: Request,
     body: ManualScrapeIn,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(get_current_user_scoped),
+    _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
-    res = manual_organize_ops.run_manual_scrape(
-        db,
+    return organize_hub_short_session.run_manual_scrape_short_session(
+        body_kwargs={
+            "storage_kind": body.storage_kind,
+            "account_id": body.account_id,
+            "account_name": body.account_name,
+            "paths": body.paths,
+            "is_dirs": body.is_dirs,
+            "media_type": body.media_type,
+            "tmdb_id": body.tmdb_id,
+            "title": body.title,
+            "year": body.year,
+            "overwrite": body.overwrite,
+            "download_images": body.download_images,
+        },
         storage_kind=body.storage_kind,
-        account_id=body.account_id,
-        account_name=body.account_name,
-        paths=body.paths,
-        is_dirs=body.is_dirs,
-        media_type=body.media_type,
-        tmdb_id=body.tmdb_id,
-        title=body.title,
-        year=body.year,
-        overwrite=body.overwrite,
-        download_images=body.download_images,
-    )
-    audit.write_audit_log(
-        db,
+        target_id=f"{body.account_id or body.account_name or 'local'}:{len(body.paths)}",
         actor_user_id=_actor_user_id(user),
-        action="organize_hub.manual_scrape",
-        target_type=body.storage_kind,
-        target_id=f"{body.account_id or body.account_name or 'local'}:{len(body.paths)}"[:120],
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
     )
-    db.commit()
-    return res
 
 
 # ---------------------------------------------------------------------------
@@ -447,11 +399,9 @@ def api_search_storage_files(
     q: str = Query(default="", max_length=200),
     case_sensitive: bool = Query(default=False),
     cloud_live: bool = Query(default=False),
-    db: Session = Depends(get_db),
-    _: CurrentUser = Depends(require_permissions(TASK_READ)),
+    _: None = Depends(require_permissions_scoped(TASK_READ)),
 ) -> dict[str, Any]:
-    return file_manager.search_storage_files(
-        db,
+    return organize_hub_short_session.search_storage_files_short_session(
         source_key=source_key,
         path=path,
         q=q,
@@ -464,59 +414,35 @@ def api_search_storage_files(
 def api_mkdir_in_storage(
     request: Request,
     body: FileMkdirIn,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(get_current_user_scoped),
+    _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
-    res = file_manager.mkdir_in_storage(
-        db,
+    return organize_hub_short_session.mkdir_in_storage_short_session(
         source_key=body.source_key,
         parent_path=body.parent_path,
         name=body.name,
-    )
-    audit.write_audit_log(
-        db,
         actor_user_id=_actor_user_id(user),
-        action="organize_hub.files.mkdir",
-        target_type="storage",
-        target_id=f"{body.source_key}:{res.get('path') or body.name}"[:120],
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
     )
-    db.commit()
-    return res
 
 
 @router.post("/files/rename")
 def api_rename_in_storage(
     request: Request,
     body: FileRenameIn,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(get_current_user_scoped),
+    _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
-    res = file_manager.rename_in_storage(
-        db,
+    return organize_hub_short_session.rename_in_storage_short_session(
         source_key=body.source_key,
         path=body.path,
         fid=body.fid,
         new_name=body.new_name,
-        defer_media_sync=True,
-    )
-    pending_sync = res.pop("_media_sync_payload", None)
-    audit.write_audit_log(
-        db,
         actor_user_id=_actor_user_id(user),
-        action="organize_hub.files.rename",
-        target_type="storage",
-        target_id=f"{body.source_key}:{body.path}"[:120],
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
     )
-    db.commit()
-    if isinstance(pending_sync, dict):
-        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
-    return res
 
 
 @router.post("/files/evict-ghost")
@@ -559,30 +485,17 @@ def api_preview_storage_delete(
 def api_execute_storage_delete(
     request: Request,
     body: FileDeleteExecuteIn,
-    db: Session = Depends(get_db),
-    user: CurrentUser = Depends(require_permissions(TASK_WRITE)),
+    user: CurrentUser = Depends(get_current_user_scoped),
+    _: None = Depends(require_permissions_scoped(TASK_WRITE)),
 ) -> dict[str, Any]:
-    res = file_manager.execute_storage_delete(
-        db,
+    return organize_hub_short_session.execute_storage_delete_short_session(
         source_key=body.source_key,
         items=[it.model_dump() for it in body.items],
         mode=body.mode,
         pause_related_tasks=body.pause_related_tasks,
-        deleted_by=_actor_username(user),
-        defer_media_sync=True,
-    )
-    pending_sync = res.pop("_media_sync_payload", None)
-    audit.write_audit_log(
-        db,
+        allow_permanent_delete=body.allow_permanent_delete,
+        actor_username=_actor_username(user),
         actor_user_id=_actor_user_id(user),
-        action=f"organize_hub.files.delete.{body.mode}",
-        target_type="storage",
-        target_id=f"{body.source_key}:{len(body.items)}"[:120],
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        success=bool(res.get("ok")),
     )
-    db.commit()
-    if isinstance(pending_sync, dict):
-        media_sync_hooks.sync_after_storage_mutation(db, **pending_sync)
-    return res

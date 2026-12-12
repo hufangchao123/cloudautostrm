@@ -76,13 +76,20 @@ DL302_QUARK_WAN_STREAMING_KEY = "QuarkWanStreamingEnabled"
 DL302_QUARK_LAN_QUALITY_KEY = "QuarkLanDefaultQuality"
 DL302_QUARK_WAN_QUALITY_KEY = "QuarkWanDefaultQuality"
 DL302_QUARK_STREAMING_FALLBACK_KEY = "QuarkStreamingFallback"
+DL302_QUARK_M3U8_POLICY_KEY = "QuarkM3u8Policy"
 DL302_DL2_URL_TOKEN_KEY = "Dl2UrlToken"
+DL302_DL2_DEFAULT_MASTER_POLICY_KEY = "Dl2DefaultMasterPolicy"
+DL302_DL2_STICKY_SCOPE_KEY = "Dl2StickyScope"
+DL302_DL2_JIT_TIMEOUT_SEC_KEY = "Dl2JitTimeoutSec"
 DL2_ROUTE_STRATEGIES = ("priority", "weighted_rr", "smart", "sticky_ip")
+DL2_MASTER_PLAYBACK_POLICIES = ("master_fallback_only", "master_storage_only", "master_active")
+DL2_STICKY_SCOPES = ("auto", "client_ip", "client_ip_path", "device_id")
 QUARK_DOWNLOAD_APIS = ("auto", "tv", "web")
 QUARK_INTRANET_TRANSPORTS = ("auto", "redirect", "proxy")
 PAN123_TRANSPORTS = ("redirect", "proxy", "wan_proxy")
 QUARK_PLAY_MODES = ("all_streaming", "wan_streaming", "download")
 QUARK_STREAMING_FALLBACKS = ("fallback_raw", "strict")
+QUARK_M3U8_POLICIES = ("auto", "allow", "fallback_raw")
 QUARK_STREAMING_QUALITIES = ("4k", "super", "high", "low")
 _DL2_URL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{4,128}$")
 DL2_STRM_ALLOWED_DRIVE_TYPES = ("cloud189", "115", "cloud139", "123pan", "aliyun", "quark", "uc", "guangya")
@@ -179,7 +186,11 @@ def serialize_dl302_config_kv(payload: dict[str, object]) -> str:
         DL302_QUARK_LAN_QUALITY_KEY,
         DL302_QUARK_WAN_QUALITY_KEY,
         DL302_QUARK_STREAMING_FALLBACK_KEY,
+        DL302_QUARK_M3U8_POLICY_KEY,
         DL302_DL2_URL_TOKEN_KEY,
+        DL302_DL2_DEFAULT_MASTER_POLICY_KEY,
+        DL302_DL2_STICKY_SCOPE_KEY,
+        DL302_DL2_JIT_TIMEOUT_SEC_KEY,
     ):
         value = payload.get(key)
         if value is None:
@@ -231,7 +242,7 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     strm_sidecar_overwrite_raw = str(payload.get(DL302_STRM_SIDECAR_OVERWRITE_KEY, "") or "").strip().lower()
     strm_sidecar_overwrite_existing = strm_sidecar_overwrite_raw in {"1", "true", "yes", "on"}
     strm_auto_refresh_media_raw = str(payload.get(DL302_STRM_AUTO_REFRESH_MEDIA_KEY, "") or "").strip().lower()
-    strm_auto_refresh_media = strm_auto_refresh_media_raw in {"1", "true", "yes", "on"}
+    strm_auto_refresh_media = False if strm_auto_refresh_media_raw in {"0", "false", "no", "off"} else True
     strm_source_priority = str(payload.get(DL302_STRM_SOURCE_PRIORITY_KEY, "") or "").strip().lower() or "video_first"
     if strm_source_priority not in DL302_STRM_SOURCE_PRIORITIES:
         strm_source_priority = "video_first"
@@ -276,7 +287,21 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
     )
     if quark_streaming_fallback not in QUARK_STREAMING_FALLBACKS:
         quark_streaming_fallback = "fallback_raw"
+    quark_m3u8_policy = str(payload.get(DL302_QUARK_M3U8_POLICY_KEY, "") or "").strip().lower() or "auto"
+    if quark_m3u8_policy not in QUARK_M3U8_POLICIES:
+        quark_m3u8_policy = "auto"
     dl2_url_token = str(payload.get(DL302_DL2_URL_TOKEN_KEY, "") or "").strip()
+    dl2_default_master_policy = str(payload.get(DL302_DL2_DEFAULT_MASTER_POLICY_KEY, "") or "").strip().lower() or "master_fallback_only"
+    if dl2_default_master_policy not in DL2_MASTER_PLAYBACK_POLICIES:
+        dl2_default_master_policy = "master_fallback_only"
+    dl2_sticky_scope = str(payload.get(DL302_DL2_STICKY_SCOPE_KEY, "") or "").strip().lower() or "auto"
+    if dl2_sticky_scope not in DL2_STICKY_SCOPES:
+        dl2_sticky_scope = "auto"
+    raw_jit_t = str(payload.get(DL302_DL2_JIT_TIMEOUT_SEC_KEY, "") or "").strip()
+    try:
+        dl2_jit_timeout_sec = max(3, min(30, int(raw_jit_t))) if raw_jit_t else 10
+    except ValueError:
+        dl2_jit_timeout_sec = 10
     return {
         "proxy_url": proxy_url,
         "proxy_path_offset": proxy_path_offset,
@@ -309,7 +334,11 @@ def load_dl302_config(item: DL302Setting) -> dict[str, object]:
         "quark_lan_default_quality": quark_lan_default_quality,
         "quark_wan_default_quality": quark_wan_default_quality,
         "quark_streaming_fallback": quark_streaming_fallback,
+        "quark_m3u8_policy": quark_m3u8_policy,
         "dl2_url_token": dl2_url_token,
+        "dl2_default_master_policy": dl2_default_master_policy,
+        "dl2_sticky_scope": dl2_sticky_scope,
+        "dl2_jit_timeout_sec": dl2_jit_timeout_sec,
         "proxy_targets": parse_proxy_targets_json(getattr(item, "proxy_targets_json", None)),
     }
 
@@ -398,6 +427,7 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
         rewrite_playback_info = _parse_proxy_bool_lenient(raw_rewrite, default=True)
         raw_bypass_intranet = item.get("bypass_intranet")
         bypass_intranet = _parse_proxy_bool_lenient(raw_bypass_intranet, default=False)
+        block_download_endpoints = _parse_proxy_bool_lenient(item.get("block_download_endpoints"), default=False)
         raw_bypass_cidrs = item.get("bypass_cidrs")
         bypass_cidrs: list[str] = []
         if isinstance(raw_bypass_cidrs, (list, tuple)):
@@ -419,6 +449,7 @@ def parse_proxy_targets_json(raw: str | None) -> list[dict]:
             "rewrite_playback_info": rewrite_playback_info,
             "bypass_intranet": bypass_intranet,
             "bypass_cidrs": bypass_cidrs,
+            "block_download_endpoints": block_download_endpoints,
             "enabled": bool(item.get("enabled", True)),
         })
     return out
@@ -481,6 +512,9 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
         rewrite_playback_info = _parse_proxy_bool_strict(raw_rewrite, field_name="rewrite_playback_info", default=True)
         raw_bypass_intranet = item.get("bypass_intranet")
         bypass_intranet = _parse_proxy_bool_strict(raw_bypass_intranet, field_name="bypass_intranet", default=False)
+        block_download_endpoints = _parse_proxy_bool_strict(
+            item.get("block_download_endpoints"), field_name="block_download_endpoints", default=False
+        )
         raw_bypass_cidrs = item.get("bypass_cidrs")
         bypass_cidrs_raw: list[str] = []
         if isinstance(raw_bypass_cidrs, (list, tuple)):
@@ -512,6 +546,7 @@ def validate_proxy_targets(targets: list[dict] | None) -> str | None:
             "rewrite_playback_info": rewrite_playback_info,
             "bypass_intranet": bypass_intranet,
             "bypass_cidrs": bypass_cidrs,
+            "block_download_endpoints": block_download_endpoints,
             "enabled": enabled,
         })
     return json.dumps(out, ensure_ascii=False)
@@ -965,17 +1000,52 @@ def validate_strm_prefix_url(value: object) -> str | None:
     return text
 
 
+def _apply_dl2_multi_account_kv(current: dict[str, str], payload: dict[str, object]) -> None:
+    """校验并写入 v3.1.0 主/子号全局分流参数至 DL302Setting.config_kv。"""
+    if "dl2_default_master_policy" in payload:
+        val = payload.get("dl2_default_master_policy")
+        if val is None:
+            current.pop(DL302_DL2_DEFAULT_MASTER_POLICY_KEY, None)
+        else:
+            norm = str(val).strip().lower()
+            if norm not in DL2_MASTER_PLAYBACK_POLICIES:
+                raise bad_request("VALIDATION_ERROR", f"不支持的默认主号策略：{val}")
+            current[DL302_DL2_DEFAULT_MASTER_POLICY_KEY] = norm
+    if "dl2_sticky_scope" in payload:
+        val = payload.get("dl2_sticky_scope")
+        if val is None:
+            current.pop(DL302_DL2_STICKY_SCOPE_KEY, None)
+        else:
+            norm = str(val).strip().lower()
+            if norm not in DL2_STICKY_SCOPES:
+                raise bad_request("VALIDATION_ERROR", f"不支持的粘性作用域：{val}")
+            current[DL302_DL2_STICKY_SCOPE_KEY] = norm
+    if "dl2_jit_timeout_sec" in payload:
+        val = payload.get("dl2_jit_timeout_sec")
+        if val is None:
+            current.pop(DL302_DL2_JIT_TIMEOUT_SEC_KEY, None)
+        elif isinstance(val, bool):
+            raise bad_request("VALIDATION_ERROR", "JIT 物化超时时间（dl2_jit_timeout_sec）必须为 3–30 的整数")
+        else:
+            try:
+                num = int(val)
+            except (TypeError, ValueError) as exc:
+                raise bad_request("VALIDATION_ERROR", "JIT 物化超时时间（dl2_jit_timeout_sec）必须为 3–30 的整数") from exc
+            if num < 3 or num > 30:
+                raise bad_request("VALIDATION_ERROR", "JIT 物化超时时间（dl2_jit_timeout_sec）范围必须为 3–30 秒")
+            current[DL302_DL2_JIT_TIMEOUT_SEC_KEY] = str(num)
+
+
 def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Setting:
     item = get_or_create_dl302_setting(db)
     current = parse_dl302_config_kv(item.config_kv)
-
+    _apply_dl2_multi_account_kv(current, payload)
     if "proxy_url" in payload:
         proxy_url = validate_proxy_url(payload.get("proxy_url"))
         if proxy_url is None:
             current.pop(DL302_PROXY_URL_KEY, None)
         else:
             current[DL302_PROXY_URL_KEY] = proxy_url
-
     if "proxy_path_offset" in payload:
         value = payload.get("proxy_path_offset")
         if value is None:
@@ -1137,35 +1207,24 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
         else:
             current[DL302_DL2_PREFER_CACHED_ACCOUNT_KEY] = "true" if bool(value) else "false"
 
-    if "quark_download_api" in payload:
-        value = payload.get("quark_download_api")
-        if value is None:
-            current.pop(DL302_QUARK_DOWNLOAD_API_KEY, None)
-        else:
-            norm = str(value).strip().lower()
-            if norm not in QUARK_DOWNLOAD_APIS:
-                raise bad_request("VALIDATION_ERROR", f"不支持的夸克播放取链模式：{value}（仅支持 auto/tv/web）")
-            current[DL302_QUARK_DOWNLOAD_API_KEY] = norm
-
-    if "quark_intranet_transport" in payload:
-        value = payload.get("quark_intranet_transport")
-        if value is None:
-            current.pop(DL302_QUARK_INTRANET_TRANSPORT_KEY, None)
-        else:
-            norm = str(value).strip().lower()
-            if norm not in QUARK_INTRANET_TRANSPORTS:
-                raise bad_request("VALIDATION_ERROR", f"不支持的夸克传输策略：{value}（仅支持 auto/redirect/proxy）")
-            current[DL302_QUARK_INTRANET_TRANSPORT_KEY] = norm
-
-    if "pan123_transport" in payload:
-        value = payload.get("pan123_transport")
-        if value is None:
-            current.pop(DL302_PAN123_TRANSPORT_KEY, None)
-        else:
-            norm = str(value).strip().lower()
-            if norm not in PAN123_TRANSPORTS:
-                raise bad_request("VALIDATION_ERROR", f"不支持的 123 云盘播放传输策略：{value}（仅支持 redirect/proxy/wan_proxy）")
-            current[DL302_PAN123_TRANSPORT_KEY] = norm
+    for _field, _kv_key, _allowed, _label in (
+        ("quark_download_api", DL302_QUARK_DOWNLOAD_API_KEY, QUARK_DOWNLOAD_APIS, "夸克播放取链模式"),
+        ("quark_intranet_transport", DL302_QUARK_INTRANET_TRANSPORT_KEY, QUARK_INTRANET_TRANSPORTS, "夸克传输策略"),
+        ("pan123_transport", DL302_PAN123_TRANSPORT_KEY, PAN123_TRANSPORTS, "123 云盘播放传输策略"),
+        ("quark_lan_default_quality", DL302_QUARK_LAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "夸克内网默认画质"),
+        ("quark_wan_default_quality", DL302_QUARK_WAN_QUALITY_KEY, QUARK_STREAMING_QUALITIES, "夸克外网默认画质"),
+        ("quark_streaming_fallback", DL302_QUARK_STREAMING_FALLBACK_KEY, QUARK_STREAMING_FALLBACKS, "夸克无转码兜底策略"),
+        ("quark_m3u8_policy", DL302_QUARK_M3U8_POLICY_KEY, QUARK_M3U8_POLICIES, "夸克/UC m3u8 策略"),
+    ):
+        if _field in payload:
+            _val = payload.get(_field)
+            if _val is None:
+                current.pop(_kv_key, None)
+            else:
+                _norm = str(_val).strip().lower()
+                if _norm not in _allowed:
+                    raise bad_request("VALIDATION_ERROR", f"不支持的{_label}：{_val}（仅支持 {'/'.join(_allowed)}）")
+                current[_kv_key] = _norm
 
     if "quark_wan_streaming_enabled" in payload:
         value = payload.get("quark_wan_streaming_enabled")
@@ -1189,39 +1248,6 @@ def update_dl302_setting(db: Session, *, payload: dict[str, object]) -> DL302Set
                 )
             current[DL302_QUARK_PLAY_MODE_KEY] = norm
             current[DL302_QUARK_WAN_STREAMING_KEY] = "true" if norm in {"all_streaming", "wan_streaming"} else "false"
-
-    if "quark_lan_default_quality" in payload:
-        value = payload.get("quark_lan_default_quality")
-        if value is None:
-            current.pop(DL302_QUARK_LAN_QUALITY_KEY, None)
-        else:
-            norm = str(value).strip().lower()
-            if norm not in QUARK_STREAMING_QUALITIES:
-                raise bad_request("VALIDATION_ERROR", f"不支持的夸克内网默认画质：{value}（仅支持 4k/super/high/low）")
-            current[DL302_QUARK_LAN_QUALITY_KEY] = norm
-
-    if "quark_wan_default_quality" in payload:
-        value = payload.get("quark_wan_default_quality")
-        if value is None:
-            current.pop(DL302_QUARK_WAN_QUALITY_KEY, None)
-        else:
-            norm = str(value).strip().lower()
-            if norm not in QUARK_STREAMING_QUALITIES:
-                raise bad_request("VALIDATION_ERROR", f"不支持的夸克外网默认画质：{value}（仅支持 4k/super/high/low）")
-            current[DL302_QUARK_WAN_QUALITY_KEY] = norm
-
-    if "quark_streaming_fallback" in payload:
-        value = payload.get("quark_streaming_fallback")
-        if value is None:
-            current.pop(DL302_QUARK_STREAMING_FALLBACK_KEY, None)
-        else:
-            norm = str(value).strip().lower()
-            if norm not in QUARK_STREAMING_FALLBACKS:
-                raise bad_request(
-                    "VALIDATION_ERROR",
-                    f"不支持的夸克无转码兜底策略：{value}（仅支持 fallback_raw/strict）",
-                )
-            current[DL302_QUARK_STREAMING_FALLBACK_KEY] = norm
 
     if "dl2_url_token" in payload:
         value = payload.get("dl2_url_token")
@@ -1323,7 +1349,7 @@ def inspect_dl302_account_capability(account: DriveAccount) -> dict[str, object]
 
 
 def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
-    from app.services.dl302_cas import get_dl302_cas_task_summary
+    from app.services.dl302_cas import get_dl302_cas_task_summaries_batch
 
     accounts = db.execute(select(DriveAccount)).scalars().all()
     summary: dict[str, dict[str, object]] = {
@@ -1335,6 +1361,12 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
         }
         for code in DL302_OVERVIEW_DRIVE_TYPES
     }
+    account_ids = [
+        int(getattr(item, "id", 0) or 0)
+        for item in accounts
+        if str(getattr(item, "drive_type", "") or "") in summary and int(getattr(item, "id", 0) or 0) > 0
+    ]
+    cas_summaries = get_dl302_cas_task_summaries_batch(account_ids, db)
     for item in accounts:
         drive_type = str(getattr(item, "drive_type", "") or "")
         if drive_type not in summary:
@@ -1362,9 +1394,10 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
             dl2_weight = max(0, min(100, int(raw_w))) if raw_w not in (None, "") else 100
         except (TypeError, ValueError):
             dl2_weight = 100
+        acc_id = int(account_data.get("id") or 0)
         state["accounts"].append(
             {
-                "account_id": int(account_data.get("id") or 0),
+                "account_id": acc_id,
                 "account_name": str(account_data.get("name") or ""),
                 "drive_type": drive_type,
                 "drive_name": str(profile.get("drive_name") or AdapterRegistry.get_drive_type_meta(drive_type).get("drive_name") or drive_type),
@@ -1384,7 +1417,7 @@ def list_supported_dl302_drivers(db: Session) -> list[dict[str, object]]:
                 "supports_cas_source": bool(capability.get("supports_cas_source", capability.get("supports_cas", True))),
                 "supports_cas_target": bool(capability.get("supports_cas_target", False)),
                 "unsupported_reason": capability.get("unsupported_reason"),
-                "cas_task": get_dl302_cas_task_summary(int(account_data.get("id") or 0), db),
+                "cas_task": cas_summaries.get(acc_id),
             }
         )
 

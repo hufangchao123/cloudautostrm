@@ -42,7 +42,7 @@ class ResolvedMonitorStrategy:
 _STRATEGY_META: dict[str, tuple[str, str]] = {
     "life_event": (
         "115 生活事件 + 站内直推",
-        "通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次扫盘（需 115 App 开启「最近操作」；注：115 离线下载不会生成生活事件，监控 /云下载 或离线目录请使用「离线磁力目录」类型或选「倒序轮询 / 全树轮询」）。",
+        "通过 115 生活日志秒级感知上传/转存/改名/移动，无变更时 0 次扫盘（需 115 App 开启「最近操作」；注：115 离线下载不会生成生活事件，监控 /云下载 或离线目录请勾选「此目录含 115 离线下载」或使用离线磁力类型）。",
     ),
     "local_watch": (
         "本地实时监听 (inotify)",
@@ -57,8 +57,8 @@ _STRATEGY_META: dict[str, tuple[str, str]] = {
         "非根目录监控源优先走 xpan listall 按时间倒序批量拉取整棵子树，触顶或异常自动 Fail-Closed 回退标准遍历。",
     ),
     "recent_poll": (
-        "倒序轮询 + 站内直推",
-        "该网盘无官方事件推送；站内转存/离线完成后 8 秒自动直推唤醒整理，定时轮询仅作外部上传兜底。",
+        "站内直推 + 定时兜底",
+        "该网盘无官方事件推送；站内转存/离线完成后 8 秒自动直推定向快扫，定时轮询仅作外部上传与离线落盘兜底。",
     ),
     "full_poll": (
         "标准全树轮询",
@@ -144,8 +144,8 @@ def resolve_monitor_strategy(
         if stype == "offline" or _is_115_offline_dir(norm_dir):
             return ResolvedMonitorStrategy(
                 "recent_poll",
-                "倒序轮询 + 站内直推（115 离线目录避开生活事件）",
-                "115 离线下载不会生成生活事件；离线目录自动改走轻量目录轮询 + 系统内离线完成即时直推唤醒，避免漏检或等待 6 小时全量对账。",
+                "站内直推 + 定时兜底（115 离线目录避开生活事件）",
+                "115 离线下载不会生成生活事件；离线目录自动改走站内直推 + 定时兜底，避免漏检或等待 6 小时全量对账。",
             )
         label, hint = _STRATEGY_META["life_event"]
         return ResolvedMonitorStrategy("life_event", label, hint)

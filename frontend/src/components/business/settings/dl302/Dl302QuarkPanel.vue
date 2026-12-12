@@ -226,6 +226,18 @@ const {
               <option value="strict">严格仅转码（零下载额度消耗）</option>
             </select>
           </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[hsl(var(--foreground))]">HLS (.m3u8) 兼容策略（夸克/UC）</label>
+            <select
+              v-model="form.quark_m3u8_policy"
+              :disabled="!canWrite"
+              class="h-8 w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2 text-xs text-[hsl(var(--foreground))]"
+            >
+              <option value="auto">自动（渐进式容器优先非 m3u8 / 回退原画）</option>
+              <option value="allow">允许返回 .m3u8 转码流</option>
+              <option value="fallback_raw">遇 .m3u8 强制回退 TV/Web 原画</option>
+            </select>
+          </div>
         </div>
 
           </div>

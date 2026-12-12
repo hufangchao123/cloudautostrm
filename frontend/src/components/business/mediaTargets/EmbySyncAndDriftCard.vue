@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
+  AlertTriangle,
   Check,
   Copy,
   GitCompare,
   Loader2,
+  Plus,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -23,6 +25,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
+import { copyToClipboard } from '@/lib/clipboard'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import { useAuthStore } from '@/stores/auth'
 
@@ -39,14 +42,27 @@ const form = reactive({
   enabled: false,
   mode: 'clean_cache_only' as 'clean_cache_only' | 'trash_drive',
   token: '',
-  dry_run: true,
+  dry_run: false,
   debounce_seconds: 600,
   library_ids_text: '',
+  path_mappings: [] as Array<{ emby_prefix: string; local_prefix: string }>,
 })
+const showGuide = ref(false)
+const showRecentEvents = ref(false)
+
+function addPathMappingRow() {
+  form.path_mappings.push({ emby_prefix: '', local_prefix: '' })
+}
+
+function removePathMappingRow(idx: number) {
+  form.path_mappings.splice(idx, 1)
+}
 
 const driftLoading = ref(false)
 const driftActing = ref<'' | 'refresh_emby' | 'prune_stale_cache'>('')
 const driftReport = ref<EmbyDriftReport | null>(null)
+
+const hasPlainToken = computed(() => Boolean(generatedPlainToken.value || form.token.trim()))
 
 const callbackUrl = computed(() => {
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
@@ -62,9 +78,13 @@ async function loadWebhook() {
     form.enabled = Boolean(cfg.enabled)
     form.mode = cfg.mode === 'trash_drive' ? 'trash_drive' : 'clean_cache_only'
     form.token = ''
-    form.dry_run = cfg.dry_run ?? true
+    form.dry_run = cfg.token_configured ? Boolean(cfg.dry_run) : false
     form.debounce_seconds = Number(cfg.debounce_seconds ?? 600)
     form.library_ids_text = (cfg.library_ids || []).join(', ')
+    form.path_mappings = (cfg.path_mappings || []).map((m) => ({
+      emby_prefix: String(m.emby_prefix || ''),
+      local_prefix: String(m.local_prefix || ''),
+    }))
   } catch {
     // 非阻断
   } finally {
@@ -80,20 +100,33 @@ function generateRandomToken() {
   }
   form.token = out
   generatedPlainToken.value = out
-  toast.info('已生成新 Token，请点击「保存 Webhook 配置」后复制到 Emby 后台')
+  toast.info('已生成新 Token，点击「复制 URL」将自动保存并复制，也可手动保存配置')
 }
 
 async function copyCallbackUrl() {
-  try {
-    await navigator.clipboard.writeText(callbackUrl.value)
-    toast.success('已复制 Emby Webhook 回调地址')
-  } catch {
+  if (!hasPlainToken.value) {
+    if (webhookData.value?.token_configured) {
+      toast.info('安全策略不回显已保存的明文 Token；如需重新复制完整回调地址，请先点击「随机生成」')
+    } else {
+      toast.info('请先点击「随机生成」或输入自定义 Token 后再复制回调地址')
+    }
+    return
+  }
+  const needsSave = Boolean(form.token.trim())
+  if (needsSave) {
+    const saved = await saveWebhook({ silent: true })
+    if (!saved) return
+  }
+  const ok = await copyToClipboard(callbackUrl.value)
+  if (ok) {
+    toast.success(needsSave ? '已保存并复制 Emby Webhook 回调地址' : '已复制 Emby Webhook 回调地址')
+  } else {
     toast.error('复制失败，请手动复制')
   }
 }
 
-async function saveWebhook() {
-  if (!canWrite.value || webhookSaving.value) return
+async function saveWebhook(opts?: { silent?: boolean }): Promise<boolean> {
+  if (!canWrite.value || webhookSaving.value) return false
   webhookSaving.value = true
   try {
     const payload: Record<string, any> = {
@@ -105,6 +138,9 @@ async function saveWebhook() {
         .split(/[\r\n,;，；]+/)
         .map((s) => s.trim())
         .filter(Boolean),
+      path_mappings: form.path_mappings
+        .map((m) => ({ emby_prefix: m.emby_prefix.trim(), local_prefix: m.local_prefix.trim() }))
+        .filter((m) => m.emby_prefix && m.local_prefix),
     }
     if (form.token.trim()) {
       payload.token = form.token.trim()
@@ -113,9 +149,13 @@ async function saveWebhook() {
     const res = await updateEmbyWebhookConfig(payload)
     webhookData.value = res.config
     form.token = ''
-    toast.success('Emby 删除联动 Webhook 配置已保存')
+    if (!opts?.silent) {
+      toast.success('Emby 删除联动 Webhook 配置已保存')
+    }
+    return true
   } catch (err) {
     toast.error(extractErrorMessage(err, '保存 Emby Webhook 配置失败'))
+    return false
   } finally {
     webhookSaving.value = false
   }
@@ -175,7 +215,7 @@ onMounted(() => {
           <div>
             <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">Emby 删剧实时反向同步（Webhook）</h3>
             <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              在 Emby 手动删除剧集/电影时实时通知本系统清理缓存与台账，或联动移入网盘回收站（永不永久删除）
+              在 Emby 手动删除剧集/电影时实时通知本系统清理缓存与台账，或联动移入网盘回收站（不会彻底删除原文件）
             </p>
           </div>
         </div>
@@ -201,6 +241,15 @@ onMounted(() => {
               <option value="clean_cache_only">仅清理本地 STRM / 刮削索引 / 历史入库台账（安全推荐，不动网盘原文件）</option>
               <option value="trash_drive">联动移入网盘回收站 + 清理 STRM 与台账（需网盘支持回收站）</option>
             </select>
+            <div
+              v-if="form.mode === 'trash_drive'"
+              class="mt-1.5 flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300"
+            >
+              <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                风险提示：已开启「联动移入网盘回收站」且默认直接生效，在 Emby 中删除条目时将把对应云盘文件移入回收站。建议先确认权限与去抖窗口，必要时可临时勾选下方预演模式验证。
+              </span>
+            </div>
           </label>
 
           <div class="space-y-1 sm:col-span-2">
@@ -231,7 +280,8 @@ onMounted(() => {
               <span class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">Emby 后台 Webhooks 回调地址</span>
               <button
                 type="button"
-                class="inline-flex items-center gap-1 text-[11px] text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                class="inline-flex items-center gap-1 text-[11px] text-[hsl(var(--primary))] hover:underline cursor-pointer disabled:opacity-50"
+                :title="hasPlainToken ? '复制完整回调地址' : '当前未持有明文 Token，请先点击「随机生成」'"
                 @click="copyCallbackUrl"
               >
                 <Copy class="h-3 w-3" />
@@ -242,8 +292,58 @@ onMounted(() => {
               {{ callbackUrl }}
             </div>
             <p class="text-[10.5px] text-[hsl(var(--muted-foreground))]">
-              在 Emby 后台「插件 → Webhooks → 添加」填入上方地址，仅勾选 <code>项目已删除 / library.deleted</code> 即可。
+              在 Emby 后台「插件 → Webhooks → 添加」填入上方地址；配合神医助手（StrmAssistant）勾选 <code>deep.delete</code>，或使用 Emby 原生 <code>library.deleted</code>。
             </p>
+          </div>
+
+          <!-- v3.3.0 WP-3: 白话 3 步配置指南 -->
+          <div class="sm:col-span-2 rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3 py-2.5 text-[11px] space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-emerald-700 dark:text-emerald-300">
+                Emby + 神医助手（StrmAssistant）三端删除 3 步配置指南
+              </span>
+              <button
+                type="button"
+                class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="showGuide = !showGuide"
+              >
+                {{ showGuide ? '收起说明' : '展开 3 步说明' }}
+              </button>
+            </div>
+            <ol v-if="showGuide" class="list-decimal space-y-1 pl-4 leading-relaxed text-[hsl(var(--muted-foreground))]">
+              <li><strong class="text-[hsl(var(--foreground))]">本页准备</strong>：点击上方「随机生成」并保存密钥；先选「仅清理本地」或开启「预演模式」试用，确认后再切换「联动移入网盘回收站」（仅移入回收站或软删目录，绝不物理强删）；若 Emby 与本容器的 STRM 挂载前缀不同，在下方填一条路径映射。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">Emby 填回调</strong>：进入 Emby 后台「插件 → Webhooks → 添加 Webhook」，粘贴上方回调地址，请求格式保持 JSON。</li>
+              <li><strong class="text-[hsl(var(--foreground))]">勾选触发事件</strong>：若安装了神医助手（StrmAssistant），启用其「深度删除（<code>deep.delete</code>）」并向上述 Webhook 推送；未安装神医助手时，直接在 Emby Webhook 勾选原生「项目已删除（<code>library.deleted</code>）」即可。单集删除只清理对应单集，不会误删整剧。</li>
+            </ol>
+          </div>
+
+          <!-- 路径映射（可选） -->
+          <div class="sm:col-span-2 space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-medium text-[hsl(var(--muted-foreground))]">路径映射（Emby 内挂载路径 → 本容器 STRM 目录，同路径可留空）</span>
+              <button
+                type="button"
+                class="inline-flex items-center gap-0.5 text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer disabled:opacity-50"
+                :disabled="!canWrite"
+                @click="addPathMappingRow"
+              >
+                <Plus class="h-3 w-3" /> 添加映射
+              </button>
+            </div>
+            <div v-for="(row, idx) in form.path_mappings" :key="idx" class="flex items-center gap-1.5">
+              <Input v-model="row.emby_prefix" :disabled="!canWrite" class="h-8 flex-1 font-mono text-xs" placeholder="Emby 路径前缀，如 /media/strm" />
+              <span class="text-[hsl(var(--muted-foreground))]">→</span>
+              <Input v-model="row.local_prefix" :disabled="!canWrite" class="h-8 flex-1 font-mono text-xs" placeholder="本容器路径，如 /strm" />
+              <button
+                type="button"
+                class="icon-action h-7 w-7 shrink-0 text-red-500 hover:bg-red-500/10"
+                :disabled="!canWrite"
+                title="删除此映射"
+                @click="removePathMappingRow(idx)"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           <label class="space-y-1">
@@ -272,9 +372,9 @@ onMounted(() => {
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
           <label class="inline-flex items-center gap-2 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
             <input v-model="form.dry_run" type="checkbox" class="rounded" :disabled="!canWrite" />
-            <span>预演模式（dry_run，仅记录不真删）</span>
+            <span>预演模式（仅记录不真删）</span>
           </label>
-          <Button size="sm" class="h-8 rounded-xl text-xs" :disabled="!canWrite || webhookSaving" @click="saveWebhook">
+          <Button size="sm" class="h-8 rounded-xl text-xs" :disabled="!canWrite || webhookSaving" @click="saveWebhook()">
             <Loader2 v-if="webhookSaving" class="mr-1.5 h-3.5 w-3.5 animate-spin" />
             <Check v-else class="mr-1.5 h-3.5 w-3.5" />
             保存 Webhook 配置
@@ -283,13 +383,30 @@ onMounted(() => {
 
         <div
           v-if="webhookData?.last_event"
-          class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))] space-y-0.5"
+          class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2 text-[11px] text-[hsl(var(--muted-foreground))] space-y-1"
         >
           <div class="flex items-center justify-between gap-2">
-            <span class="font-medium text-[hsl(var(--foreground))]">最近一次回调：{{ webhookData.last_event.action }}</span>
-            <span>{{ webhookData.last_event.at }}</span>
+            <span class="font-medium text-[hsl(var(--foreground))]">最近一次回调：{{ webhookData.last_event.action }}（{{ webhookData.last_event.event }}）</span>
+            <div class="flex items-center gap-2">
+              <span>{{ webhookData.last_event.at }}</span>
+              <button
+                v-if="(webhookData.recent_events || []).length > 1"
+                type="button"
+                class="text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                @click="showRecentEvents = !showRecentEvents"
+              >
+                {{ showRecentEvents ? '收起历史' : `查看最近 ${webhookData.recent_events?.length} 条` }}
+              </button>
+            </div>
           </div>
           <div class="break-words">{{ webhookData.last_event.detail }}</div>
+          <div v-if="showRecentEvents && webhookData.recent_events?.length" class="mt-1.5 space-y-1 border-t border-[hsl(var(--border)/0.6)] pt-1.5">
+            <div v-for="(ev, eIdx) in webhookData.recent_events" :key="`${ev.at}-${eIdx}`" class="flex flex-wrap items-center justify-between gap-1 text-[10.5px]">
+              <span class="font-medium text-[hsl(var(--foreground))]">[{{ ev.event }}] {{ ev.action }}</span>
+              <span class="opacity-75">{{ ev.at }}</span>
+              <div class="w-full break-words opacity-90">{{ ev.detail }}</div>
+            </div>
+          </div>
         </div>
       </template>
     </div>

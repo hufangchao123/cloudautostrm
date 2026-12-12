@@ -16,6 +16,7 @@ import { Save, Play, Pause, XCircle, RefreshCw, Zap, ListChecks, Database, HardD
 import Dl302CasTaskDialog from '../Dl302CasTaskDialog.vue'
 import Dl302CasAutoCard from './Dl302CasAutoCard.vue'
 import Dl302CasAssetsCard from './Dl302CasAssetsCard.vue'
+import { useDriveTopologyMode } from '@/composables/useDriveTopologyMode'
 import { useDl302Context } from './useDl302State'
 
 const {
@@ -59,8 +60,30 @@ const {
 
 const casAccountKeyword = ref('')
 const casDriveFilter = ref('all')
+const topology = useDriveTopologyMode()
+const casForceExpanded = ref(false)
+const hasExistingCasData = computed(
+  () => Number(casEngine.value?.local_cas_files || 0) > 0 || Number(casEngine.value?.hash_cache_entries || 0) > 0,
+)
+const showSingleDriveCasGuide = computed(
+  () =>
+    topology.isReady.value
+    && topology.mode.value === 'single'
+    && !hasExistingCasData.value
+    && !casForceExpanded.value,
+)
 
 const casVisibleDrivers = computed(() => (drivers.value || []).filter((d) => d.code !== 'guangya'))
+
+const casBoundDrivers = computed(() =>
+  casVisibleDrivers.value.filter((d) => (d.accounts?.length || 0) > 0),
+)
+
+const casUnboundDrivers = computed(() =>
+  casVisibleDrivers.value.filter((d) => !(d.accounts?.length)),
+)
+
+const casSortedDrivers = computed(() => [...casBoundDrivers.value, ...casUnboundDrivers.value])
 
 const casFlatAccounts = computed(() =>
   casVisibleDrivers.value.flatMap((d) =>
@@ -73,6 +96,17 @@ const casFlatAccounts = computed(() =>
 )
 
 const useCompactCasTable = computed(() => casFlatAccounts.value.length >= 8)
+
+const effectiveCasDriveFilter = computed(() => {
+  if (casDriveFilter.value === 'all') return 'all'
+  const exists = casBoundDrivers.value.some((d) => d.code === casDriveFilter.value)
+  return exists ? casDriveFilter.value : 'all'
+})
+
+const filteredCasCardAccounts = computed(() => {
+  if (effectiveCasDriveFilter.value === 'all') return casFlatAccounts.value
+  return casFlatAccounts.value.filter((item) => item.driverCode === effectiveCasDriveFilter.value)
+})
 
 const filteredCasAccounts = computed(() => {
   const kw = casAccountKeyword.value.trim().toLowerCase()
@@ -88,6 +122,33 @@ const filteredCasAccounts = computed(() => {
 <template>
     <!-- ================= CAS 管理 ================= -->
     <div v-show="activeTab === 'cas' || (props.mode === 'policy' && policySubTab === 'cas')" class="w-full space-y-5">
+      <!-- 单盘且未启用 CAS 时的温和定位引导卡（存量已有 CAS 数据时自动完整展开不藏死） -->
+      <div
+        v-if="showSingleDriveCasGuide"
+        data-testid="single-drive-cas-guide"
+        class="rounded-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 space-y-3 text-xs"
+      >
+        <div class="flex items-start justify-between gap-3">
+          <div class="space-y-1">
+            <div class="text-sm font-semibold text-[hsl(var(--foreground))]">
+              CAS 跨盘秒传灾备（接入第 2 个不同网盘后自动发挥威力）
+            </div>
+            <p class="leading-relaxed text-[hsl(var(--muted-foreground))]">
+              您当前仅启用了 1 个网盘账号。接入第 2 个不同网盘（如 123 / 天翼 / 移动 / 115）后，CAS 可零流量将主盘影片秒传灾备至备源盘，主盘限速或维护时播放自动无感切换。
+            </p>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button size="sm" class="h-8 text-xs" @click="router.push('/drives')">
+            去添加第 2 个备源网盘
+          </Button>
+          <Button size="sm" variant="outline" class="h-8 text-xs" @click="casForceExpanded = true">
+            仍要查看完整 CAS 面板
+          </Button>
+        </div>
+      </div>
+
+      <template v-else>
       <div
         class="rounded-xl border p-4 text-xs leading-relaxed text-[hsl(var(--muted-foreground))] space-y-2"
         :class="casEngine?.native_enabled ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-amber-500/30 bg-amber-500/5'"
@@ -150,7 +211,7 @@ const filteredCasAccounts = computed(() => {
           <div>
             <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 文件生成目录</label>
             <Input v-model="form.cas_root_dir" placeholder="/cas" :disabled="!canWrite" />
-            <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">跨盘秒传副本与云端 .cas 清单的统一目录，所有驱动共用。</p>
+            <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">跨盘秒传副本与云端 .cas 清单的统一目录，所有网盘共用。</p>
           </div>
           <div>
             <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">CAS 并发任务数</label>
@@ -186,12 +247,12 @@ const filteredCasAccounts = computed(() => {
         </template>
       </SettingCard>
 
-      <!-- Driver groups -->
+      <!-- 网盘账号展示区 -->
       <div class="space-y-4">
         <div class="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h3 class="text-sm font-semibold text-[hsl(var(--foreground))]">
-              驱动账号
+              网盘账号
               <span v-if="casFlatAccounts.length" class="ml-1 text-xs font-normal text-[hsl(var(--muted-foreground))]">（共 {{ casFlatAccounts.length }} 个）</span>
             </h3>
             <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
@@ -208,14 +269,17 @@ const filteredCasAccounts = computed(() => {
               class="h-8 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))]"
             >
               <option value="all">全部网盘（{{ casFlatAccounts.length }}）</option>
-              <option v-for="d in casVisibleDrivers" :key="d.code" :value="d.code">
+              <option v-for="d in casSortedDrivers" :key="d.code" :value="d.code">
                 {{ d.drive_name }}（{{ d.accounts?.length || 0 }}）
               </option>
             </select>
           </div>
         </div>
 
-        <div v-if="!drivers.length" class="rounded-xl border border-dashed border-[hsl(var(--border))] py-12 text-center text-sm text-[hsl(var(--muted-foreground))]">暂无支持 302 的驱动账号</div>
+        <div v-if="!casFlatAccounts.length" class="rounded-xl border border-dashed border-[hsl(var(--border))] px-4 py-10 text-center space-y-2">
+          <div class="text-sm text-[hsl(var(--muted-foreground))]">当前暂无已绑定的支持 CAS 网盘账号</div>
+          <Button size="sm" variant="outline" @click="router.push('/drives')">前往「网盘账号」添加</Button>
+        </div>
 
         <!-- 8+ 账号自动切换紧凑滚动表，防止 30-50 账号卡片无限拉长页面 -->
         <div v-else-if="useCompactCasTable" class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
@@ -317,26 +381,51 @@ const filteredCasAccounts = computed(() => {
         </div>
 
         <template v-else>
-        <div v-for="driver in casVisibleDrivers" :key="driver.code" class="space-y-3">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="text-sm font-semibold text-[hsl(var(--foreground))]">{{ driver.drive_name }}</span>
-            <span class="rounded-full bg-[hsl(var(--muted))] px-2 py-0.5 text-[11px] text-[hsl(var(--muted-foreground))]">
-              账号 {{ driver.account_count }} · 启用 {{ driver.enabled_count }} · 默认 {{ driver.default_account_name || '-' }}
-            </span>
+          <!-- 仅对实际已绑定账号的网盘展示轻量筛选药丸（>= 2 种网盘时显示） -->
+          <div v-if="casBoundDrivers.length >= 2" class="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="effectiveCasDriveFilter === 'all' ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="casDriveFilter = 'all'"
+            >
+              全部 ({{ casFlatAccounts.length }})
+            </button>
+            <button
+              v-for="driver in casBoundDrivers"
+              :key="driver.code"
+              type="button"
+              class="rounded-full px-3 py-1 font-medium transition cursor-pointer"
+              :class="effectiveCasDriveFilter === driver.code ? 'bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))]' : 'border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]'"
+              @click="casDriveFilter = driver.code"
+            >
+              {{ driver.drive_name }} ({{ driver.accounts?.length || 0 }})
+            </button>
           </div>
-          <div v-if="driver.accounts?.length" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            <div v-for="account in driver.accounts" :key="account.account_id" class="flex flex-col gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 shadow-sm transition-shadow hover:shadow-md">
+
+          <!-- 统一响应式网格平铺全部真实账号，零空虚线框占位 -->
+          <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            <div
+              v-for="{ driverName, account } in filteredCasCardAccounts"
+              :key="account.account_id"
+              class="flex flex-col gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-4 shadow-sm transition-shadow hover:shadow-md"
+            >
               <!-- header -->
               <div class="flex items-start gap-3">
                 <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[hsl(var(--primary))]/10 text-[hsl(var(--primary))]">
                   <HardDrive class="h-4 w-4" />
                 </div>
                 <div class="min-w-0 flex-1">
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="shrink-0 rounded-md bg-[hsl(var(--primary))]/12 px-1.5 py-0.5 text-[10.5px] font-medium text-[hsl(var(--primary))]">
+                      {{ driverName || account.drive_name }}
+                    </span>
                     <span class="truncate text-sm font-semibold text-[hsl(var(--foreground))]">{{ account.account_name }}</span>
                     <span v-if="account.is_default" class="shrink-0 rounded-full bg-[hsl(var(--secondary))] px-1.5 py-0 text-[10px] text-[hsl(var(--secondary-foreground))]">默认</span>
                   </div>
-                  <div class="truncate text-xs text-[hsl(var(--muted-foreground))]">{{ account.nickname || account.username || '未命名账号' }} · {{ account.drive_name }}</div>
+                  <div class="mt-0.5 truncate text-xs text-[hsl(var(--muted-foreground))]">
+                    {{ account.nickname || account.username || '未命名账号' }}
+                  </div>
                 </div>
               </div>
               <!-- status pills -->
@@ -437,10 +526,26 @@ const filteredCasAccounts = computed(() => {
               </div>
             </div>
           </div>
-          <div v-else class="rounded-xl border border-dashed border-[hsl(var(--border))] py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">当前驱动下暂无账号</div>
-        </div>
+
+          <!-- 未绑定账号的支持网盘：极克制单行浅灰提示收尾 -->
+          <div
+            v-if="casUnboundDrivers.length"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[hsl(var(--muted)/0.35)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]"
+          >
+            <span>
+              其余支持网盘（{{ casUnboundDrivers.map((d) => d.drive_name).join('、') }}）尚未绑定账号，可前往「网盘账号」按需添加
+            </span>
+            <button
+              type="button"
+              class="shrink-0 font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+              @click="router.push('/drives')"
+            >
+              前往「网盘账号」
+            </button>
+          </div>
         </template>
       </div>
+      </template>
     </div>
 
   <!-- CAS task dialog -->
@@ -451,7 +556,7 @@ const filteredCasAccounts = computed(() => {
     @close="taskDialog.open = false"
   />
 
-  <!-- 生成 CAS 确认弹窗（默认开启 fast_compute，支持勾选强制重新流式算哈希） -->
+  <!-- 生成 CAS 确认弹窗（默认开启快速计算模式，支持勾选强制重新流式算哈希） -->
   <AlertDialog
     :open="fastComputeDialog.open"
     @update:open="(v: boolean) => { if (!v) { fastComputeDialog.open = false; fastComputeDialog.account = null; fastComputeDialog.forceRehash = false } }"
@@ -462,7 +567,7 @@ const filteredCasAccounts = computed(() => {
           生成 CAS 数据{{ fastComputeDialog.account?.account_name ? ` · ${fastComputeDialog.account.account_name}` : '' }}
         </AlertDialogTitle>
         <AlertDialogDescription>
-          默认启用快速计算（fast_compute = true）：优先复用本地哈希缓存与网盘原生文件指纹免整片下载，拿不到指纹或缓存未命中时自动流式计算并向其余启用网盘秒传备源。
+          默认启用快速计算模式：优先复用本地哈希缓存与网盘原生文件指纹免整片下载，拿不到指纹或缓存未命中时自动流式计算并向其余启用网盘秒传备源。
         </AlertDialogDescription>
       </AlertDialogHeader>
       <label class="flex items-start gap-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.35)] px-3 py-2.5 text-xs cursor-pointer select-none">
@@ -474,7 +579,7 @@ const filteredCasAccounts = computed(() => {
         <span class="space-y-0.5">
           <span class="block font-medium text-[hsl(var(--foreground))]">强制重新流式算哈希</span>
           <span class="block text-[11px] text-[hsl(var(--muted-foreground))]">
-            默认不勾选；勾选后将跳过本地哈希缓存与网盘原生哈希（传入 fast_compute: false），强制重新流式下载校验。
+            默认不勾选；勾选后将关闭快速计算模式，跳过本地哈希缓存与网盘原生哈希，强制重新流式下载校验。
           </span>
         </span>
       </label>
@@ -501,7 +606,7 @@ const filteredCasAccounts = computed(() => {
       </AlertDialogHeader>
       <div class="space-y-3 py-2 text-xs">
         <div class="space-y-1">
-          <label class="font-medium text-[hsl(var(--foreground))]">作品目录路径（dir_paths，可选）</label>
+          <label class="font-medium text-[hsl(var(--foreground))]">作品目录路径（可选）</label>
           <textarea
             v-model="scopedCasDialog.dirPathsText"
             rows="2"
@@ -510,7 +615,7 @@ const filteredCasAccounts = computed(() => {
           />
         </div>
         <div class="space-y-1">
-          <label class="font-medium text-[hsl(var(--foreground))]">指定视频文件路径（file_paths，可选）</label>
+          <label class="font-medium text-[hsl(var(--foreground))]">指定视频文件路径（可选）</label>
           <textarea
             v-model="scopedCasDialog.filePathsText"
             rows="2"
@@ -527,7 +632,7 @@ const filteredCasAccounts = computed(() => {
           <span class="space-y-0.5">
             <span class="block font-medium text-[hsl(var(--foreground))]">强制重新流式算哈希</span>
             <span class="block text-[11px] text-[hsl(var(--muted-foreground))]">
-              默认不勾选，优先复用本地哈希缓存与网盘原生指纹（fast_compute: true）；勾选后强制重新流式计算（fast_compute: false）。
+              默认不勾选，优先启用快速计算模式复用本地哈希缓存与网盘原生指纹；勾选后关闭快速计算模式，强制重新流式计算。
             </span>
           </span>
         </label>

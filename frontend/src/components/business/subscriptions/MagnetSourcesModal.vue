@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, reactive, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { reactive, ref, watch } from 'vue'
 import { ExternalLink, Loader2, Magnet, Save, X } from 'lucide-vue-next'
 import { http } from '@/api/http'
 import { fetchMagnetPresets, type MagnetPreset } from '@/api/magnetTelegram'
@@ -98,42 +99,26 @@ async function saveSearchSource(key: 'torznab' | 'magnet_rss') {
   }
 }
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open) {
-    emit('close')
-  }
-}
-
 watch(
   () => props.open,
   (isOpen) => {
     torznabForm.token = ''
     if (isOpen) {
-      window.addEventListener('keydown', handleKeydown)
       void loadSources()
-    } else {
-      window.removeEventListener('keydown', handleKeydown)
     }
   },
   { immediate: true },
 )
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown)
-})
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-      role="dialog"
-      aria-modal="true"
-      aria-label="磁力搜索源配置"
-      @click.self="emit('close')"
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-50"
+      @close="emit('close')"
     >
-      <div class="modal-surface flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <!-- 顶栏 -->
         <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
           <div class="flex min-w-0 items-center gap-3">
@@ -226,7 +211,5 @@ onBeforeUnmount(() => {
           </RouterLink>
           <Button variant="outline" size="sm" class="rounded-full" @click="emit('close')">关闭</Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

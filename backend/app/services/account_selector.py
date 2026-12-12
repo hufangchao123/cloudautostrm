@@ -300,6 +300,7 @@ def _detect_drive_type_for_task(task: Any) -> str:
 
 def _load_db_candidates(db: Session) -> list[dict[str, Any]]:
     from app.models.drive_account import DriveAccount
+    from app.services.drive_account_roles import get_account_role
 
     rows = (
         db.execute(
@@ -321,6 +322,7 @@ def _load_db_candidates(db: Session) -> list[dict[str, Any]]:
                 "is_default": bool(getattr(row, "is_default", False)),
                 "runtime_status": str(getattr(row, "runtime_status", "") or "").strip().lower(),
                 "free_ratio": extract_free_ratio_from_profile_json(getattr(row, "profile_json", None)),
+                "account_role": get_account_role(row),
                 "account": row,
             }
         )
@@ -450,7 +452,12 @@ def select_for_task(
     if not target_dt:
         return None
 
-    same_type = [c for c in pool if str(c.get("drive_type") or "").strip().lower() == target_dt]
+    same_type = [
+        c
+        for c in pool
+        if str(c.get("drive_type") or "").strip().lower() == target_dt
+        and str(c.get("account_role") or "standalone").strip().lower() != "sub_player"
+    ]
     if not same_type:
         return None
 

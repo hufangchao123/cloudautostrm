@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import {
   Activity,
   AlertTriangle,
@@ -338,18 +339,16 @@ async function handleBatchToggle(enabled: boolean) {
 }
 
 async function copyNodeId(nodeId: string) {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      await navigator.clipboard.writeText(nodeId)
-    }
-    copiedNodeId.value = nodeId
-    toast.success('已复制节点 ID')
-    setTimeout(() => {
-      if (copiedNodeId.value === nodeId) copiedNodeId.value = null
-    }, 1800)
-  } catch {
+  const ok = await copyToClipboard(nodeId)
+  if (!ok) {
     toast.error('复制失败，请手动选中复制')
+    return
   }
+  copiedNodeId.value = nodeId
+  toast.success('已复制节点 ID')
+  setTimeout(() => {
+    if (copiedNodeId.value === nodeId) copiedNodeId.value = null
+  }, 1800)
 }
 
 onMounted(() => {

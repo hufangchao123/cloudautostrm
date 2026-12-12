@@ -54,6 +54,7 @@ export async function createDriveAccount(payload: {
   is_default: boolean
   priority?: number
   capacity_warning_threshold?: number
+  promote_master_account_id?: number | null
 }) {
   const { data } = await http.post<DriveAccountItem>('/drive-accounts', payload)
   return data
@@ -99,10 +100,17 @@ export async function setDriveAccountDefault(accountId: number) {
   return data
 }
 
-export async function deleteDriveAccount(accountId: number, force = false) {
-  const { data } = await http.delete<{ ok: boolean; disabled?: Record<string, number> }>(
+export async function deleteDriveAccount(accountId: number, force = false, demoteSubPlayers = false) {
+  const params: Record<string, boolean> = {}
+  if (force) params.force = true
+  if (demoteSubPlayers) params.demote_sub_players = true
+  const { data } = await http.delete<{
+    ok: boolean
+    disabled?: Record<string, number>
+    demoted_sub_players?: Array<{ account_id: number; drive_type: string; account_name: string }>
+  }>(
     `/drive-accounts/${accountId}`,
-    { params: force ? { force: true } : undefined },
+    { params: Object.keys(params).length ? params : undefined },
   )
   return data
 }

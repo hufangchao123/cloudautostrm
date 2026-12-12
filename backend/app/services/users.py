@@ -9,6 +9,7 @@ from app.models.refresh_token import RefreshToken
 from app.models.role import Role
 from app.models.user import User
 from app.services.auth import ensure_password_policy
+from app.services.user_ui_preferences import delete_user_ui_preferences
 
 ADMIN_ROLE_NAME = "admin"
 
@@ -160,6 +161,7 @@ def delete_user(
         raise bad_request("LAST_ADMIN_PROTECTED", "至少需要保留一个启用的管理员账号")
 
     db.execute(sa_delete(RefreshToken).where(RefreshToken.user_id == user.id))
+    delete_user_ui_preferences(db, user_id=user.id)
     user.roles = []
     db.flush()
     db.delete(user)

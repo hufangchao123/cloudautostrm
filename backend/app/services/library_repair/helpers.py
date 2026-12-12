@@ -340,12 +340,16 @@ def _run_scoped_strm_scrape(
 
 
 def _refresh_emby_targets(db: Session, *, paths: list[str]) -> dict[str, Any]:
-    """通知已启用的外部媒体库（Emby/Plex/飞牛）刷新指定路径。"""
+    """v2.66.0: 严格按指定目录局部刷新外部媒体库（空路径跳过，严禁退化为全服 /Library/Refresh）。"""
     try:
         from app.services.media_post.refresh import refresh_all_enabled
+        from app.services.storage_mutation_bus import emit_simple_mutation
 
         uniq_dirs = sorted({_norm_root(posixpath.dirname(p)) for p in paths if str(p or "").strip()})
-        res = refresh_all_enabled(db, paths=uniq_dirs or None, trigger="library_repair")
+        if not uniq_dirs:
+            return {"ok": True, "skipped": True, "reason": "no_changed_dirs"}
+        emit_simple_mutation(source="library_repair", ops=["rename"], paths=uniq_dirs, rebuild_strm=False, refresh_media=False)
+        res = refresh_all_enabled(db, paths=uniq_dirs, trigger="library_repair")
         db.commit()
         return res
     except Exception as exc:

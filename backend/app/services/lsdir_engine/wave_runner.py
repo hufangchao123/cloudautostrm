@@ -15,6 +15,7 @@ from app.extensions.runtime.drive_op import (
     classify_drive_error,
     infer_adapter_channel,
 )
+from app.services.cache_freshness_coordinator import yield_if_p0_waiting
 from app.services.drive_account_lsdir_cache import is_path_excluded
 from app.services.drive_accounts import utc_naive_now
 from app.services.lsdir_engine.cliff_guard import record_and_alert_protocol_drift
@@ -335,11 +336,11 @@ def run_bfs_scan_waves(
         return stats
 
     while queue or len(batch_buffer) > 0 or (dead_letter_dirs and dead_letter_round < scan_mod._DEAD_LETTER_RECOVERY_ROUNDS):
+        yield_if_p0_waiting(int(account_id), max_wait_s=2.0)
         if scan_mod._is_pause_requested(account_id, cancel_event):
             if dead_letter_dirs:
                 for dl_fid, dl_spec, dl_vkey, _dl_err in reversed(dead_letter_dirs):
-                    visited_paths.pop(dl_vkey, None)
-                    queue.appendleft((dl_fid, dl_spec))
+                    visited_paths.pop(dl_vkey, None); queue.appendleft((dl_fid, dl_spec))
                 dead_letter_dirs.clear()
             return _handle_manual_pause()
         if not queue and len(batch_buffer) > 0:

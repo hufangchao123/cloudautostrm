@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
+import CronPresetInput from '@/components/ui/CronPresetInput.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
-import { RefreshCw, X, Trash2, Timer, Loader2, Copy, Download, HelpCircle } from 'lucide-vue-next'
+import { RefreshCw, X, Trash2, Timer, Loader2, Copy, Download } from 'lucide-vue-next'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
@@ -22,7 +25,7 @@ import {
   setTMDBCacheTTL,
 } from '@/api/tmdbCache'
 import type { TMDBCacheItem, TMDBCacheListItem, TMDBCacheSchedulerSetting, TMDBCacheStatus } from '@/types/tmdbCache'
-import { validateCrontab5, validateTimezone } from '@/utils/cron'
+import { validateCrontab5, validateTimezone } from '@/lib/cron'
 import { parseServerDate } from '@/lib/datetime'
 
 const { toast } = useToast()
@@ -378,21 +381,10 @@ const drawerPayloadText = computed(() => {
 async function copyDrawerPayloadRaw() {
   const text = String(drawerPayloadRaw.value || '')
   if (!text) return
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text)
-    } else {
-      const textarea = document.createElement('textarea')
-      textarea.value = text
-      textarea.style.position = 'fixed'
-      textarea.style.opacity = '0'
-      document.body.appendChild(textarea)
-      textarea.select()
-      document.execCommand('copy')
-      document.body.removeChild(textarea)
-    }
+  const ok = await copyToClipboard(text)
+  if (ok) {
     toast.success('缓存数据已复制')
-  } catch {
+  } else {
     toast.error('复制失败')
   }
 }
@@ -432,7 +424,7 @@ async function submitTTL() {
       toast.info('未找到缓存条目（可能尚未写入缓存）')
       return
     }
-    toast.success('已更新 TTL')
+    toast.success('已更新缓存有效期')
     ttlDialog.visible = false
     await loadList()
     if (drawer.visible && drawer.row && drawer.row.tmdb_id === ttlDialog.tmdbId && drawer.row.media_type === ttlDialog.mediaType) {
@@ -488,9 +480,15 @@ async function confirmDelete() {
 
 const MEDIA_OPTIONS: { label: string; value: MediaType }[] = [
   { label: '全部', value: '' },
-  { label: 'tv', value: 'tv' },
-  { label: 'movie', value: 'movie' },
+  { label: '剧集', value: 'tv' },
+  { label: '电影', value: 'movie' },
 ]
+
+function mediaTypeLabel(mt?: string | null): string {
+  if (mt === 'tv') return '剧集'
+  if (mt === 'movie') return '电影'
+  return mt || '-'
+}
 const TTL_UNITS: { label: string; value: TTLUnit }[] = [
   { label: '分钟', value: 'minute' },
   { label: '小时', value: 'hour' },
@@ -573,7 +571,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <Input v-model="query.keyword" placeholder="标题关键词" class="h-8 w-full text-sm sm:w-48" @keyup.enter="searchList" />
-        <Input v-model="query.status" placeholder="status（精确匹配）" class="h-8 w-full text-sm sm:w-44" @keyup.enter="searchList" />
+        <Input v-model="query.status" placeholder="状态（精确匹配）" class="h-8 w-full text-sm sm:w-44" @keyup.enter="searchList" />
         <label class="flex cursor-pointer items-center gap-1.5 text-sm text-[hsl(var(--foreground))]">
           <input type="checkbox" v-model="query.expiredOnly" class="h-3.5 w-3.5 rounded border-[hsl(var(--border))]" @change="searchList" />
           仅过期
@@ -593,8 +591,8 @@ onBeforeUnmount(() => {
               <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">标题</th>
               <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">年</th>
               <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">状态</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">expires_at</th>
-              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">fail</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">过期时间</th>
+              <th class="px-3 py-2 text-left font-medium text-[hsl(var(--muted-foreground))]">失败</th>
               <th class="px-3 py-2 text-right font-medium text-[hsl(var(--muted-foreground))]">操作</th>
             </tr>
           </thead>
@@ -607,7 +605,7 @@ onBeforeUnmount(() => {
               class="cursor-pointer border-b border-[hsl(var(--border))] last:border-b-0 hover:bg-[hsl(var(--muted))]/30"
               @dblclick="openDrawer(row)"
             >
-              <td class="px-3 py-2 text-[hsl(var(--foreground))]">{{ row.media_type }}</td>
+              <td class="px-3 py-2 text-[hsl(var(--foreground))]">{{ mediaTypeLabel(row.media_type) }}</td>
               <td class="px-3 py-2 text-[hsl(var(--muted-foreground))]">{{ row.tmdb_id }}</td>
               <td class="px-3 py-2">
                 <div class="font-medium text-[hsl(var(--foreground))]">{{ row.display_title || '-' }}</div>
@@ -621,7 +619,7 @@ onBeforeUnmount(() => {
                 <div class="flex justify-end gap-1">
                   <Button variant="ghost" size="sm" class="h-7 px-2 text-xs" @click.stop="openDrawer(row)">详情</Button>
                   <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0" title="强制刷新" @click.stop="refreshRow(row)"><RefreshCw class="h-3.5 w-3.5" /></Button>
-                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0" title="设置 TTL" @click.stop="openTTLDialog(row)"><Timer class="h-3.5 w-3.5" /></Button>
+                  <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0" title="设置缓存有效期" @click.stop="openTTLDialog(row)"><Timer class="h-3.5 w-3.5" /></Button>
                   <Button v-if="canWrite" variant="ghost" size="sm" class="h-7 w-7 p-0 text-red-500 hover:text-red-600" title="删除" @click.stop="openDeleteDialog(row)"><Trash2 class="h-3.5 w-3.5" /></Button>
                 </div>
               </td>
@@ -682,7 +680,7 @@ onBeforeUnmount(() => {
 
       <!-- Quick locate -->
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-5 shadow-sm">
-        <div class="text-sm font-semibold text-[hsl(var(--foreground))]">快速定位（按 tmdb_id）</div>
+        <div class="text-sm font-semibold text-[hsl(var(--foreground))]">快速定位（按 TMDB ID）</div>
         <p class="mt-1 text-xs text-[hsl(var(--muted-foreground))]">用于排查单个条目的缓存状态，支持查询与强制刷新。</p>
         <div class="mt-4 flex flex-wrap items-end gap-4">
           <div>
@@ -697,12 +695,12 @@ onBeforeUnmount(() => {
                   : 'text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--muted))]'"
                 @click="quick.mediaType = (mt as 'tv' | 'movie')"
               >
-                {{ mt }}
+                {{ mediaTypeLabel(mt) }}
               </button>
             </div>
           </div>
           <div>
-            <div class="mb-1 text-xs text-[hsl(var(--muted-foreground))]">tmdb_id</div>
+            <div class="mb-1 text-xs text-[hsl(var(--muted-foreground))]">TMDB ID</div>
             <Input
               type="number"
               min="1"
@@ -716,10 +714,10 @@ onBeforeUnmount(() => {
           <Button size="sm" class="h-8 text-xs" :disabled="!canWrite || quick.loading || !quick.tmdbId" @click="quickRefresh">强刷</Button>
         </div>
         <div v-if="quick.status" class="mt-3 space-y-1 rounded-lg bg-[hsl(var(--muted))]/40 p-3 text-xs text-[hsl(var(--muted-foreground))]">
-          <div>configured：{{ quick.status.configured ? 'true' : 'false' }} / exists：{{ quick.status.exists ? 'true' : 'false' }}</div>
+          <div>已配置：{{ quick.status.configured ? '是' : '否' }} / 存在缓存：{{ quick.status.exists ? '是' : '否' }}</div>
           <div v-if="quick.status.display_title">标题：{{ quick.status.display_title }}（{{ quick.status.year || '-' }}）</div>
-          <div v-if="quick.status.expires_at">expires_at：{{ fmtTime(quick.status.expires_at) }}</div>
-          <div v-if="quick.status.last_error" class="text-red-500">last_error：{{ quick.status.last_error }}</div>
+          <div v-if="quick.status.expires_at">过期时间：{{ fmtTime(quick.status.expires_at) }}</div>
+          <div v-if="quick.status.last_error" class="text-red-500">最近错误：{{ quick.status.last_error }}</div>
         </div>
       </div>
     </div>
@@ -744,24 +742,15 @@ onBeforeUnmount(() => {
             <span class="text-sm font-medium text-[hsl(var(--foreground))]">启用</span>
             <ToggleSwitch v-model="scheduler.data.enabled" />
           </div>
-          <div class="grid gap-4 sm:grid-cols-2">
+          <div class="space-y-4">
             <div>
-              <label class="mb-1 flex items-center gap-1 text-sm font-medium text-[hsl(var(--foreground))]">
-                定时表达式（Crontab）
-                <a
-                  href="https://tool.lu/crontab"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title="crontab 表达式在线工具（新页面打开）"
-                  class="text-[hsl(var(--muted-foreground))] transition-colors hover:text-[hsl(var(--primary))]"
-                >
-                  <HelpCircle class="h-3.5 w-3.5" />
-                </a>
+              <label class="mb-1.5 block text-sm font-medium text-[hsl(var(--foreground))]">
+                定时刷新周期
               </label>
-              <Input v-model="scheduler.data.crontab" placeholder="0 */6 * * *" />
+              <CronPresetInput v-model="scheduler.data.crontab" :disabled="!canWrite" placeholder="0 */6 * * *" />
             </div>
-            <div>
-              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">时区（Timezone）</label>
+            <div class="sm:w-1/2 sm:pr-2">
+              <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">时区</label>
               <Input v-model="scheduler.data.timezone" placeholder="Asia/Shanghai" />
             </div>
           </div>
@@ -784,15 +773,17 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- ========== Detail modal (unified with ManualOrganize glass modal) ========== -->
-    <Teleport to="body">
-      <Transition name="fade">
-        <div v-if="drawer.visible" role="dialog" aria-modal="true" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-          <div class="absolute inset-0 modal-backdrop" @click="drawer.visible = false" />
-          <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(drawer.visible)"
+      hide-header
+      width="max-w-3xl"
+      z-class="z-[85]"
+      @close="drawer.visible = false"
+    >
             <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
               <div>
                 <div class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">{{ drawer.row?.display_title || '缓存详情' }}</div>
-                <div class="text-xs text-[hsl(var(--muted-foreground))]">{{ drawer.row?.media_type }}:{{ drawer.row?.tmdb_id }}</div>
+                <div class="text-xs text-[hsl(var(--muted-foreground))]">{{ mediaTypeLabel(drawer.row?.media_type) }} · TMDB #{{ drawer.row?.tmdb_id }}</div>
               </div>
               <button
                 type="button"
@@ -807,7 +798,7 @@ onBeforeUnmount(() => {
             <div class="flex-1 overflow-y-auto px-5 py-4">
               <div v-if="drawer.row" class="mb-4 flex flex-wrap gap-2">
                 <Button variant="outline" size="sm" class="h-8 text-xs" @click="refreshRow(drawer.row)"><RefreshCw class="mr-1 h-3.5 w-3.5" /> 强制刷新</Button>
-                <Button variant="outline" size="sm" class="h-8 text-xs" @click="openTTLDialog(drawer.row)"><Timer class="mr-1 h-3.5 w-3.5" /> 设置 TTL</Button>
+                <Button variant="outline" size="sm" class="h-8 text-xs" @click="openTTLDialog(drawer.row)"><Timer class="mr-1 h-3.5 w-3.5" /> 设置缓存有效期</Button>
                 <Button variant="outline" size="sm" class="h-8 text-xs text-red-500 hover:text-red-600" @click="openDeleteDialog(drawer.row)"><Trash2 class="mr-1 h-3.5 w-3.5" /> 删除</Button>
               </div>
 
@@ -832,19 +823,19 @@ onBeforeUnmount(() => {
                   <table class="mp-table w-full text-sm">
                     <tbody>
                       <tr v-for="kv in [
-                        { k: 'configured', v: drawer.status.configured ? 'true' : 'false' },
-                        { k: 'exists', v: drawer.status.exists ? 'true' : 'false' },
-                        { k: 'fetched_at', v: fmtTime(drawer.status.fetched_at) },
-                        { k: 'expires_at', v: fmtTime(drawer.status.expires_at) },
-                        { k: 'last_accessed_at', v: fmtTime(drawer.status.last_accessed_at) },
-                        { k: 'refresh_in_progress', v: drawer.status.refresh_in_progress ? 'true' : 'false' },
-                        { k: 'fail_count', v: String(drawer.status.fail_count || 0) },
+                        { k: '已配置', v: drawer.status.configured ? '是' : '否' },
+                        { k: '存在缓存', v: drawer.status.exists ? '是' : '否' },
+                        { k: '拉取时间', v: fmtTime(drawer.status.fetched_at) },
+                        { k: '过期时间', v: fmtTime(drawer.status.expires_at) },
+                        { k: '最近访问时间', v: fmtTime(drawer.status.last_accessed_at) },
+                        { k: '正在刷新', v: drawer.status.refresh_in_progress ? '是' : '否' },
+                        { k: '失败次数', v: String(drawer.status.fail_count || 0) },
                       ]" :key="kv.k" class="border-b border-[hsl(var(--border))] last:border-b-0">
                         <td class="w-44 px-3 py-2 font-medium text-[hsl(var(--muted-foreground))]">{{ kv.k }}</td>
                         <td class="px-3 py-2 text-[hsl(var(--foreground))]">{{ kv.v }}</td>
                       </tr>
                       <tr v-if="drawer.status.last_error">
-                        <td class="w-44 px-3 py-2 font-medium text-[hsl(var(--muted-foreground))]">last_error</td>
+                        <td class="w-44 px-3 py-2 font-medium text-[hsl(var(--muted-foreground))]">最近错误</td>
                         <td class="break-all px-3 py-2 text-red-500">{{ drawer.status.last_error }}</td>
                       </tr>
                     </tbody>
@@ -872,16 +863,13 @@ onBeforeUnmount(() => {
                 <div v-else class="text-sm text-[hsl(var(--muted-foreground))]">无缓存数据</div>
               </div>
             </div>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
+          </BaseModal>
 
     <!-- ========== TTL dialog ========== -->
     <div v-if="ttlDialog.visible" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4" @click.self="ttlDialog.visible = false">
       <div class="w-full max-w-sm rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-6 shadow-2xl">
-        <h3 class="mb-4 text-base font-semibold text-[hsl(var(--foreground))]">设置 TTL</h3>
-        <div class="mb-3 text-xs text-[hsl(var(--muted-foreground))]">目标：{{ ttlDialog.mediaType }}:{{ ttlDialog.tmdbId }}</div>
+        <h3 class="mb-4 text-base font-semibold text-[hsl(var(--foreground))]">设置缓存有效期</h3>
+        <div class="mb-3 text-xs text-[hsl(var(--muted-foreground))]">目标：{{ mediaTypeLabel(ttlDialog.mediaType) }} · TMDB #{{ ttlDialog.tmdbId }}</div>
         <div class="flex items-end gap-3">
           <div class="flex-1">
             <label class="mb-1 block text-sm font-medium text-[hsl(var(--foreground))]">数值</label>
@@ -921,9 +909,9 @@ onBeforeUnmount(() => {
           删除的是「TMDB 详情缓存」，不影响 TMDB 配置；下次访问详情接口会重新写入缓存。
         </div>
         <div v-if="deleteDialog.row" class="space-y-1 rounded-lg bg-[hsl(var(--muted))]/40 p-3 text-sm">
-          <div><span class="text-[hsl(var(--muted-foreground))]">条目：</span>{{ deleteDialog.row.media_type }}:{{ deleteDialog.row.tmdb_id }}</div>
+          <div><span class="text-[hsl(var(--muted-foreground))]">条目：</span>{{ mediaTypeLabel(deleteDialog.row.media_type) }} · TMDB #{{ deleteDialog.row.tmdb_id }}</div>
           <div><span class="text-[hsl(var(--muted-foreground))]">标题：</span>{{ deleteDialog.row.display_title || '-' }}</div>
-          <div class="text-xs text-[hsl(var(--muted-foreground))]">expires_at：{{ fmtTime(deleteDialog.row.expires_at) }}</div>
+          <div class="text-xs text-[hsl(var(--muted-foreground))]">过期时间：{{ fmtTime(deleteDialog.row.expires_at) }}</div>
         </div>
         <div class="mt-5 flex justify-end gap-2">
           <Button variant="outline" size="sm" :disabled="deleteDialog.deleting" @click="closeDeleteDialog">取消</Button>

@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 # ==================== 常量定义 ====================
-API_HOST = "https://api.aliyundrive.com"
-AUTH_HOST = "https://auth.aliyundrive.com"
+API_HOST = "https://api.alipan.com"
+AUTH_HOST = "https://auth.alipan.com"
 PASSPORT_HOST = "https://passport.aliyundrive.com"
 OPEN_HOST = "https://open.alipan.com"
 
@@ -36,7 +36,7 @@ ALIYUN_UA = "AliApp(AYSD/5.8.0) com.alicloud.databox/37029260 Channel/3617692797
 
 # 统一请求头
 UNI_HEADERS = {
-    "Referer": "https://aliyundrive.com",
+    "Referer": "https://www.alipan.com/",
     "User-Agent": ALIYUN_UA,
     "x-canary": "client=Android,app=adrive,version=v5.8.0",
     "Content-Type": "application/json",
@@ -269,18 +269,14 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             account_name: 账户名称（用于 token 更新时定位账户）
         """
         super().__init__(cookie, index, config=config, no_login=no_login)
-        from app.extensions.runtime.drive_op import configure_session_pool
-
-        self._session: requests.Session = requests.Session()
-        configure_session_pool(self._session, pool_connections=16, pool_maxsize=32)
+        self._session: requests.Session = self._apply_proxy_to_session(requests.Session(), pool_connections=16, pool_maxsize=32)
         self._session.headers.update(UNI_HEADERS)
         # v2.50.0 (M-11): 阿里云盘开放平台独立纯净会话（绝不携带非官方安卓 UNI_HEADERS）与 401 冷却熔断
-        self._open_session: requests.Session = requests.Session()
-        configure_session_pool(self._open_session, pool_connections=16, pool_maxsize=32)
+        self._open_session: requests.Session = self._apply_proxy_to_session(requests.Session(), pool_connections=16, pool_maxsize=32)
         self._open_session.headers.update({"Accept": "application/json"})
         self._open_api_disabled_until: float = 0.0
-        self._rate_limit_min_interval = 0.25
-        self._rate_limit_max_interval = 0.45
+        if self.get_protocol_override("min_interval_ms") is None:
+            self._rate_limit_min_interval, self._rate_limit_max_interval = 0.25, 0.45
         
         self._refresh_token: str = str(self.config.get("refresh_token") or self.cookie or "").strip()
         self._token: Optional[AliyunToken] = None
@@ -332,7 +328,8 @@ class AliyunAdapter(BaseCloudDriveAdapter):
 
             from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
 
-            with token_refresh_lock_context("aliyun", getattr(self, "_account_name", None)) as latest_cfg:
+            acc_name = str(getattr(self, "account_name", "") or self._account_name or "").strip() or None
+            with token_refresh_lock_context("aliyun", acc_name) as latest_cfg:
                 if not force and self._token and not self._token.is_expired:
                     return True
                 # 跨进程双检：若其他 worker 刚刷新并落库了更新的 access_token / refresh_token，直接采用
@@ -396,7 +393,8 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         if not _global_config_saver:
             return
         try:
-            _global_config_saver(self.export_runtime_config(), self._account_name)
+            acc_name = str(getattr(self, "account_name", "") or self._account_name or "").strip()
+            _global_config_saver(self.export_runtime_config(), acc_name)
         except Exception as e:
             logger.warning(f"[Aliyun] 持久化 token 失败: {e}")
 
@@ -962,38 +960,28 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             "metadata": {"_total": len(file_list), "_api": "openapi"},
         }
 
-    def search_recent_files(self, updated_after_iso: str, *, limit: int = 50) -> Optional[Dict[str, Any]]:
-        """v2.50.0 (B-05/M-11/M-12): 阿里云盘 OpenAPI `/adrive/v1.0/openFile/search` 按 `updated_at DESC` 增量快检。"""
+    def search_recent_files(
+        self, updated_after_iso: str, *, limit: int = 50, parent_file_id: str | None = None
+    ) -> Optional[Dict[str, Any]]:
+        """v2.50.0 / v3.3.0 WP-6: 阿里云盘 OpenAPI `/adrive/v1.0/openFile/search` 按 `updated_at DESC` 增量快检（支持 parent_file_id 定向查）。"""
         open_token = self._get_open_access_token()
-        if not open_token:
-            return None
-        if not self._ensure_token_valid() or not self._token:
+        if not open_token or not self._ensure_token_valid() or not self._token:
             return None
         drive_id = str(getattr(self._token, "default_drive_id", "") or "").strip()
-        if not drive_id:
-            return None
         since = str(updated_after_iso or "").strip()
-        if not since:
+        if not drive_id or not since:
             return None
         auth_header = open_token if open_token.lower().startswith("bearer ") else f"Bearer {open_token}"
-        headers = {
-            "Authorization": auth_header,
-            "Content-Type": "application/json",
-        }
-        body = {
-            "drive_id": drive_id,
-            "limit": max(1, min(int(limit or 50), 100)),
-            "query": f'type = "file" and updated_at > "{since}"',
-            "order_by": "updated_at DESC",
-        }
+        headers = {"Authorization": auth_header, "Content-Type": "application/json"}
+        q_str = f'type = "file" and updated_at > "{since}"'
+        pfid = str(parent_file_id or "").strip()
+        if pfid and pfid not in ("0", "root"):
+            q_str = f'parent_file_id = "{pfid}" and {q_str}'
+        body = {"drive_id": drive_id, "limit": max(1, min(int(limit or 50), 100)), "query": q_str, "order_by": "updated_at DESC"}
         try:
             resp = self._request_with_retry(
-                "POST",
-                f"{OPEN_HOST}/adrive/v1.0/openFile/search",
-                session=self._open_session,
-                headers=headers,
-                json=body,
-                timeout=(10, 20),
+                "POST", f"{OPEN_HOST}/adrive/v1.0/openFile/search",
+                session=self._open_session, headers=headers, json=body, timeout=(10, 20),
             )
             status_code = int(getattr(resp, "status_code", 200) or 200)
             data = resp.json() if resp is not None else {}
@@ -1128,8 +1116,8 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             "share_fid_token": file_id,
         }
 
-    def get_download_url_by_fid(self, file_id: str, user_agent: str = "") -> str:
-        """v2.30.0: 获取阿里云盘文件直链（优先支持 OpenAPI token，回退客户端 /v2/file/get_download_url）。"""
+    def get_download_info_by_fid(self, file_id: str, user_agent: str = "") -> Dict[str, Any]:
+        """WP-2: 动态返回阿里云盘下载直链与传输模式（OpenAPI 真 302 redirect；v2 回退单跳 proxy + Referer 防 403）。"""
         _ = user_agent
         if not self._ensure_token_valid() or not self._token:
             raise RuntimeError("阿里云盘 Token 无效或未初始化")
@@ -1138,7 +1126,6 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         if not drive_id or not fid:
             raise RuntimeError("阿里云盘缺少 drive_id 或 file_id")
 
-        # 若账号额外配置了开放平台 access_token（且未处于 401 熔断冷却期），优先走官方 open.alipan.com
         open_token = self._get_open_access_token()
         if open_token:
             try:
@@ -1157,24 +1144,31 @@ class AliyunAdapter(BaseCloudDriveAdapter):
                     odata = open_resp.json()
                     ourl = str((odata or {}).get("url") or "").strip()
                     if ourl:
-                        return ourl
+                        return {"fid": fid, "url": ourl, "mode": "redirect", "headers": {}, "api_source": "openapi"}
                 elif open_resp.status_code == 401:
                     self._trip_openapi_auth_cooldown("401")
             except Exception as exc:
                 logger.debug("[Aliyun] openFile/getDownloadUrl fallback to v2: %s", exc)
 
-        resp = self._request(
-            "POST",
-            "/v2/file/get_download_url",
-            body={"drive_id": drive_id, "file_id": fid, "expire_sec": 14400},
-        )
+        resp = self._request("POST", "/v2/file/get_download_url", body={"drive_id": drive_id, "file_id": fid, "expire_sec": 14400})
         data = self._check_response(resp)
         if isinstance(data, dict) and data.get("code"):
             raise RuntimeError(self._get_error_message(data.get("code")))
         url = str((data or {}).get("url") or "").strip() if isinstance(data, dict) else ""
         if not url:
             raise RuntimeError(f"阿里云盘未返回有效公网直链（file_id={fid}）")
-        return url
+        return {
+            "fid": fid,
+            "url": url,
+            "size": int((data or {}).get("size") or 0) if isinstance(data, dict) else 0,
+            "mode": "proxy",
+            "headers": {"Referer": "https://www.alipan.com/"},
+            "api_source": "v2",
+        }
+
+    def get_download_url_by_fid(self, file_id: str, user_agent: str = "") -> str:
+        """兼容直链获取入口（复用 get_download_info_by_fid）。"""
+        return str(self.get_download_info_by_fid(file_id, user_agent=user_agent).get("url") or "")
 
     def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
         """v2.30.0: 按网盘绝对路径定位阿里云盘文件并获取直链（供自研 /dl2/aliyun/ 302 通道调用）。"""
@@ -1206,13 +1200,11 @@ class AliyunAdapter(BaseCloudDriveAdapter):
         if not target_item:
             raise RuntimeError(f"路径不存在：{normalized}")
         fid = str(target_item.get("fid") or "")
-        url = self.get_download_url_by_fid(fid, user_agent=user_agent)
-        return {
-            "fid": fid,
-            "url": url,
-            "file_name": str(target_item.get("file_name") or ""),
-            "size": int(target_item.get("size") or 0),
-        }
+        if "get_download_url_by_fid" in self.__dict__ and "get_download_info_by_fid" not in self.__dict__:
+            info = {"url": self.get_download_url_by_fid(fid, user_agent=user_agent), "mode": "redirect", "headers": {}, "api_source": ""}
+        else:
+            info = self.get_download_info_by_fid(fid, user_agent=user_agent)
+        return {"fid": fid, "url": str(info.get("url") or ""), "mode": info.get("mode"), "headers": info.get("headers") or {}, "api_source": str(info.get("api_source") or ""), "file_name": str(target_item.get("file_name") or ""), "size": int(target_item.get("size") or info.get("size") or 0)}
 
     def save_file(
         self,
@@ -1627,29 +1619,17 @@ class AliyunAdapter(BaseCloudDriveAdapter):
     # ==================== 二维码登录相关 ====================
     
     @staticmethod
-    def generate_qrcode() -> Dict:
+    def generate_qrcode(proxy_url: Optional[str] = None) -> Dict:
         """生成二维码登录信息"""
         try:
-            from urllib.parse import quote
-            
-            # 获取二维码
             params = {
-                "appName": "aliyun_drive",
-                "fromSite": "52",
-                "appEntrance": "web",
-                "_csrf_token": "undefined",
-                "umidToken": "undefined",
-                "isMobile": "false",
-                "lang": "zh_CN",
-                "returnUrl": "",
-                "hsiz": "1d3d3f3d3f3f",
-                "bizParams": "",
-                "navlanguage": "zh-CN",
-                "navPlatform": "MacIntel",
+                "appName": "aliyun_drive", "fromSite": "52", "appEntrance": "web",
+                "_csrf_token": "undefined", "umidToken": "undefined", "isMobile": "false",
+                "lang": "zh_CN", "returnUrl": "", "hsiz": "1d3d3f3d3f3f",
+                "bizParams": "", "navlanguage": "zh-CN", "navPlatform": "MacIntel",
             }
-            
             url = f"{PASSPORT_HOST}{NEWLOGIN_QRCODE_GENERATE_DO}"
-            resp = requests.get(url, params=params, timeout=30)
+            resp = AliyunAdapter.request_with_proxy("GET", url, proxy_url=proxy_url, params=params, timeout=30)
             data = resp.json()
             
             content = data.get("content", {})
@@ -1678,32 +1658,18 @@ class AliyunAdapter(BaseCloudDriveAdapter):
             return {"success": False, "message": str(e)}
 
     @staticmethod
-    def query_qrcode_status(t: str, ck: str) -> Dict:
+    def query_qrcode_status(t: str, ck: str, proxy_url: Optional[str] = None) -> Dict:
         """查询二维码扫描状态"""
         try:
-            # 注意：query 接口需要使用 POST 方法，并且参数在 data 中
             params = {
-                "appName": "aliyun_drive",
-                "fromSite": "52",
-                "appEntrance": "web",
-                "_csrf_token": "undefined",
-                "umidToken": "undefined",
-                "isMobile": "false",
-                "lang": "zh_CN",
-                "returnUrl": "",
-                "hsiz": "1d3d3f3d3f3f",
-                "navlanguage": "zh-CN",
-                "navPlatform": "MacIntel",
+                "appName": "aliyun_drive", "fromSite": "52", "appEntrance": "web",
+                "_csrf_token": "undefined", "umidToken": "undefined", "isMobile": "false",
+                "lang": "zh_CN", "returnUrl": "", "hsiz": "1d3d3f3d3f3f",
+                "navlanguage": "zh-CN", "navPlatform": "MacIntel",
             }
-            
-            # POST 请求，t 和 ck 放在 data 中
-            data = {
-                "t": t,
-                "ck": ck,
-            }
-            
+            data = {"t": t, "ck": ck}
             url = f"{PASSPORT_HOST}{NEWLOGIN_QRCODE_QUERY_DO}"
-            resp = requests.post(url, params=params, data=data, timeout=30)
+            resp = AliyunAdapter.request_with_proxy("POST", url, proxy_url=proxy_url, params=params, data=data, timeout=30)
             result = resp.json()
             
             content = result.get("content", {})

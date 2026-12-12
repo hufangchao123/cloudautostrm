@@ -3,12 +3,19 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 import posixpath
-from typing import Any
+import threading
+from typing import Any, Sequence
 import unicodedata
 
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import case, delete, func, or_, select, text
+from sqlalchemy.dialects import mysql as mysql_dialect
+from sqlalchemy.dialects import sqlite as sqlite_dialect
 from sqlalchemy.orm import Session
 
+from app.core.path_utils import (
+    escape_like as _escape_like,
+    normalize_parent_path as _normalize_parent_path,
+)
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 
 logger = logging.getLogger(__name__)
@@ -16,17 +23,6 @@ logger = logging.getLogger(__name__)
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
-
-
-def _normalize_parent_path(parent_path: str | None) -> str:
-    text = str(parent_path or "").strip() or "/"
-    if not text.startswith("/"):
-        text = "/" + text
-    while "//" in text:
-        text = text.replace("//", "/")
-    if text != "/":
-        text = text.rstrip("/")
-    return text or "/"
 
 
 def _join_full_path(parent_path: str, name: str) -> str:
@@ -95,10 +91,6 @@ def _pick_content_hash(payload: dict[str, Any]) -> str | None:
     return val[:128] if val else None
 
 
-def _escape_like(text: str) -> str:
-    return str(text or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
 def _ci_path_key(path: str | None) -> str:
     """B-10 / P1-R7: MySQL utf8mb4_0900_ai_ci 唯一索引归一化键（NFKD 去重音与 Cf 零宽字符 + 兼容全角/ß casefold + 忽略尾部空格）。"""
     decomposed = unicodedata.normalize("NFKD", str(path or "").rstrip(" "))
@@ -125,8 +117,102 @@ def _extract_rel_suffix_ci(full_path: str, prefix_norm: str, *, ci_unique: bool)
     return None
 
 
+_COLLATION_CACHE_LOCK = threading.Lock()
+_COLLATION_CI_CACHE: dict[int, bool] = {}
+
+_DEDUP_DIAG_LOCK = threading.Lock()
+_DUPLICATE_PATH_SKIPPED_TOTAL = 0
+_DUPLICATE_PATH_SKIPPED_BY_ACCOUNT: dict[int, int] = {}
+
+_UPSERT_BATCH_SIZE = 1000
+
+
+def clear_dialect_collation_cache() -> None:
+    """清除 MySQL 排序规则动态探测缓存（供离线切换 utf8mb4_bin 后或测试调用）。"""
+    with _COLLATION_CACHE_LOCK:
+        _COLLATION_CI_CACHE.clear()
+
+
+def get_lsdir_dedup_diagnostics() -> dict[str, Any]:
+    """GAP-07: 返回同目录同名双 FID 去重诊断统计。"""
+    with _DEDUP_DIAG_LOCK:
+        return {
+            "duplicate_path_skipped": int(_DUPLICATE_PATH_SKIPPED_TOTAL),
+            "by_account": dict(_DUPLICATE_PATH_SKIPPED_BY_ACCOUNT),
+        }
+
+
+def reset_lsdir_dedup_diagnostics() -> None:
+    global _DUPLICATE_PATH_SKIPPED_TOTAL
+    with _DEDUP_DIAG_LOCK:
+        _DUPLICATE_PATH_SKIPPED_TOTAL = 0
+        _DUPLICATE_PATH_SKIPPED_BY_ACCOUNT.clear()
+
+
+def _record_duplicate_path_skipped(account_id: int, skipped: int) -> None:
+    global _DUPLICATE_PATH_SKIPPED_TOTAL
+    if skipped <= 0:
+        return
+    with _DEDUP_DIAG_LOCK:
+        _DUPLICATE_PATH_SKIPPED_TOTAL += int(skipped)
+        aid = int(account_id)
+        _DUPLICATE_PATH_SKIPPED_BY_ACCOUNT[aid] = _DUPLICATE_PATH_SKIPPED_BY_ACCOUNT.get(aid, 0) + int(skipped)
+
+
+def _remote_dt_sort_key(value: Any) -> float:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc).timestamp()
+        return value.astimezone(timezone.utc).timestamp()
+    return float("-inf")
+
+
+def _lsdir_item_winner_key(item: dict[str, Any]) -> tuple[int, int, float, str]:
+    """GAP-07 确定性消歧全序：目录优先 > 体积较大 > mtime 较新 > fid 字典序较大。"""
+    is_dir_rank = 1 if bool(item.get("is_dir")) else 0
+    raw_sz = item.get("size")
+    size_rank = int(raw_sz) if (raw_sz is not None and not isinstance(raw_sz, bool)) else -1
+    mtime_rank = _remote_dt_sort_key(item.get("updated_at_remote"))
+    fid_rank = str(item.get("fid") or "")
+    return (is_dir_rank, size_rank, mtime_rank, fid_rank)
+
+
+def deduplicate_lsdir_batch_items(
+    items: Sequence[dict[str, Any]],
+    *,
+    ci_unique: bool,
+    account_id: int | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """GAP-07: 同目录双 FID 确定性批内去重（与输入顺序无关，100% 幂等）。"""
+    winners: dict[str, dict[str, Any]] = {}
+    skipped = 0
+    for item in items:
+        raw_path = str(item.get("full_path") or "")
+        dedup_key = _ci_path_key(raw_path) if ci_unique else raw_path
+        prev = winners.get(dedup_key)
+        if prev is None:
+            winners[dedup_key] = item
+            continue
+        skipped += 1
+        if _lsdir_item_winner_key(item) > _lsdir_item_winner_key(prev):
+            winners[dedup_key] = item
+    if skipped > 0 and account_id is not None:
+        _record_duplicate_path_skipped(int(account_id), skipped)
+        logger.warning(
+            "lsdir_cache duplicate_path_skipped=%d account_id=%s (deterministic GAP-07 dedup applied)",
+            skipped,
+            account_id,
+        )
+    return list(winners.values()), skipped
+
+
 def _is_ci_unique_dialect(db: Session) -> bool:
-    """判断当前会话数据库方言是否使用大小写不敏感的唯一索引（MySQL / MariaDB）。"""
+    """P3-2: 动态探测当前 DB 方言与 `drive_account_lsdir_cache.full_path` 真实排序规则。
+
+    - SQLite / PostgreSQL 等返回 False；
+    - MySQL / MariaDB 探测 `information_schema.COLUMNS.COLLATION_NAME`：
+      仅 `*_ci` 返回 True（启用 `_ci_path_key`）；已离线切 `utf8mb4_bin` / `*_cs` 自动返回 False。
+    """
     bind = getattr(db, "bind", None)
     if bind is None:
         try:
@@ -135,7 +221,34 @@ def _is_ci_unique_dialect(db: Session) -> bool:
             logger.debug("lsdir_cache dialect inspect fallback: %s", exc)
             return False
     dialect_name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
-    return dialect_name.startswith(("mysql", "mariadb"))
+    if not dialect_name.startswith(("mysql", "mariadb")):
+        return False
+    cache_key = id(bind)
+    with _COLLATION_CACHE_LOCK:
+        cached = _COLLATION_CI_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    is_ci = True
+    try:
+        row = db.execute(
+            text(
+                "SELECT COLLATION_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() "
+                "AND TABLE_NAME = 'drive_account_lsdir_cache' "
+                "AND COLUMN_NAME = 'full_path' LIMIT 1"
+            )
+        ).first()
+        if row and row[0]:
+            coll = str(row[0]).strip().lower()
+            is_ci = coll.endswith("_ci")
+    except Exception as exc:
+        logger.debug("lsdir_cache MySQL collation probe fallback to ci=True: %s", exc)
+        is_ci = True
+    with _COLLATION_CACHE_LOCK:
+        if len(_COLLATION_CI_CACHE) > 32:
+            _COLLATION_CI_CACHE.clear()
+        _COLLATION_CI_CACHE[cache_key] = is_ci
+    return is_ci
 
 
 def _bool_is_dir(payload: dict[str, Any]) -> bool:
@@ -813,6 +926,157 @@ def _reclaim_stale_children_in_lsdir_cache(
     )
 
 
+def _bulk_upsert_lsdir_rows_sql(
+    db: Session,
+    *,
+    account_id: int,
+    drive_type: str | None,
+    parent_fid_str: str,
+    prune_missing: bool,
+    normalized_items: list[dict[str, Any]],
+    now: datetime,
+    batch_size: int = _UPSERT_BATCH_SIZE,
+) -> bool:
+    """v2.66.0 Phase-1: SQLite ON CONFLICT / MySQL ON DUPLICATE KEY UPDATE 按 1,000 行分批原生写。"""
+    if not normalized_items:
+        return True
+    bind = getattr(db, "bind", None)
+    if bind is None:
+        try:
+            bind = db.connection().engine
+        except Exception as exc:
+            logger.debug("lsdir_cache bulk upsert dialect inspect failed: %s", exc)
+            return False
+    dialect_name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
+    if dialect_name != "sqlite" and not dialect_name.startswith(("mysql", "mariadb")):
+        return False
+
+    table = DriveAccountLsdirCache.__table__
+    eff_drive = str(drive_type or "").strip() or None
+    force_parent_fid = bool(parent_fid_str or prune_missing)
+    rows_payload: list[dict[str, Any]] = []
+    for item in normalized_items:
+        rows_payload.append(
+            {
+                "account_id": int(account_id),
+                "drive_type": eff_drive,
+                "parent_fid": parent_fid_str,
+                "fid": str(item["fid"]),
+                "pick_code": str(item["pick_code"])[:128] if item.get("pick_code") else None,
+                "content_hash": str(item["content_hash"])[:128] if item.get("content_hash") else None,
+                "full_path": str(item["full_path"]),
+                "name": str(item["name"]),
+                "is_dir": bool(item["is_dir"]),
+                "size": item["size"],
+                "updated_at_remote": item["updated_at_remote"],
+                "children_count": item["children_count"],
+                "scanned_at": now,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+
+    eff_batch = max(100, min(2000, int(batch_size or _UPSERT_BATCH_SIZE)))
+    for start in range(0, len(rows_payload), eff_batch):
+        chunk = rows_payload[start : start + eff_batch]
+        if dialect_name == "sqlite":
+            stmt = sqlite_dialect.insert(table).values(chunk)
+            parent_expr = (
+                stmt.excluded.parent_fid
+                if force_parent_fid
+                else func.coalesce(table.c.parent_fid, stmt.excluded.parent_fid)
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["account_id", "full_path"],
+                set_={
+                    "drive_type": stmt.excluded.drive_type,
+                    "parent_fid": parent_expr,
+                    "fid": stmt.excluded.fid,
+                    "pick_code": func.coalesce(stmt.excluded.pick_code, table.c.pick_code),
+                    "content_hash": func.coalesce(stmt.excluded.content_hash, table.c.content_hash),
+                    "name": stmt.excluded.name,
+                    "is_dir": stmt.excluded.is_dir,
+                    "size": stmt.excluded.size,
+                    "updated_at_remote": stmt.excluded.updated_at_remote,
+                    "children_count": stmt.excluded.children_count,
+                    "scanned_at": stmt.excluded.scanned_at,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            db.execute(stmt)
+        else:
+            stmt = mysql_dialect.insert(table).values(chunk)
+            parent_expr = (
+                stmt.inserted.parent_fid
+                if force_parent_fid
+                else func.coalesce(table.c.parent_fid, stmt.inserted.parent_fid)
+            )
+            stmt = stmt.on_duplicate_key_update(
+                drive_type=stmt.inserted.drive_type,
+                parent_fid=parent_expr,
+                fid=stmt.inserted.fid,
+                pick_code=func.coalesce(stmt.inserted.pick_code, table.c.pick_code),
+                content_hash=func.coalesce(stmt.inserted.content_hash, table.c.content_hash),
+                full_path=stmt.inserted.full_path,
+                name=stmt.inserted.name,
+                is_dir=stmt.inserted.is_dir,
+                size=stmt.inserted.size,
+                updated_at_remote=stmt.inserted.updated_at_remote,
+                children_count=stmt.inserted.children_count,
+                scanned_at=stmt.inserted.scanned_at,
+                updated_at=stmt.inserted.updated_at,
+            )
+            db.execute(stmt)
+    db.flush()
+    return True
+
+
+def _detect_renamed_dirs_for_batch(
+    db: Session,
+    *,
+    account_id: int,
+    normalized_items: list[dict[str, Any]],
+    ci_unique: bool,
+) -> dict[str, str]:
+    """在批量 SQL Upsert 前精准识别已存同 fid 目录的改名/移动映射，保留子树无损迁移能力。"""
+    dir_fids = [str(it["fid"]) for it in normalized_items if bool(it.get("is_dir")) and str(it.get("fid") or "").strip()]
+    if not dir_fids:
+        return {}
+    new_path_by_fid = {str(it["fid"]): str(it["full_path"]) for it in normalized_items if bool(it.get("is_dir"))}
+    renamed_pairs: dict[str, str] = {}
+    for start in range(0, len(dir_fids), 300):
+        chunk = dir_fids[start : start + 300]
+        rows = db.execute(
+            select(DriveAccountLsdirCache.fid, DriveAccountLsdirCache.full_path, DriveAccountLsdirCache.is_dir).where(
+                DriveAccountLsdirCache.account_id == int(account_id),
+                DriveAccountLsdirCache.fid.in_(chunk),
+                DriveAccountLsdirCache.is_dir.is_(True),
+            )
+        ).all()
+        for old_fid, old_fp, _old_is_dir in rows:
+            nf = new_path_by_fid.get(str(old_fid or ""))
+            of = str(old_fp or "")
+            if nf and of and of != nf:
+                renamed_pairs[of] = nf
+    if ci_unique:
+        dir_paths = [str(it["full_path"]) for it in normalized_items if bool(it.get("is_dir"))]
+        for start in range(0, len(dir_paths), 300):
+            chunk = dir_paths[start : start + 300]
+            rows = db.execute(
+                select(DriveAccountLsdirCache.fid, DriveAccountLsdirCache.full_path).where(
+                    DriveAccountLsdirCache.account_id == int(account_id),
+                    DriveAccountLsdirCache.full_path.in_(chunk),
+                    DriveAccountLsdirCache.is_dir.is_(True),
+                )
+            ).all()
+            for old_fid, old_fp in rows:
+                nf = new_path_by_fid.get(str(old_fid or ""))
+                of = str(old_fp or "")
+                if nf and of and of != nf:
+                    renamed_pairs[of] = nf
+    return renamed_pairs
+
+
 def upsert_drive_account_lsdir_items(
     db: Session,
     *,
@@ -826,13 +1090,13 @@ def upsert_drive_account_lsdir_items(
 ) -> list[dict[str, Any]]:
     now = scanned_at or _utcnow()
     ci_unique = _is_ci_unique_dialect(db)
-    deduped_items: dict[str, dict[str, Any]] = {}
-    for item in normalize_lsdir_items(parent_path, items):
-        dedup_key = _ci_path_key(item["full_path"]) if ci_unique else str(item["full_path"])
-        deduped_items[dedup_key] = item
-    normalized_items = list(deduped_items.values())
+    # GAP-07: 按 (account_id, canonical_path_key) 确定性批内去重，彻底消灭同目录双 FID 碰撞与顺序不确定性
+    normalized_items, _dup_skipped = deduplicate_lsdir_batch_items(
+        normalize_lsdir_items(parent_path, items),
+        ci_unique=ci_unique,
+        account_id=int(account_id),
+    )
     current_paths = [item["full_path"] for item in normalized_items]
-    current_fids = [str(item["fid"]) for item in normalized_items if str(item.get("fid") or "").strip()]
     current_paths_by_fid = {str(item["fid"]): str(item["full_path"]) for item in normalized_items if str(item.get("fid") or "").strip()}
     parent_fid_str = str(parent_fid or "")
 
@@ -855,87 +1119,60 @@ def upsert_drive_account_lsdir_items(
         else []
     )
 
-    existing_candidates = _list_drive_account_lsdir_rows_for_upsert(
+    renamed_directory_pairs = _detect_renamed_dirs_for_batch(
         db,
         account_id=int(account_id),
-        full_paths=current_paths,
-        fids=current_fids,
+        normalized_items=normalized_items,
+        ci_unique=ci_unique,
     )
-    existing_map = {str(row.full_path): row for row in existing_candidates}
-    existing_by_ci_path = (
-        {_ci_path_key(row.full_path): row for row in existing_candidates} if ci_unique else {}
-    )
-    existing_by_fid = {str(row.fid): row for row in existing_candidates if str(getattr(row, "fid", "") or "").strip()}
-    renamed_directory_pairs: dict[str, str] = {}
 
-    for item in normalized_items:
-        item_path = str(item["full_path"])
-        item_ci_key = _ci_path_key(item_path) if ci_unique else item_path
-        row = existing_map.get(item_path)
-        if row is None and ci_unique:
-            # v2.55.0 / B-10: MySQL utf8mb4_0900_ai_ci 唯一索引大小写/重音/尾空格不敏感，复用已有碰撞行并在目录改名时同步迁移后代
-            row = existing_by_ci_path.get(item_ci_key)
-            if row is not None:
-                old_case_path = str(row.full_path or "")
-                if old_case_path and old_case_path != item_path:
-                    if (
-                        bool(getattr(row, "is_dir", False))
-                        and bool(item.get("is_dir"))
-                        and str(getattr(row, "fid", "") or "").strip() == str(item.get("fid") or "").strip()
-                    ):
-                        renamed_directory_pairs[old_case_path] = item_path
-                    existing_map.pop(old_case_path, None)
-                    existing_map[item_path] = row
-        if row is not None:
-            # 若已有路径行被新 fid 覆盖，解绑其旧 fid 映射防后续同批移动条目误复用此行
-            old_row_fid = str(getattr(row, "fid", "") or "").strip()
-            new_item_fid = str(item["fid"]).strip()
-            if old_row_fid and old_row_fid != new_item_fid and existing_by_fid.get(old_row_fid) is row:
-                existing_by_fid.pop(old_row_fid, None)
-        if row is None:
-            row = existing_by_fid.get(str(item["fid"]))
-            if row is not None:
-                old_full_path = str(row.full_path or "")
-                if old_full_path and old_full_path != item_path and bool(getattr(row, "is_dir", False)):
-                    renamed_directory_pairs[old_full_path] = item_path
-                if old_full_path:
-                    existing_map.pop(old_full_path, None)
-                    if ci_unique:
-                        old_ci_key = _ci_path_key(old_full_path)
-                        if existing_by_ci_path.get(old_ci_key) is row:
-                            existing_by_ci_path.pop(old_ci_key, None)
+    used_bulk_sql = _bulk_upsert_lsdir_rows_sql(
+        db,
+        account_id=int(account_id),
+        drive_type=drive_type,
+        parent_fid_str=parent_fid_str,
+        prune_missing=prune_missing,
+        normalized_items=normalized_items,
+        now=now,
+    )
+    if not used_bulk_sql and normalized_items:
+        current_fids = [str(item["fid"]) for item in normalized_items if str(item.get("fid") or "").strip()]
+        existing_candidates = _list_drive_account_lsdir_rows_for_upsert(
+            db,
+            account_id=int(account_id),
+            full_paths=current_paths,
+            fids=current_fids,
+        )
+        existing_map = {str(row.full_path): row for row in existing_candidates}
+        for item in normalized_items:
+            item_path = str(item["full_path"])
+            row = existing_map.get(item_path)
+            if row is None:
+                row = DriveAccountLsdirCache(
+                    account_id=int(account_id),
+                    full_path=item_path,
+                    fid=item["fid"],
+                    name=item["name"],
+                )
+                db.add(row)
                 existing_map[item_path] = row
-                if ci_unique:
-                    existing_by_ci_path[item_ci_key] = row
-        if row is None:
-            row = DriveAccountLsdirCache(
-                account_id=int(account_id),
-                full_path=item_path,
-                fid=item["fid"],
-                name=item["name"],
-            )
-            db.add(row)
-            existing_map[item_path] = row
-            if ci_unique:
-                existing_by_ci_path[item_ci_key] = row
-        row.account_id = int(account_id)
-        row.drive_type = str(drive_type or "").strip() or None
-        if parent_fid_str or prune_missing or not getattr(row, "parent_fid", None):
-            row.parent_fid = parent_fid_str
-        row.fid = str(item["fid"])
-        if item.get("pick_code"):
-            row.pick_code = str(item["pick_code"])[:128]
-        if item.get("content_hash"):
-            row.content_hash = str(item["content_hash"])[:128]
-        row.full_path = str(item["full_path"])
-        row.name = str(item["name"])
-        row.is_dir = bool(item["is_dir"])
-        row.size = item["size"]
-        row.updated_at_remote = item["updated_at_remote"]
-        row.children_count = item["children_count"]
-        row.scanned_at = now
-
-    db.flush()
+            row.account_id = int(account_id)
+            row.drive_type = str(drive_type or "").strip() or None
+            if parent_fid_str or prune_missing or not getattr(row, "parent_fid", None):
+                row.parent_fid = parent_fid_str
+            row.fid = str(item["fid"])
+            if item.get("pick_code"):
+                row.pick_code = str(item["pick_code"])[:128]
+            if item.get("content_hash"):
+                row.content_hash = str(item["content_hash"])[:128]
+            row.full_path = str(item["full_path"])
+            row.name = str(item["name"])
+            row.is_dir = bool(item["is_dir"])
+            row.size = item["size"]
+            row.updated_at_remote = item["updated_at_remote"]
+            row.children_count = item["children_count"]
+            row.scanned_at = now
+        db.flush()
 
     for old_full_path, new_full_path in sorted(renamed_directory_pairs.items()):
         _migrate_renamed_directory_descendants(
@@ -944,6 +1181,13 @@ def upsert_drive_account_lsdir_items(
             old_full_path=old_full_path,
             new_full_path=new_full_path,
         )
+        # 删除改名前残留的旧目录头行（新路径行已由批量 upsert 写入）
+        if not (ci_unique and _ci_path_key(old_full_path) == _ci_path_key(new_full_path)):
+            delete_drive_account_lsdir_cache_by_path(
+                db,
+                account_id=int(account_id),
+                full_path=old_full_path,
+            )
     _delete_drive_account_lsdir_cache_duplicates_by_fid(
         db,
         account_id=int(account_id),

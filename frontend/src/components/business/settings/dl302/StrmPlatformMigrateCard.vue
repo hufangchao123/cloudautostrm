@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
@@ -1428,13 +1429,14 @@ const strategyLabel = (key: string): string => {
     </div>
 
     <!-- 居中毛玻璃本地目录选择器弹窗 -->
-    <Teleport to="body">
-      <div
-        v-if="dirPicker.open"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
-        @click.self="dirPicker.open = false"
-      >
-        <div class="modal-surface flex max-h-[82dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px] border border-[hsl(var(--border))] shadow-2xl">
+    <BaseModal
+      :open="Boolean(dirPicker.open)"
+      hide-header
+      width="max-w-xl"
+      z-class="z-50"
+      content-class="max-h-[82dvh] border border-[hsl(var(--border))]"
+      @close="dirPicker.open = false"
+    >
           <div class="flex items-center justify-between gap-2 border-b border-[hsl(var(--border)/0.7)] px-5 py-3.5">
             <div>
               <h4 class="text-sm font-semibold text-[hsl(var(--foreground))]">
@@ -1518,8 +1520,6 @@ const strategyLabel = (key: string): string => {
               </div>
             </div>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
   </div>
 </template>

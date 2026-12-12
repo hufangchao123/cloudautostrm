@@ -8,8 +8,7 @@
 3. NO_ROUTE_RAW_SESSION（棘轮基线）：
    app/api/routes/** 严禁新增裸 SessionLocal(...)。
 4. NO_EAGER_GRPC_IMPORT（硬红线，上限 0）：
-   除 app/thirdparty/dl302_grpc_client.py 与 app/thirdparty/dl302_rpc/** 外，
-   严禁在模块顶层（含顶层 if/try）import grpc。
+   全仓 app/** 严禁在模块顶层（含顶层 if/try）import grpc。
 
 用法：
 - python scripts/check_architecture_bounds.py                  # 按默认基线校验
@@ -43,34 +42,30 @@ CORE_PROTECTED_MODULES = frozenset(
     {
         "dl2_redirect",
         "dl2_redirect_parts",
-        "dl2_reverse_proxy",
-        "dl2_stream_proxy",
-        "playback_accel",
-        "webdav_service",
         "dl2_playback_probe",
         "native_cas",
         "cas_rapid_upload",
+        "edge_gateway",
+        "playback_replica",
+        "uds_control_service",
     }
 )
 
 _CORE_IMPORT_ALLOWED_FILES = frozenset(
     {
-        # 核心路由
+        # 核心路由（<50L 纯 Python 薄转发壳）
         "api/routes/dl2.py",
         "api/routes/dl2_edge.py",
         "api/routes/dl2_probe.py",
-        "api/routes/webdav.py",
-        "api/routes/core_internal.py",
+        "api/routes/uds_control.py",
         # 核心服务自身
         "services/dl2_redirect.py",
-        "services/dl2_reverse_proxy.py",
-        "services/dl2_stream_proxy.py",
-        "services/playback_accel.py",
-        "services/webdav_service.py",
         "services/dl2_playback_probe.py",
         "services/native_cas.py",
         "services/cas_rapid_upload.py",
         "services/edge_gateway.py",
+        "services/edge_gateway_handlers.py",
+        "services/uds_control_service.py",
         # 显式桥接与启动装配
         "services/core_client.py",
         "services/playback_sync.py",
@@ -80,11 +75,18 @@ _CORE_IMPORT_ALLOWED_FILES = frozenset(
 
 
 def _is_grpc_allowed_path(rel_posix: str) -> bool:
-    return rel_posix == "thirdparty/dl302_grpc_client.py" or rel_posix.startswith("thirdparty/dl302_rpc/")
+    _ = rel_posix
+    return False
 
 
 def _is_shell_import_core_allowed(rel_posix: str) -> bool:
-    return rel_posix in _CORE_IMPORT_ALLOWED_FILES or rel_posix.startswith("services/dl2_redirect_parts/")
+    return (
+        rel_posix in _CORE_IMPORT_ALLOWED_FILES
+        or rel_posix.startswith("services/dl2_redirect_parts/")
+        or rel_posix.startswith("services/native_cas/")
+        or rel_posix.startswith("services/edge_gateway/")
+        or rel_posix.startswith("services/playback_replica/")
+    )
 
 
 def _imports_protected_core(node: ast.AST, *, rel_posix: str) -> bool:

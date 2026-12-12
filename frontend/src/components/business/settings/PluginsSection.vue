@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed, reactive } from 'vue'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -298,7 +299,7 @@ const deleteMutation = useMutation({
 async function handleDeleteCustom(plugin: PluginItem) {
   const ok = await confirmDialog({
     title: `确认删除自定义插件「${plugin.plugin_key}」`,
-    description: '对应的 .py 插件文件与配置将被永久移除，此操作不可撤销。',
+    description: '对应的 .py 插件文件与配置将被彻底移除，此操作不可撤销。',
     confirmText: '确认删除',
     variant: 'destructive',
   })
@@ -618,15 +619,17 @@ async function openPluginLogs(plugin: PluginItem) {
     </div>
 
     <!-- Config Modal (unified with ManualOrganize glass modal) -->
-    <Teleport to="body">
-      <Transition name="fade">
-        <div v-if="sheetOpen" role="dialog" aria-modal="true" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-          <div class="absolute inset-0 modal-backdrop" @click="closeSheet" />
-          <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(sheetOpen)"
+      hide-header
+      width="max-w-xl"
+      z-class="z-[85]"
+      @close="closeSheet"
+    >
             <!-- Header -->
             <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
               <h3 class="text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">
-                配置 · {{ currentPlugin?.plugin_key }}
+                配置 · {{ (currentPlugin as any)?.name || currentPlugin?.plugin_key }}
               </h3>
               <button
                 type="button"
@@ -746,16 +749,16 @@ async function openPluginLogs(plugin: PluginItem) {
                 保存
               </Button>
             </div>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
+          </BaseModal>
 
     <!-- Custom Plugin Upload Modal -->
-    <Teleport to="body">
-      <div v-if="uploadOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-        <div class="absolute inset-0 modal-backdrop" @click="uploadOpen = false" />
-        <div class="modal-surface relative z-10 w-full max-w-lg overflow-hidden rounded-[24px] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(uploadOpen)"
+      hide-header
+      width="max-w-lg"
+      z-class="z-[85]"
+      @close="uploadOpen = false"
+    >
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div>
               <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">
@@ -834,15 +837,16 @@ async function openPluginLogs(plugin: PluginItem) {
               </Button>
             </div>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
 
     <!-- v2.35.0: Custom Plugin Runtime Logs & Circuit Breaker Modal -->
-    <Teleport to="body">
-      <div v-if="logsDialogOpen" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-        <div class="absolute inset-0 modal-backdrop" @click="logsDialogOpen = false" />
-        <div class="modal-surface relative z-10 w-full max-w-2xl overflow-hidden rounded-[24px] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(logsDialogOpen)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-[85]"
+      @close="logsDialogOpen = false"
+    >
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <div>
               <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">
@@ -889,9 +893,7 @@ async function openPluginLogs(plugin: PluginItem) {
           <div class="flex items-center justify-end gap-2 border-t border-[hsl(var(--border))] px-5 py-3">
             <Button variant="outline" size="sm" @click="logsDialogOpen = false">关闭</Button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
   </div>
 </template>
 

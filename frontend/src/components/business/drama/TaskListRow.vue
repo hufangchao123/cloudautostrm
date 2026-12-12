@@ -137,15 +137,21 @@ const lastExecText = computed(() => {
 })
 
 const driveLabel = computed(() => (props.account?.driveType ? getDriveTypeLabel(props.account.driveType) : ''))
+const isZeroLinkAutoAccount = computed(
+  () =>
+    !String(props.task.shareurl || '').trim()
+    && !String(props.task.account_name || '').trim()
+    && !props.account?.accountName,
+)
 const accountLabel = computed(() => {
   const acc = props.account
-  if (!acc) return '未识别'
-  if (acc.accountName) {
+  if (acc?.accountName) {
     if (acc.isAuto) {
       return driveLabel.value && acc.accountName === driveLabel.value ? '自动' : `${acc.accountName}(自动)`
     }
     return acc.accountName
   }
+  if (isZeroLinkAutoAccount.value) return '按全局网盘顺位匹配'
   return '未识别'
 })
 const showAccountLabel = computed(() => Boolean(accountLabel.value && (!driveLabel.value || accountLabel.value !== driveLabel.value)))
@@ -163,6 +169,8 @@ const preferredAccountsTitle = computed(() =>
 )
 
 const backupCount = computed(() => Math.max(0, (props.task.shareurls || []).filter((x) => !x.is_active).length))
+const isDynamicSearchTask = computed(() => Boolean((props.task.extra as any)?.dynamic_search_each_run))
+const hasMagnetFallback = computed(() => Boolean((props.task.extra as any)?.magnet_fallback_enabled))
 
 const qualityState = computed(() => {
   const qs = props.task.extra?.quality_state
@@ -283,7 +291,14 @@ async function handleFlushPendingQuality() {
           {{ airStatusLabel }}
         </span>
         <span
-          v-if="backupCount > 0"
+          v-if="isDynamicSearchTask"
+          class="rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-300"
+          title="动态按缺集搜源追更"
+        >
+          动态搜源{{ hasMagnetFallback ? ' · 磁力兜底' : '' }}
+        </span>
+        <span
+          v-else-if="backupCount > 0"
           class="rounded-full bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px] text-[hsl(var(--muted-foreground))]"
           :title="`主链接 + ${backupCount} 条备用链接`"
         >
@@ -295,17 +310,26 @@ async function handleFlushPendingQuality() {
     <!-- 2. 账号与保存路径 -->
     <div class="min-w-0 flex flex-col gap-0.5 text-xs">
       <div class="flex items-center gap-1.5 min-w-0">
-        <span
-          v-if="driveLabel"
-          class="shrink-0 rounded bg-[hsl(var(--primary)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]"
-        >
-          {{ driveLabel }}
-        </span>
-        <span
-          v-if="showAccountLabel"
-          class="truncate text-[hsl(var(--foreground)/0.85)]"
-          :title="accountLabel"
-        >{{ accountLabel }}</span>
+        <template v-if="isZeroLinkAutoAccount">
+          <span class="pill pill--info shrink-0 px-1.5 py-0.5 text-[10px]">自动选号</span>
+          <span
+            class="truncate text-[hsl(var(--muted-foreground))]"
+            title="零链接任务执行时将按全局网盘顺位自动匹配账号"
+          >按全局网盘顺位匹配</span>
+        </template>
+        <template v-else>
+          <span
+            v-if="driveLabel"
+            class="shrink-0 rounded bg-[hsl(var(--primary)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[hsl(var(--primary))]"
+          >
+            {{ driveLabel }}
+          </span>
+          <span
+            v-if="showAccountLabel"
+            class="truncate text-[hsl(var(--foreground)/0.85)]"
+            :title="accountLabel"
+          >{{ accountLabel }}</span>
+        </template>
         <span
           v-if="preferredAccounts.length > 1"
           class="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400"

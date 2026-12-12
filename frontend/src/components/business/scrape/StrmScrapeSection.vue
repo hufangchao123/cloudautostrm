@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -812,7 +813,18 @@ async function handleCleanOrphans() {
   }
 }
 
+const route = useRoute()
+
 onMounted(() => {
+  const qDir = String(route.query.dir_prefix || '').trim()
+  if (qDir) {
+    filter.dir_prefix = qDir
+  }
+  const qSearch = String(route.query.q || '').trim()
+  if (qSearch) {
+    filter.q = qSearch
+    appliedQ.value = qSearch
+  }
   void loadAll()
   void syncProgressOnMount()
 })
@@ -1109,6 +1121,9 @@ onBeforeUnmount(() => {
         </div>
         <select v-model="filter.dir_prefix" class="h-10 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs" @change="loadAll({ resetPage: true })">
           <option value="">全部目录</option>
+          <option v-if="filter.dir_prefix && !dirs.some((d) => d.dir === filter.dir_prefix)" :value="filter.dir_prefix">
+            {{ filter.dir_prefix }}
+          </option>
           <option v-for="d in dirs" :key="d.dir" :value="d.dir">{{ d.label }} ({{ d.total }})</option>
         </select>
         <select v-model="statusSelectValue" class="h-10 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs">

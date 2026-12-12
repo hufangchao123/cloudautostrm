@@ -1,9 +1,4 @@
 import { http } from '@/api/http'
-import type { components, paths } from '@/types/api.gen'
-
-// T12: OpenAPI 生成类型锚定（dl302 核心路由与 Schema）
-export type OpenApiDL302ConfigOut = components['schemas']['DL302ConfigOut']
-export type OpenApiDL302ConfigResponse = paths['/api/dl302/config']['get']['responses'][200]['content']['application/json']
 import type { DL302CASTask, DL302CASTaskItem, DL302CASTaskListResult, DL302CasGenerateResult, DL302Config, DL302StrmGenerateResult, DL302SupportedDriver, ProxyTarget, ReverseProxyStatus } from '@/types/dl302'
 
 export async function fetchDL302SupportedDrivers() {
@@ -40,6 +35,9 @@ export async function patchDL302Config(payload: {
   dl2_strm_drives?: string[] | null
   dl2_route_strategy?: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | null
   dl2_prefer_cached_account?: boolean | null
+  dl2_default_master_policy?: 'master_fallback_only' | 'master_storage_only' | 'master_active' | null
+  dl2_sticky_scope?: 'auto' | 'client_ip' | 'client_ip_path' | 'device_id' | null
+  dl2_jit_timeout_sec?: number | null
   quark_download_api?: 'auto' | 'tv' | 'web' | null
   quark_intranet_transport?: 'auto' | 'redirect' | 'proxy' | null
   pan123_transport?: 'redirect' | 'proxy' | 'wan_proxy' | null
@@ -48,6 +46,7 @@ export async function patchDL302Config(payload: {
   quark_lan_default_quality?: '4k' | 'super' | 'high' | 'low' | null
   quark_wan_default_quality?: '4k' | 'super' | 'high' | 'low' | null
   quark_streaming_fallback?: 'fallback_raw' | 'strict' | null
+  quark_m3u8_policy?: 'auto' | 'allow' | 'fallback_raw' | null
   dl2_url_token?: string | null
   proxy_targets?: Omit<ProxyTarget, 'id'> & { id?: string | null }[] | null
 }) {
@@ -119,6 +118,36 @@ export type Dl2StatsResult = {
     strategy: 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip' | string
     prefer_cached_account: boolean
     accounts: Dl2RoutingAccountItem[]
+  }
+  multi_account?: {
+    available?: boolean
+    state?: string
+    master_count: number
+    sub_player_count: number
+    total_active_replicas: number
+    total_replica_bytes: number
+    pools: Array<{
+      account_id: number
+      name: string
+      drive_type: string
+      drive_key?: string
+      enabled?: boolean
+      master_playback_policy: string
+      account_group?: string
+      storage_space?: string
+      sub_players: Array<{
+        account_id: number
+        name: string
+        drive_type?: string
+        enabled: boolean
+        offload_mode: string
+        replica_quota_gb: number
+        active_replicas: number
+        used_bytes: number
+      }>
+    }>
+    jit?: Record<string, number>
+    share_pool?: Record<string, number>
   }
 }
 

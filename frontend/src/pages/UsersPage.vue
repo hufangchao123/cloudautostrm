@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, computed } from 'vue'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/vue-query'
 import { UserPlus, Users, Shield, ShieldCheck, Search, UserCircle, CheckSquare, Trash2 } from 'lucide-vue-next'
@@ -14,7 +15,6 @@ import {
   batchSetUserRoles,
 } from '@/api/users'
 import type { UserItem, RoleItem } from '@/types/user'
-import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import Button from '@/components/ui/button/Button.vue'
 import Badge from '@/components/ui/badge/Badge.vue'
 import Input from '@/components/ui/input/Input.vue'
@@ -167,7 +167,7 @@ const deleteUserMutation = useMutation({
 
 async function handleDeleteUser(user: UserItem) {
   const ok = await confirmDialog({
-    title: `确认永久删除用户「${user.username}」？`,
+    title: `确认彻底删除用户「${user.username}」？`,
     description: '删除后该账号立即无法登录，此操作不可撤销。',
     confirmText: '确认删除',
     variant: 'destructive',
@@ -523,133 +523,109 @@ function roleDisplayName(name: string) {
     </div>
 
     <!-- Create User Dialog -->
-    <Teleport to="body">
+    <BaseModal
+      :open="showCreateDialog"
+      title="添加用户"
+      :icon="UserCircle"
+      size="sm"
+      z-class="z-50"
+      body-class="px-5 py-4 space-y-4"
+      @close="closeCreateDialog"
+    >
       <div
-        v-if="showCreateDialog"
-        class="fixed inset-0 z-50 flex items-center justify-center p-4"
-        @click.self="closeCreateDialog"
+        v-if="createError"
+        class="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-600 dark:text-rose-300"
       >
-        <div
-          class="absolute inset-0 modal-backdrop"
-          @click="closeCreateDialog"
-        />
-        <Card class="modal-surface relative z-10 w-full max-w-md rounded-[24px] sm:rounded-[28px]">
-          <CardHeader>
-            <div class="flex items-center gap-2">
-              <UserCircle class="h-5 w-5 text-[hsl(var(--cinema-gold))]" />
-              <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">添加用户</h2>
-            </div>
-          </CardHeader>
-          <CardContent class="space-y-4">
-            <div
-              v-if="createError"
-              class="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-600 dark:text-rose-300"
-            >
-              {{ createError }}
-            </div>
-            <div class="space-y-2">
-              <label class="field-label">用户名</label>
-              <Input v-model="newUsername" placeholder="请输入用户名" :disabled="createLoading" />
-            </div>
-            <div class="space-y-2">
-              <label class="field-label">邮箱（可选）</label>
-              <Input v-model="newEmail" placeholder="user@example.com" :disabled="createLoading" />
-            </div>
-            <div class="space-y-2">
-              <label class="field-label">密码</label>
-              <Input v-model="newPassword" type="password" placeholder="至少 6 位" :disabled="createLoading" />
-            </div>
-            <div class="flex justify-end gap-3 pt-2">
-              <Button variant="outline" :disabled="createLoading" @click="closeCreateDialog">取消</Button>
-              <Button :disabled="createLoading" @click="handleCreateUser">
-                <template v-if="createLoading">
-                  <svg class="mr-2 h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
-                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
-                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                  </svg>
-                  创建中...
-                </template>
-                <template v-else>确认创建</template>
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+        {{ createError }}
       </div>
-    </Teleport>
+      <div class="space-y-2">
+        <label class="field-label">用户名</label>
+        <Input v-model="newUsername" placeholder="请输入用户名" :disabled="createLoading" />
+      </div>
+      <div class="space-y-2">
+        <label class="field-label">邮箱（可选）</label>
+        <Input v-model="newEmail" placeholder="user@example.com" :disabled="createLoading" />
+      </div>
+      <div class="space-y-2">
+        <label class="field-label">密码</label>
+        <Input v-model="newPassword" type="password" placeholder="至少 6 位" :disabled="createLoading" />
+      </div>
+      <template #footer>
+        <Button variant="outline" :disabled="createLoading" @click="closeCreateDialog">取消</Button>
+        <Button :disabled="createLoading" @click="handleCreateUser">
+          <template v-if="createLoading">
+            <svg class="mr-2 h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+            </svg>
+            创建中...
+          </template>
+          <template v-else>确认创建</template>
+        </Button>
+      </template>
+    </BaseModal>
 
     <!-- Role Assignment Dialog -->
-    <Teleport to="body">
-      <div
-        v-if="roleDialogVisible"
-        class="fixed inset-0 z-50 flex items-center justify-center p-4"
-        @click.self="closeRoleDialog"
-      >
-        <div
-          class="absolute inset-0 modal-backdrop"
-          @click="closeRoleDialog"
-        />
-        <Card class="modal-surface relative z-10 w-full max-w-md rounded-[24px] sm:rounded-[28px]">
-          <CardHeader>
-            <div class="flex items-center gap-2">
-              <Shield class="h-5 w-5 text-[hsl(var(--cinema-gold))]" />
-              <h2 class="text-lg font-semibold text-[hsl(var(--foreground))]">{{ roleDialogTitle }}</h2>
-            </div>
-          </CardHeader>
-          <CardContent class="space-y-4">
-            <p class="text-sm text-[hsl(var(--muted-foreground))]">
-              选择要分配的角色：
-            </p>
+    <BaseModal
+      :open="roleDialogVisible"
+      :title="roleDialogTitle"
+      :icon="Shield"
+      size="sm"
+      z-class="z-50"
+      body-class="px-5 py-4 space-y-4"
+      @close="closeRoleDialog"
+    >
+      <p class="text-sm text-[hsl(var(--muted-foreground))]">
+        选择要分配的角色：
+      </p>
 
-            <div v-if="roles.length === 0" class="py-4 text-center text-sm text-[hsl(var(--muted-foreground))]">
-              暂无可用角色
-            </div>
-
-            <div v-else class="space-y-2">
-              <label
-                v-for="role in roles"
-                :key="role.id"
-                class="flex cursor-pointer items-center gap-3 rounded-xl border px-3 py-2.5 transition-colors"
-                :class="
-                  roleDialogSelectedIds.has(role.id)
-                    ? 'border-[hsl(var(--cinema-gold))] bg-[hsl(var(--cinema-gold)/0.08)]'
-                    : 'border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/0.35)]'
-                "
-              >
-                <input
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-[hsl(var(--border))] accent-[hsl(var(--primary))]"
-                  :checked="roleDialogSelectedIds.has(role.id)"
-                  @change="toggleRoleSelection(role.id)"
-                />
-                <div class="flex-1">
-                  <div class="flex items-center gap-2">
-                    <ShieldCheck v-if="role.name === 'admin'" class="h-4 w-4 text-[hsl(var(--cinema-gold))]" />
-                    <Shield v-else class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-                    <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ roleDisplayName(role.name) }}</span>
-                  </div>
-                  <p v-if="role.description" class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-                    {{ role.description }}
-                  </p>
-                </div>
-              </label>
-            </div>
-
-            <div class="flex justify-end gap-3 pt-2">
-              <Button variant="outline" :disabled="roleDialogLoading" @click="closeRoleDialog">取消</Button>
-              <Button :disabled="roleDialogLoading" @click="submitRoleDialog">
-                <template v-if="roleDialogLoading">
-                  <svg class="mr-2 h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
-                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
-                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                  </svg>
-                  保存中...
-                </template>
-                <template v-else>确认分配</template>
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+      <div v-if="roles.length === 0" class="py-4 text-center text-sm text-[hsl(var(--muted-foreground))]">
+        暂无可用角色
       </div>
-    </Teleport>
+
+      <div v-else class="space-y-2">
+        <label
+          v-for="role in roles"
+          :key="role.id"
+          class="flex cursor-pointer items-center gap-3 rounded-xl border px-3 py-2.5 transition-colors"
+          :class="
+            roleDialogSelectedIds.has(role.id)
+              ? 'border-[hsl(var(--cinema-gold))] bg-[hsl(var(--cinema-gold)/0.08)]'
+              : 'border-[hsl(var(--border))] hover:bg-[hsl(var(--muted)/0.35)]'
+          "
+        >
+          <input
+            type="checkbox"
+            class="h-4 w-4 rounded border-[hsl(var(--border))] accent-[hsl(var(--primary))]"
+            :checked="roleDialogSelectedIds.has(role.id)"
+            @change="toggleRoleSelection(role.id)"
+          />
+          <div class="flex-1">
+            <div class="flex items-center gap-2">
+              <ShieldCheck v-if="role.name === 'admin'" class="h-4 w-4 text-[hsl(var(--cinema-gold))]" />
+              <Shield v-else class="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
+              <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ roleDisplayName(role.name) }}</span>
+            </div>
+            <p v-if="role.description" class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
+              {{ role.description }}
+            </p>
+          </div>
+        </label>
+      </div>
+
+      <template #footer>
+        <Button variant="outline" :disabled="roleDialogLoading" @click="closeRoleDialog">取消</Button>
+        <Button :disabled="roleDialogLoading" @click="submitRoleDialog">
+          <template v-if="roleDialogLoading">
+            <svg class="mr-2 h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+            </svg>
+            保存中...
+          </template>
+          <template v-else>确认分配</template>
+        </Button>
+      </template>
+    </BaseModal>
   </div>
 </template>

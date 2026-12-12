@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, reactive, watch, nextTick, onBeforeUnmount, computed } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import SyncFileRow from '@/components/business/sync/SyncFileRow.vue'
 import { useStreamLog } from '@/composables/useStreamLog'
 import { fetchSyncExecutionLatest, fetchSyncExecutionFiles, fetchSyncExecutions, cancelSyncExecution } from '@/api/syncTasks'
@@ -546,30 +548,7 @@ function handleHistoryChange(ev: Event) {
 }
 
 async function copyTextSafe(text: string): Promise<boolean> {
-  if (!text) return false
-  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch {
-      // 局域网 HTTP 环境下 clipboard API 可能受限，回退 execCommand('copy')
-    }
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    ta.style.left = '-9999px'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    return ok
-  } catch {
-    return false
-  }
+  return copyToClipboard(text)
 }
 
 async function copyFailedList() {
@@ -897,13 +876,11 @@ watch(
         startConnection()
         startPolling()
       }
-      document.body.style.overflow = 'hidden'
     } else {
       loadReqSeq += 1
       stop()
       stopPolling()
       stopElapsedTicker()
-      document.body.style.overflow = ''
     }
   },
 )
@@ -913,22 +890,18 @@ onBeforeUnmount(() => {
   stop()
   stopPolling()
   stopElapsedTicker()
-  document.body.style.overflow = ''
 })
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="sync-log-dialog">
-      <div
-        v-if="visible"
-        class="fixed inset-0 z-[100] flex items-center justify-center"
-      >
-        <!-- Overlay -->
-        <div class="absolute inset-0 modal-backdrop" @click="close" />
-
-        <!-- Panel -->
-        <div class="modal-surface relative z-10 flex h-[85dvh] w-[92vw] max-w-5xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+  <BaseModal
+    :open="visible"
+    hide-header
+    width="w-[92vw] max-w-5xl"
+    z-class="z-[100]"
+    content-class="h-[85dvh]"
+    @close="close"
+  >
           <!-- Header -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.22)] px-5 py-3.5">
             <div class="flex flex-wrap items-center gap-2.5">
@@ -1329,10 +1302,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+  </BaseModal>
 </template>
 
 <style scoped>

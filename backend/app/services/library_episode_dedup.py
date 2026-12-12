@@ -30,11 +30,9 @@ from app.services.monitor_organize import identify
 
 logger = logging.getLogger(__name__)
 
-_VIDEO_EXTS = {
-    ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
-    ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v", ".strm",
-    ".3g2", ".3gp", ".asf", ".f4v", ".mts", ".ogv", ".vob",
-}
+from app.services.media_parser.types import VIDEO_EXTS as _MP_VIDEO_EXTS
+
+_VIDEO_EXTS = _MP_VIDEO_EXTS | frozenset({".strm"})
 
 _SUBTITLE_EXTS = {
     ".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".smi", ".lrc",
@@ -482,8 +480,20 @@ def collect_library_existing_episodes(
     tmdb_id: int | None = None,
     media_type: str | None = None,
     strm_root_dirs: Iterable[str] | None = None,
+    task_uid: str | None = None,
+    savepath: str | None = None,
 ) -> set[tuple[str, ...]]:
-    """F-078 + R2-125: 从目标网盘 lsdir 缓存、本地 .nfo 与已整理台账收集该作品已入库的集/期或电影签名集合。"""
+    """F-078 + R2-125 + WP-3A: 从目标网盘 lsdir 缓存（含 SyncTaskDramaLink 关联目标盘/本地目录）、本地 .nfo 与已整理台账收集判重签名。"""
+    from app.services.library_episode_dedup_targets import (
+        collect_lsdir_scan_stats,
+        resolve_dedup_scan_targets,
+        scan_local_target_dirs_episodes,
+        scan_lsdir_cache_for_episodes,
+        scan_monitor_records_for_episodes,
+        scan_sync_snapshots_for_episodes,
+    )
+    from app.services.monitor_organize.redundant import get_effective_custom_redundant_roots_map
+
     work_tokens: list[str] = []
     for raw_name in (taskname, tmdb_series_title):
         t = _norm_title(raw_name)
@@ -494,8 +504,6 @@ def collect_library_existing_episodes(
 
     existing_keys: set[tuple[str, ...]] = set()
     is_movie_hint = str(media_type or "").strip().lower() == "movie"
-
-    # 0. R2-125 Tier 1: 本地 STRM/媒体目录电影 .nfo（`<tmdbid>` 与 `<title>/<year>`）
     try:
         nfo_keys = _collect_local_nfo_movie_keys(db, strm_root_dirs=strm_root_dirs)
         if tmdb_id and int(tmdb_id) > 0:
@@ -503,241 +511,78 @@ def collect_library_existing_episodes(
             if target_tid_key in nfo_keys:
                 existing_keys.add(target_tid_key)
         for k in nfo_keys:
-            if k[0] == "movie_ty":
-                if is_movie_hint or any(wt in k[1] or k[1] in wt for wt in work_tokens):
-                    existing_keys.add(k)
+            if k[0] == "movie_ty" and (is_movie_hint or any(wt in k[1] or k[1] in wt for wt in work_tokens)):
+                existing_keys.add(k)
     except Exception as exc:
         logger.debug("扫描本地电影 NFO 判重签名失败: %s", exc)
 
-    # 1. 从 DriveAccountLsdirCache（已扫描的媒体库缓存）收集，并记录各账号实时缓存索引以核验历史台账
-    from app.services.monitor_organize.redundant import get_effective_custom_redundant_roots_map
-
     custom_redundant_by_acc = get_effective_custom_redundant_roots_map(db)
+    targets = resolve_dedup_scan_targets(
+        db, account_name=account_name, account_names=account_names, task_uid=task_uid, taskname=taskname, savepath=savepath
+    )
+    accounts_with_cache: set[int] = set()
     cached_paths_by_acc: dict[int, set[str]] = {}
     latest_cache_scan_by_acc: dict[int, datetime] = {}
-    accounts_with_cache: set[int] = set()
-    acc_name_to_id: dict[str, int] = {}
     try:
-        all_acc_rows = db.execute(select(DriveAccount.id, DriveAccount.name, DriveAccount.enabled)).all()
-        for aid_row, aname_row, _aen in all_acc_rows:
-            if aname_row:
-                acc_name_to_id[str(aname_row).strip()] = int(aid_row)
-
-        acc_ids: list[int] = []
-        requested_names: list[str] = []
-        for nm in account_names or ():
-            s = str(nm or "").strip()
-            if s and s not in requested_names:
-                requested_names.append(s)
-        if account_name and str(account_name).strip():
-            s = str(account_name).strip()
-            if s not in requested_names:
-                requested_names.append(s)
-        for nm in requested_names:
-            aid = acc_name_to_id.get(nm)
-            if aid is not None and int(aid) not in acc_ids:
-                acc_ids.append(int(aid))
-        if not acc_ids:
-            acc_ids = [int(aid_row) for aid_row, _an, aen in all_acc_rows if aen]
-
-        if acc_ids:
-            # 统计哪些账号已经具备 lsdir 缓存及最新扫描时间（含仅剩目录的情况）
-            scan_stats = db.execute(
-                select(
-                    DriveAccountLsdirCache.account_id,
-                    func.max(DriveAccountLsdirCache.scanned_at),
-                )
-                .where(DriveAccountLsdirCache.account_id.in_(acc_ids))
-                .group_by(DriveAccountLsdirCache.account_id)
-            ).all()
-            for stat_aid, stat_max_dt in scan_stats:
-                aid_int = int(stat_aid)
-                accounts_with_cache.add(aid_int)
-                cached_paths_by_acc.setdefault(aid_int, set())
-                if stat_max_dt is not None:
-                    if stat_max_dt.tzinfo is None:
-                        stat_max_dt = stat_max_dt.replace(tzinfo=timezone.utc)
-                    latest_cache_scan_by_acc[aid_int] = stat_max_dt
-
-            # m-17: 改为按主键游标分页读取 lsdir_cache（WHERE id > last_id ORDER BY id LIMIT 5000），杜绝百万级大库 OOM
-            from app.services.dl302_strm import is_staging_path
-
-            last_cache_id = 0
-            while True:
-                batch_rows = (
-                    db.execute(
-                        select(
-                            DriveAccountLsdirCache.id,
-                            DriveAccountLsdirCache.account_id,
-                            DriveAccountLsdirCache.full_path,
-                            DriveAccountLsdirCache.name,
-                            DriveAccountLsdirCache.size,
-                        )
-                        .where(
-                            DriveAccountLsdirCache.account_id.in_(acc_ids),
-                            DriveAccountLsdirCache.is_dir.is_(False),
-                            DriveAccountLsdirCache.id > last_cache_id,
-                        )
-                        .order_by(DriveAccountLsdirCache.id.asc())
-                        .limit(5000)
-                    )
-                    .all()
-                )
-                if not batch_rows:
-                    break
-                last_cache_id = int(batch_rows[-1][0])
-                for _rid, row_aid, full_path, name, size in batch_rows:
-                    fp = str(full_path or "")
-                    norm_fp = "/" + fp.replace("\\", "/").strip("/")
-                    cached_paths_by_acc.setdefault(int(row_aid), set()).add(norm_fp.lower())
-                    # F-110 + R2-129 + v2.60.0: 暂存转存目录、回收/冗余及账号自定义冗余目录不计入「媒体库已有」判重源
-                    if is_staging_path(fp) or _is_excluded_library_path(
-                        norm_fp,
-                        custom_redundant_root=custom_redundant_by_acc.get(int(row_aid)),
-                    ):
-                        continue
-                    fn = str(name or posixpath.basename(fp))
-                    ext = os.path.splitext(fn)[1].lower()
-                    if ext not in _VIDEO_EXTS:
-                        continue
-                    work_matched = _path_matches_work(fp, work_tokens)
-                    sig = extract_episode_signature(fn, full_path=fp)
-                    if work_matched:
-                        existing_keys.update(sig["keys"])
-                        # 电影文件额外记录 work_token + 年份，以及大小 ±1% 签名
-                        if sig["episode"] is None and sig["period"] is None:
-                            yr = sig.get("movie_year")
-                            if yr:
-                                for wt in work_tokens:
-                                    existing_keys.add(("movie_ty", wt, str(yr)))
-                            if size is not None and int(size) >= _MOVIE_SIZE_MIN_BYTES:
-                                lib_title = (sig.get("movie_titles") or ("",))[0]
-                                existing_keys.add(("movie_size", str(int(size)), lib_title))
-                    elif is_movie_hint and sig["episode"] is None and sig["period"] is None:
-                        # 电影任务下，即便目录/文件名是外文名（未命中中文 taskname），仍保留 Tier 2（标题+年份）与 Tier 3（大小±1%）
-                        for k in sig["keys"]:
-                            if k[0] == "movie_ty":
-                                existing_keys.add(k)
-                        if size is not None and int(size) >= _MOVIE_SIZE_MIN_BYTES:
-                            lib_title = (sig.get("movie_titles") or ("",))[0]
-                            existing_keys.add(("movie_size", str(int(size)), lib_title))
+        accounts_with_cache, cached_paths_by_acc, latest_cache_scan_by_acc = collect_lsdir_scan_stats(
+            db, targets.acc_ids, _ensure_utc_dt
+        )
+        scan_lsdir_cache_for_episodes(
+            db,
+            acc_ids=targets.acc_ids,
+            custom_redundant_by_acc=custom_redundant_by_acc,
+            cached_paths_by_acc=cached_paths_by_acc,
+            work_tokens=work_tokens,
+            is_movie_hint=is_movie_hint,
+            existing_keys=existing_keys,
+            video_exts=_VIDEO_EXTS,
+            movie_size_min_bytes=_MOVIE_SIZE_MIN_BYTES,
+            is_excluded_path=_is_excluded_library_path,
+            path_matches_work=_path_matches_work,
+            extract_sig=extract_episode_signature,
+        )
     except Exception as exc:
         logger.debug("收集 lsdir 缓存已入库集号失败: %s", exc)
 
-    # 2. 从 MonitorFileRecord（已应用入库台账）补充，但必须与实时缓存/本地文件交叉核验，
-    #    防止用户已在 Emby/网盘手动删除作品后仍被历史 applied 台账永久幽灵跳过（v2.39.14）
-    try:
-        now_utc = datetime.now(timezone.utc)
-        grace_cutoff = now_utc - timedelta(minutes=5)
-        target_acc_names = {
-            str(x or "").strip()
-            for x in ([account_name] if account_name else []) + list(account_names or [])
-            if str(x or "").strip()
-        }
-        target_acc_name = str(account_name or "").strip()
-
-        mrows = db.execute(
-            select(
-                MonitorFileRecord.dest_path,
-                MonitorFileRecord.identified_json,
-                MonitorFileRecord.plan_json,
-                MonitorFileRecord.name,
-                MonitorFileRecord.size,
-                MonitorFileRecord.processed_at,
-                MonitorFileRecord.updated_at,
-                MonitorSource.source_type,
-                MonitorSource.account_name,
+    if targets.local_target_dirs:
+        try:
+            scan_local_target_dirs_episodes(
+                targets.local_target_dirs, work_tokens=work_tokens, is_movie_hint=is_movie_hint, existing_keys=existing_keys,
+                video_exts=_VIDEO_EXTS, movie_size_min_bytes=_MOVIE_SIZE_MIN_BYTES,
+                path_matches_work=_path_matches_work, extract_sig=extract_episode_signature,
             )
-            .outerjoin(MonitorSource, MonitorFileRecord.source_id == MonitorSource.id)
-            .where(MonitorFileRecord.status.in_(("applied", "organized", "done")))
-            .order_by(MonitorFileRecord.id.desc())
-            .limit(2000)
-        ).all()
-        for dest_path, identified_json, plan_json_raw, rec_name, rec_size, rec_proc_at, rec_upd_at, src_type, src_acc_name in mrows:
-            tp = str(dest_path or "")
-            src_type_s = str(src_type or "account").strip().lower()
-            plan_target_acc = ""
-            if plan_json_raw:
-                try:
-                    pj_obj = json.loads(plan_json_raw)
-                    if isinstance(pj_obj, dict):
-                        plan_target_acc = str(pj_obj.get("target_account_name") or pj_obj.get("target_account") or "").strip()
-                except (ValueError, TypeError):
-                    plan_target_acc = ""
-            src_acc_s = plan_target_acc or str(src_acc_name or "").strip()
+        except Exception as exc:
+            logger.debug("扫描关联同步本地目标目录集号失败: %s", exc)
+    if targets.linked_sync_tasks:
+        try:
+            scan_sync_snapshots_for_episodes(
+                db, targets=targets, work_tokens=work_tokens, is_movie_hint=is_movie_hint, existing_keys=existing_keys,
+                video_exts=_VIDEO_EXTS, movie_size_min_bytes=_MOVIE_SIZE_MIN_BYTES,
+                path_matches_work=_path_matches_work, extract_sig=extract_episode_signature,
+            )
+        except Exception as exc:
+            logger.debug("扫描关联同步目标快照集号失败: %s", exc)
 
-            # 指定了目标账号集合时，不串读其他网盘账号的历史整理台账（含 offline 云盘离线源）
-            if target_acc_names and src_type_s != "local" and src_acc_s and src_acc_s not in target_acc_names:
-                continue
-
-            # 实时存在性核验：已删除文件不再作为「媒体库已存在」判重依据
-            # m-17: source_type="offline" 属于云盘离线下载（dest_path 为云端路径），严禁按本地磁盘 Path.is_file() 误丢弃
-            if src_type_s == "local":
-                if tp and not Path(tp).is_file():
-                    continue
-            else:
-                rec_aid = acc_name_to_id.get(src_acc_s)
-                if rec_aid is None and target_acc_name:
-                    rec_aid = acc_name_to_id.get(target_acc_name)
-                if tp and _is_excluded_library_path(
-                    tp,
-                    custom_redundant_root=custom_redundant_by_acc.get(rec_aid) if rec_aid is not None else None,
-                ):
-                    continue
-                if rec_aid is not None and rec_aid in accounts_with_cache:
-                    norm_tp = ("/" + tp.replace("\\", "/").strip("/")).lower() if tp else ""
-                    if not norm_tp or norm_tp not in cached_paths_by_acc.get(rec_aid, set()):
-                        # 仅对 5 分钟内刚整理完成且晚于上次 lsdir 扫描的新文件给予短暂宽限，避免连跑重复转存
-                        rec_ts = rec_proc_at or rec_upd_at
-                        if rec_ts is not None and rec_ts.tzinfo is None:
-                            rec_ts = rec_ts.replace(tzinfo=timezone.utc)
-                        last_scan = latest_cache_scan_by_acc.get(rec_aid)
-                        in_recent_grace = (
-                            rec_ts is not None
-                            and rec_ts >= grace_cutoff
-                            and (last_scan is None or rec_ts > last_scan)
-                        )
-                        if not in_recent_grace:
-                            continue
-
-            ident: dict[str, Any] = {}
-            if identified_json:
-                try:
-                    parsed_ident = json.loads(identified_json)
-                    if isinstance(parsed_ident, dict):
-                        ident = parsed_ident
-                except Exception as exc:
-                    logger.debug("解析 MonitorFileRecord.identified_json 失败: %s", exc)
-            rec_tmdb_id = ident.get("tmdb_id")
-            rec_title = str(ident.get("title") or "")
-            rec_media_type = str(ident.get("media_type") or "").strip().lower()
-            rec_year = str(ident.get("year") or "").strip() or None
-            sn = ident.get("season")
-            ep = ident.get("episode")
-
-            tmdb_matched = bool(tmdb_id and int(tmdb_id) > 0 and rec_tmdb_id and int(rec_tmdb_id) == int(tmdb_id))
-            work_matched = _path_matches_work(tp, work_tokens) or _path_matches_work(rec_title, work_tokens)
-            if not (tmdb_matched or work_matched):
-                continue
-
-            if rec_media_type == "movie" or (ep is None and is_movie_hint):
-                if rec_tmdb_id and int(rec_tmdb_id) > 0:
-                    existing_keys.add(("movie_tmdb", str(int(rec_tmdb_id))))
-                norm_rt = _norm_title(rec_title)
-                if norm_rt and rec_year:
-                    existing_keys.add(("movie_ty", norm_rt, rec_year))
-                if tp:
-                    sig = extract_episode_signature(posixpath.basename(tp), full_path=tp)
-                    existing_keys.update(sig["keys"])
-                if rec_size and int(rec_size) >= _MOVIE_SIZE_MIN_BYTES:
-                    existing_keys.add(("movie_size", str(int(rec_size)), norm_rt))
-            else:
-                if tp:
-                    sig = extract_episode_signature(posixpath.basename(tp), full_path=tp)
-                    existing_keys.update(sig["keys"])
-                if ep is not None:
-                    v_tag, p_tag = _extract_version_and_part(posixpath.basename(tp or rec_name or ""))
-                    existing_keys.add(("se", str(1 if sn is None else int(sn)), str(int(ep)), p_tag, v_tag))
+    try:
+        scan_monitor_records_for_episodes(
+            db,
+            targets=targets,
+            account_name=account_name,
+            custom_redundant_by_acc=custom_redundant_by_acc,
+            accounts_with_cache=accounts_with_cache,
+            cached_paths_by_acc=cached_paths_by_acc,
+            latest_cache_scan_by_acc=latest_cache_scan_by_acc,
+            work_tokens=work_tokens,
+            tmdb_id=tmdb_id,
+            is_movie_hint=is_movie_hint,
+            existing_keys=existing_keys,
+            movie_size_min_bytes=_MOVIE_SIZE_MIN_BYTES,
+            is_excluded_path=_is_excluded_library_path,
+            path_matches_work=_path_matches_work,
+            norm_title=_norm_title,
+            extract_sig=extract_episode_signature,
+            extract_ver_part=_extract_version_and_part,
+        )
     except Exception as exc:
         logger.debug("收集整理台账已入库集号失败: %s", exc)
 
@@ -753,10 +598,19 @@ def collect_library_existing_episodes_detailed(
     tmdb_series_title: str | None = None,
     tmdb_id: int | None = None,
     media_type: str | None = None,
+    task_uid: str | None = None,
+    savepath: str | None = None,
 ) -> dict[str, list[ExistingEpisodeMeta]]:
-    """v2.59.0 Stage 2: 从本地 lsdir_cache 与 MonitorFileRecord 收集带画质/体积/入库时间的库内集数元数据（零外网调用）。"""
-    from app.services.dl302_strm import is_staging_path
-    from app.services.drama_quality_policy import derive_episode_key, parse_media_quality
+    """v2.59.0 Stage 2 + WP-3A: 从 lsdir_cache、关联同步目标与 MonitorFileRecord 收集带画质/体积/入库时间的库内集数元数据。"""
+    from app.services.library_episode_dedup_targets import (
+        collect_lsdir_scan_stats,
+        resolve_dedup_scan_targets,
+        scan_local_target_dirs_detailed,
+        scan_lsdir_cache_for_detailed,
+        scan_monitor_records_for_detailed,
+        scan_sync_snapshots_for_detailed,
+    )
+    from app.services.monitor_organize.redundant import get_effective_custom_redundant_roots_map
 
     work_tokens: list[str] = []
     for raw_name in (taskname, tmdb_series_title):
@@ -768,9 +622,7 @@ def collect_library_existing_episodes_detailed(
 
     is_movie_hint = str(media_type or "").strip().lower() == "movie"
     eff_media_type = "movie" if is_movie_hint else "tv"
-
     result: dict[str, list[ExistingEpisodeMeta]] = {}
-    # (account_id_or_none, norm_path_lower) -> (ep_key, index_in_list) 用于去重与台账入库时间对齐
     index_by_acc_path: dict[tuple[int | None, str], tuple[str, int]] = {}
     seen_identities: set[tuple[int | None, str, str]] = set()
 
@@ -785,345 +637,79 @@ def collect_library_existing_episodes_detailed(
         if norm_p:
             index_by_acc_path[(meta.account_id, norm_p)] = (meta.ep_key, len(bucket) - 1)
 
-    from app.services.monitor_organize.redundant import get_effective_custom_redundant_roots_map
-
     custom_redundant_by_acc = get_effective_custom_redundant_roots_map(db)
+    targets = resolve_dedup_scan_targets(
+        db, account_name=account_name, account_names=account_names, task_uid=task_uid, taskname=taskname, savepath=savepath
+    )
+    accounts_with_cache: set[int] = set()
     cached_paths_by_acc: dict[int, set[str]] = {}
     latest_cache_scan_by_acc: dict[int, datetime] = {}
-    accounts_with_cache: set[int] = set()
-    acc_name_to_id: dict[str, int] = {}
-    acc_info_by_id: dict[int, tuple[str, str]] = {}
-
-    # 1. 从 DriveAccountLsdirCache 主键游标分页收集（排除暂存目录、回收/冗余、账号自定义冗余目录与 BDMV/VIDEO_TS）
     try:
-        all_acc_rows = db.execute(
-            select(DriveAccount.id, DriveAccount.name, DriveAccount.drive_type, DriveAccount.enabled)
-        ).all()
-        for aid_row, aname_row, adrive_row, _aen in all_acc_rows:
-            aid_int = int(aid_row)
-            aname_s = str(aname_row or "").strip()
-            adrive_s = str(adrive_row or "").strip().lower()
-            acc_info_by_id[aid_int] = (aname_s, adrive_s)
-            if aname_s:
-                acc_name_to_id[aname_s] = aid_int
-
-        acc_ids: list[int] = []
-        requested_names: list[str] = []
-        for nm in account_names or ():
-            s = str(nm or "").strip()
-            if s and s not in requested_names:
-                requested_names.append(s)
-        if account_name and str(account_name).strip():
-            s = str(account_name).strip()
-            if s not in requested_names:
-                requested_names.append(s)
-        for nm in requested_names:
-            aid = acc_name_to_id.get(nm)
-            if aid is not None and aid not in acc_ids:
-                acc_ids.append(aid)
-        if not acc_ids:
-            acc_ids = [int(aid_row) for aid_row, _an, _ad, aen in all_acc_rows if aen]
-
-        if acc_ids:
-            scan_stats = db.execute(
-                select(
-                    DriveAccountLsdirCache.account_id,
-                    func.max(DriveAccountLsdirCache.scanned_at),
-                )
-                .where(DriveAccountLsdirCache.account_id.in_(acc_ids))
-                .group_by(DriveAccountLsdirCache.account_id)
-            ).all()
-            for stat_aid, stat_max_dt in scan_stats:
-                aid_int = int(stat_aid)
-                accounts_with_cache.add(aid_int)
-                cached_paths_by_acc.setdefault(aid_int, set())
-                if stat_max_dt is not None:
-                    latest_cache_scan_by_acc[aid_int] = _ensure_utc_dt(stat_max_dt)  # type: ignore[assignment]
-
-            last_cache_id = 0
-            while True:
-                batch_rows = (
-                    db.execute(
-                        select(
-                            DriveAccountLsdirCache.id,
-                            DriveAccountLsdirCache.account_id,
-                            DriveAccountLsdirCache.drive_type,
-                            DriveAccountLsdirCache.fid,
-                            DriveAccountLsdirCache.full_path,
-                            DriveAccountLsdirCache.name,
-                            DriveAccountLsdirCache.size,
-                            DriveAccountLsdirCache.updated_at_remote,
-                            DriveAccountLsdirCache.created_at,
-                            DriveAccountLsdirCache.updated_at,
-                        )
-                        .where(
-                            DriveAccountLsdirCache.account_id.in_(acc_ids),
-                            DriveAccountLsdirCache.is_dir.is_(False),
-                            DriveAccountLsdirCache.id > last_cache_id,
-                        )
-                        .order_by(DriveAccountLsdirCache.id.asc())
-                        .limit(5000)
-                    )
-                    .all()
-                )
-                if not batch_rows:
-                    break
-                last_cache_id = int(batch_rows[-1][0])
-                for (
-                    _rid,
-                    row_aid,
-                    row_drive_type,
-                    row_fid,
-                    full_path,
-                    name,
-                    size,
-                    updated_at_remote,
-                    created_at,
-                    updated_at,
-                ) in batch_rows:
-                    aid_int = int(row_aid)
-                    fp = str(full_path or "")
-                    norm_fp = "/" + fp.replace("\\", "/").strip("/") if fp.strip("/") else "/"
-                    cached_paths_by_acc.setdefault(aid_int, set()).add(norm_fp.lower())
-
-                    if is_staging_path(norm_fp) or _is_excluded_library_path(
-                        norm_fp,
-                        custom_redundant_root=custom_redundant_by_acc.get(aid_int),
-                    ):
-                        continue
-                    fn = str(name or posixpath.basename(norm_fp)).strip()
-                    ext = os.path.splitext(fn)[1].lower()
-                    if ext not in _VIDEO_EXTS or ext == ".strm":
-                        continue
-
-                    work_matched = _path_matches_work(norm_fp, work_tokens)
-                    if not work_matched and is_movie_hint:
-                        sig = extract_episode_signature(fn, full_path=norm_fp)
-                        if sig["episode"] is None and sig["period"] is None:
-                            for mt in sig.get("movie_titles") or ():
-                                if any(wt == mt or wt in mt or mt in wt for wt in work_tokens):
-                                    work_matched = True
-                                    break
-                    if not work_matched:
-                        continue
-
-                    ep_key = derive_episode_key(fn, media_type=eff_media_type, taskname=taskname)
-                    size_int = int(size) if size is not None and not isinstance(size, bool) and int(size) >= 0 else None
-                    q_info = parse_media_quality(fn, file_size=size_int)
-                    acc_name_s, acc_drive_s = acc_info_by_id.get(aid_int, ("", ""))
-                    eff_drive = str(row_drive_type or acc_drive_s or "").strip().lower()
-
-                    if updated_at_remote is not None:
-                        ingested = _ensure_utc_dt(updated_at_remote)
-                    elif created_at is not None and updated_at is not None:
-                        c_dt = _ensure_utc_dt(created_at)
-                        u_dt = _ensure_utc_dt(updated_at)
-                        ingested = min(c_dt, u_dt) if (c_dt and u_dt) else (u_dt or c_dt)
-                    else:
-                        ingested = _ensure_utc_dt(updated_at or created_at)
-
-                    _add_meta(
-                        ExistingEpisodeMeta(
-                            ep_key=ep_key,
-                            file_name=fn,
-                            size=size_int,
-                            resolution_rank=q_info.rank,
-                            hdr_tag=q_info.hdr_tag,
-                            full_path=norm_fp,
-                            fid=str(row_fid or "").strip(),
-                            account_id=aid_int,
-                            account_name=acc_name_s,
-                            drive_type=eff_drive,
-                            ingested_at=ingested,
-                            quality_label=q_info.label,
-                        )
-                    )
+        accounts_with_cache, cached_paths_by_acc, latest_cache_scan_by_acc = collect_lsdir_scan_stats(
+            db, targets.acc_ids, _ensure_utc_dt
+        )
+        scan_lsdir_cache_for_detailed(
+            db,
+            targets=targets,
+            custom_redundant_by_acc=custom_redundant_by_acc,
+            cached_paths_by_acc=cached_paths_by_acc,
+            work_tokens=work_tokens,
+            is_movie_hint=is_movie_hint,
+            eff_media_type=eff_media_type,
+            taskname=taskname,
+            video_exts=_VIDEO_EXTS,
+            is_excluded_path=_is_excluded_library_path,
+            path_matches_work=_path_matches_work,
+            extract_sig=extract_episode_signature,
+            ensure_utc_dt=_ensure_utc_dt,
+            add_meta=_add_meta,
+            meta_cls=ExistingEpisodeMeta,
+        )
     except Exception as exc:
         logger.debug("收集 lsdir 缓存详细集数元数据失败: %s", exc)
 
-    # 2. 从 MonitorFileRecord 补充刚入库或台账入库时间（交叉核验存在性，防幽灵记录）
+    if targets.local_target_dirs:
+        try:
+            scan_local_target_dirs_detailed(
+                targets.local_target_dirs, work_tokens=work_tokens, is_movie_hint=is_movie_hint, eff_media_type=eff_media_type,
+                taskname=taskname, video_exts=_VIDEO_EXTS, path_matches_work=_path_matches_work,
+                extract_sig=extract_episode_signature, add_meta=_add_meta, meta_cls=ExistingEpisodeMeta,
+            )
+        except Exception as exc:
+            logger.debug("扫描关联同步本地目标目录详细元数据失败: %s", exc)
+    if targets.linked_sync_tasks:
+        try:
+            scan_sync_snapshots_for_detailed(
+                db, targets=targets, work_tokens=work_tokens, is_movie_hint=is_movie_hint, eff_media_type=eff_media_type,
+                taskname=taskname, video_exts=_VIDEO_EXTS, path_matches_work=_path_matches_work,
+                extract_sig=extract_episode_signature, add_meta=_add_meta, meta_cls=ExistingEpisodeMeta,
+            )
+        except Exception as exc:
+            logger.debug("扫描关联同步目标快照详细元数据失败: %s", exc)
+
     try:
-        now_utc = datetime.now(timezone.utc)
-        grace_cutoff = now_utc - timedelta(minutes=5)
-        target_acc_names = {
-            str(x or "").strip()
-            for x in ([account_name] if account_name else []) + list(account_names or [])
-            if str(x or "").strip()
-        }
-        target_acc_name = str(account_name or "").strip()
-
-        mrows = db.execute(
-            select(
-                MonitorFileRecord.dest_path,
-                MonitorFileRecord.identified_json,
-                MonitorFileRecord.plan_json,
-                MonitorFileRecord.fid,
-                MonitorFileRecord.name,
-                MonitorFileRecord.size,
-                MonitorFileRecord.processed_at,
-                MonitorFileRecord.created_at,
-                MonitorFileRecord.updated_at,
-                MonitorSource.source_type,
-                MonitorSource.account_name,
-            )
-            .outerjoin(MonitorSource, MonitorFileRecord.source_id == MonitorSource.id)
-            .where(MonitorFileRecord.status.in_(("applied", "organized", "done")))
-            .order_by(MonitorFileRecord.id.desc())
-            .limit(2000)
-        ).all()
-
-        for (
-            dest_path,
-            identified_json,
-            plan_json_raw,
-            rec_fid,
-            rec_name,
-            rec_size,
-            rec_proc_at,
-            rec_created_at,
-            rec_upd_at,
-            src_type,
-            src_acc_name,
-        ) in mrows:
-            tp = str(dest_path or "").strip()
-            if not tp:
-                continue
-            norm_tp = "/" + tp.replace("\\", "/").strip("/")
-            if is_staging_path(norm_tp) or _is_excluded_library_path(norm_tp):
-                continue
-
-            src_type_s = str(src_type or "account").strip().lower()
-            plan_target_acc = ""
-            if plan_json_raw:
-                try:
-                    pj_obj = json.loads(plan_json_raw)
-                    if isinstance(pj_obj, dict):
-                        plan_target_acc = str(pj_obj.get("target_account_name") or pj_obj.get("target_account") or "").strip()
-                except (ValueError, TypeError) as exc:
-                    logger.debug("解析 MonitorFileRecord.plan_json 失败: %s", exc)
-            raw_src_acc = str(src_acc_name or "").strip()
-            src_acc_s = plan_target_acc or raw_src_acc
-            is_cross_account_org = bool(plan_target_acc and raw_src_acc and plan_target_acc != raw_src_acc)
-
-            if target_acc_names:
-                if src_type_s == "local" and "local" not in {x.lower() for x in target_acc_names}:
-                    continue
-                if src_type_s != "local" and src_acc_s and src_acc_s not in target_acc_names:
-                    continue
-
-            rec_aid: int | None = None
-            rec_drive = "local" if src_type_s == "local" else ""
-            if src_type_s == "local":
-                if not Path(tp).is_file():
-                    continue
-            else:
-                rec_aid = acc_name_to_id.get(src_acc_s)
-                if rec_aid is None and target_acc_name:
-                    rec_aid = acc_name_to_id.get(target_acc_name)
-                if _is_excluded_library_path(
-                    norm_tp,
-                    custom_redundant_root=custom_redundant_by_acc.get(rec_aid) if rec_aid is not None else None,
-                ):
-                    continue
-                if rec_aid is not None:
-                    aname_s, adrive_s = acc_info_by_id.get(rec_aid, (src_acc_s, ""))
-                    src_acc_s = aname_s or src_acc_s
-                    rec_drive = adrive_s
-                if rec_aid is not None and rec_aid in accounts_with_cache:
-                    if norm_tp.lower() not in cached_paths_by_acc.get(rec_aid, set()):
-                        rec_ts = _ensure_utc_dt(rec_proc_at or rec_upd_at)
-                        last_scan = latest_cache_scan_by_acc.get(rec_aid)
-                        in_recent_grace = (
-                            rec_ts is not None
-                            and rec_ts >= grace_cutoff
-                            and (last_scan is None or rec_ts > last_scan)
-                        )
-                        if not in_recent_grace:
-                            continue
-
-            fn = posixpath.basename(norm_tp) or str(rec_name or "").strip()
-            ext = os.path.splitext(fn)[1].lower()
-            if ext not in _VIDEO_EXTS or ext == ".strm":
-                continue
-
-            ident: dict[str, Any] = {}
-            if identified_json:
-                try:
-                    parsed_ident = json.loads(identified_json)
-                    if isinstance(parsed_ident, dict):
-                        ident = parsed_ident
-                except (ValueError, TypeError) as exc:
-                    logger.debug("解析 MonitorFileRecord.identified_json 失败: %s", exc)
-
-            rec_tmdb_id = ident.get("tmdb_id")
-            rec_title = str(ident.get("title") or "")
-            rec_media_type = str(ident.get("media_type") or "").strip().lower()
-            sn = ident.get("season")
-            ep = ident.get("episode")
-
-            tmdb_matched = bool(tmdb_id and int(tmdb_id) > 0 and rec_tmdb_id and int(rec_tmdb_id) == int(tmdb_id))
-            work_matched = _path_matches_work(norm_tp, work_tokens) or _path_matches_work(rec_title, work_tokens)
-            if not (tmdb_matched or work_matched):
-                continue
-
-            rec_ingested = _ensure_utc_dt(rec_proc_at or rec_created_at or rec_upd_at)
-            existing_loc = index_by_acc_path.get((rec_aid, norm_tp.lower()))
-            if existing_loc is not None:
-                ex_key, ex_idx = existing_loc
-                if rec_ingested is not None and ex_key in result and 0 <= ex_idx < len(result[ex_key]):
-                    cur = result[ex_key][ex_idx]
-                    result[ex_key][ex_idx] = ExistingEpisodeMeta(
-                        ep_key=cur.ep_key,
-                        file_name=cur.file_name,
-                        size=cur.size,
-                        resolution_rank=cur.resolution_rank,
-                        hdr_tag=cur.hdr_tag,
-                        full_path=cur.full_path,
-                        fid=cur.fid,
-                        account_id=cur.account_id,
-                        account_name=cur.account_name,
-                        drive_type=cur.drive_type,
-                        ingested_at=rec_ingested,
-                        quality_label=cur.quality_label,
-                    )
-                continue
-
-            if is_movie_hint or rec_media_type == "movie":
-                ep_key = "MOVIE"
-            elif ep is not None:
-                v_tag, p_tag = _extract_version_and_part(fn)
-                suffix = f":{p_tag}" if p_tag else ""
-                if v_tag:
-                    suffix += f":{v_tag}"
-                ep_key = f"S{1 if sn is None else int(sn):02d}E{int(ep):02d}{suffix}"
-            else:
-                ep_key = derive_episode_key(fn, media_type="tv", taskname=taskname)
-
-            size_int = int(rec_size) if rec_size is not None and not isinstance(rec_size, bool) and int(rec_size) > 0 else None
-            q_info = parse_media_quality(fn, file_size=size_int)
-            raw_rec_fid = str(rec_fid or "").strip()
-            if is_cross_account_org:
-                eff_rec_fid = ""
-            elif rec_drive in ("baidu", "local") or (raw_rec_fid.startswith("/") and raw_rec_fid != norm_tp):
-                eff_rec_fid = norm_tp
-            else:
-                eff_rec_fid = raw_rec_fid
-            _add_meta(
-                ExistingEpisodeMeta(
-                    ep_key=ep_key,
-                    file_name=fn,
-                    size=size_int,
-                    resolution_rank=q_info.rank,
-                    hdr_tag=q_info.hdr_tag,
-                    full_path=norm_tp,
-                    fid=eff_rec_fid,
-                    account_id=rec_aid,
-                    account_name=src_acc_s,
-                    drive_type=rec_drive,
-                    ingested_at=rec_ingested,
-                    quality_label=q_info.label,
-                )
-            )
+        scan_monitor_records_for_detailed(
+            db,
+            targets=targets,
+            account_name=account_name,
+            custom_redundant_by_acc=custom_redundant_by_acc,
+            accounts_with_cache=accounts_with_cache,
+            cached_paths_by_acc=cached_paths_by_acc,
+            latest_cache_scan_by_acc=latest_cache_scan_by_acc,
+            work_tokens=work_tokens,
+            tmdb_id=tmdb_id,
+            is_movie_hint=is_movie_hint,
+            taskname=taskname,
+            video_exts=_VIDEO_EXTS,
+            is_excluded_path=_is_excluded_library_path,
+            path_matches_work=_path_matches_work,
+            extract_ver_part=_extract_version_and_part,
+            ensure_utc_dt=_ensure_utc_dt,
+            index_by_acc_path=index_by_acc_path,
+            result=result,
+            add_meta=_add_meta,
+            meta_cls=ExistingEpisodeMeta,
+        )
     except Exception as exc:
         logger.debug("收集整理台账详细集数元数据失败: %s", exc)
 
@@ -1151,17 +737,18 @@ def should_skip_by_episode_dedup(
     episode = sig.get("episode")
     period = sig.get("period")
 
-    # 1. only_after_episode 守卫
-    if only_after_episode is not None and int(only_after_episode) > 0 and episode is not None:
-        cutoff_ep = int(only_after_episode)
+    # 1. only_after_episode / only_after_season 守卫（M-4: 支持仅填季号 S 按起点 (S, 0) 跳过 < S 整季）
+    has_ep_cutoff = only_after_episode is not None and int(only_after_episode) > 0
+    has_sn_cutoff = only_after_season is not None and int(only_after_season) > 0
+    if (has_ep_cutoff or has_sn_cutoff) and episode is not None:
+        cutoff_ep = int(only_after_episode) if has_ep_cutoff else 0
         cur_s = 1 if season is None else int(season)
-        if only_after_season is not None and int(only_after_season) > 0:
+        if has_sn_cutoff:
             cutoff_s = int(only_after_season)
             if (cur_s, int(episode)) <= (cutoff_s, cutoff_ep):
-                return True, f"集号 S{cur_s:02d}E{int(episode):02d} <= 设定起点 S{cutoff_s:02d}E{cutoff_ep:02d}（only_after_episode）"
-        else:
-            if int(episode) <= cutoff_ep:
-                return True, f"集号 E{int(episode):02d} <= 设定起点 E{cutoff_ep:02d}（only_after_episode）"
+                return True, f"集号 S{cur_s:02d}E{int(episode):02d} <= 设定起点 S{cutoff_s:02d}E{cutoff_ep:02d}（only_after_season）"
+        elif int(episode) <= cutoff_ep:
+            return True, f"集号 E{int(episode):02d} <= 设定起点 E{cutoff_ep:02d}（only_after_episode）"
 
     # 2. 目标媒体库已存在判重
     if existing_keys:

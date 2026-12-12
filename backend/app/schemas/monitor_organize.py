@@ -153,8 +153,8 @@ class OrganizeTaskBase(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     source_id: int
     target_root: str = Field(default="", max_length=2000)
-    mode: RunMode = "dry_run"
-    conflict_policy: ConflictPolicy = "skip"
+    mode: RunMode = "apply"
+    conflict_policy: ConflictPolicy = "redundant"
     action_type: TaskActionType = "move"
     media_type: TaskMediaType = "auto"
     dir_layout: TaskDirLayout = "auto"
@@ -180,8 +180,8 @@ class OrganizeTaskBase(BaseModel):
     sidecar_exts: str | None = Field(default=None, max_length=255)
     words_replace: str | None = None
     refresh_config: str | None = None
-    # 后处理动作（存库为 JSON 数组字符串 post_actions_json，schema 层给列表；R2-90 默认开启 strm + nfo）
-    post_actions: list[PostActionName] | None = Field(default_factory=lambda: ["strm", "nfo"])
+    # 后处理动作（存库为 JSON 数组字符串 post_actions_json，schema 层给列表；v3.2.0 默认开启 strm + refresh）
+    post_actions: list[PostActionName] | None = Field(default_factory=lambda: ["strm", "refresh"])
     # F-059: 冗余区配置（可选）
     redundant_config: dict[str, Any] | None = None
     # v2.51.0: 可视化自定义洗版规则（零迁移，序列化在 redundant_config._wash_rules）
@@ -641,6 +641,7 @@ class GlobalIdentifyWordItem(BaseModel):
     tmdb_id: int | None = Field(default=None, ge=1)
     media_type: Literal["auto", "tv", "movie"] = "auto"
     season: int | None = Field(default=None, ge=0, le=99)
+    episode_group_id: str | None = Field(default=None, max_length=64)
     episode_offset: int = Field(default=0, ge=-5000, le=5000)
     note: str = Field(default="", max_length=120)
 

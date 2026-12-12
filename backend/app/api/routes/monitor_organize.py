@@ -14,8 +14,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, noload
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
 from app.core.errors import bad_request, not_found
@@ -82,7 +81,7 @@ from app.schemas.monitor_organize import (
     VisionIdentifyOut,
 )
 from app.services import audit, operation_logs, system_settings
-from app.services.monitor_organize import ai_provider, applier, classify, episode_seq, identify, identify_cache, identify_words, media_probe, redundant as redundant_service, runner, scanner
+from app.services.monitor_organize import ai_provider, applier, classify, episode_seq, identify, identify_cache, identify_words, media_probe, redundant as redundant_service, route_queries, runner, scanner
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -217,7 +216,7 @@ def _source_out(
         if drive_type_map is not None:
             dtype = drive_type_map.get(acc_name)
         else:
-            dtype = db.execute(select(DriveAccount.drive_type).where(DriveAccount.name == acc_name)).scalar_one_or_none()
+            dtype = route_queries.get_drive_type_by_account_name(db, acc_name)
     resolved = resolve_monitor_strategy(
         source_type=stype,
         drive_type=dtype,
@@ -276,8 +275,8 @@ def _sync_monitor_watchers_after_change() -> None:
 
 @router.get("/sources", response_model=list[MonitorSourceOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_sources(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
-    rows = db.scalars(select(MonitorSource).order_by(MonitorSource.id.asc())).all()
-    acc_map = {str(n): str(dt) for n, dt in db.execute(select(DriveAccount.name, DriveAccount.drive_type)).all() if n}
+    rows = route_queries.list_monitor_sources(db)
+    acc_map = route_queries.list_drive_type_map(db)
     watched_ids: set[int] = set()
     try:
         from app.services.monitor_organize.local_watcher import local_monitor_watch_manager
@@ -438,7 +437,7 @@ def scan_source_endpoint(
 
 @router.get("/tasks", response_model=list[OrganizeTaskOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_tasks(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
-    tasks = db.scalars(select(MonitorOrganizeTask).order_by(MonitorOrganizeTask.id.asc())).all()
+    tasks = route_queries.list_monitor_organize_tasks(db)
     return [_task_out(task, db=db) for task in tasks]
 
 
@@ -451,7 +450,7 @@ def _assert_source_supports_move(db: Session, source: MonitorSource, action_type
     acc_name = str(getattr(source, "account_name", "") or "").strip()
     if not acc_name:
         return
-    acc = db.execute(select(DriveAccount).where(DriveAccount.name == acc_name)).scalars().first()
+    acc = route_queries.get_drive_account_by_name(db, acc_name)
     if acc is None:
         return
     if not AdapterFactory.supports_move(acc.drive_type):
@@ -762,11 +761,23 @@ def _run_out(run: MonitorOrganizeRun) -> RunOut:
     )
 
 
-def _run_detail(run: MonitorOrganizeRun) -> RunDetailOut:
-    items = [PlanItemOut.model_validate(item) for item in sorted(run.items, key=lambda x: x.id or 0)]
+def _run_detail(
+    run: MonitorOrganizeRun,
+    *,
+    include_items: bool = True,
+    log_tail: int | None = None,
+) -> RunDetailOut:
+    items = (
+        [PlanItemOut.model_validate(item) for item in sorted(run.items, key=lambda x: x.id or 0)]
+        if include_items
+        else []
+    )
+    raw_log = run.log_text
+    if log_tail is not None and raw_log:
+        raw_log = "\n".join(raw_log.splitlines()[-log_tail:])
     return RunDetailOut(
         **_run_out(run).model_dump(),
-        log_text=run.log_text,
+        log_text=raw_log,
         items=items,
     )
 
@@ -793,17 +804,8 @@ def _execute_task(db: Session, task: MonitorOrganizeTask, *, mode: str, trigger:
 
 
 def _latest_successful_dry_run(db: Session, task_id: int) -> MonitorOrganizeRun | None:
-    """最近一次成功的 dry-run（apply 的安全阀：没看过计划表不许真动网盘）。"""
-    return db.scalars(
-        select(MonitorOrganizeRun)
-        .where(
-            MonitorOrganizeRun.task_id == task_id,
-            MonitorOrganizeRun.mode == "dry_run",
-            MonitorOrganizeRun.status.in_(("success", "partial")),
-        )
-        .order_by(MonitorOrganizeRun.id.desc())
-        .limit(1)
-    ).first()
+    """最近一次成功的 dry-run。"""
+    return route_queries.latest_successful_dry_run(db, task_id)
 
 
 @router.post("/tasks/{task_id:int}/plan", response_model=RunDetailOut, dependencies=[Depends(require_permissions(TASK_RUN))])
@@ -834,13 +836,6 @@ def apply_task(
     task = db.get(MonitorOrganizeTask, task_id)
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
-    if (task.mode or "dry_run") == "dry_run":
-        raise bad_request("MONITOR_TASK_DRY_RUN", "该任务当前是 dry-run 模式，请先把 mode 改成 apply")
-    if _latest_successful_dry_run(db, task_id) is None:
-        raise bad_request(
-            "MONITOR_APPLY_NEEDS_DRYRUN",
-            "该任务还没有成功的 dry-run 记录，请先执行一次 plan 确认计划表",
-        )
     run = _execute_task(db, task, mode="apply", trigger="manual")
     _audit(db, current, request, action="monitor_organize.task.apply", target_type="monitor_organize_task", target_id=str(task_id))
     db.commit()
@@ -854,15 +849,10 @@ def list_task_runs(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    task = db.get(MonitorOrganizeTask, task_id)
+    task = db.get(MonitorOrganizeTask, task_id, options=[noload(MonitorOrganizeTask.runs), noload(MonitorOrganizeTask.overrides)])
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
-    runs = db.scalars(
-        select(MonitorOrganizeRun)
-        .where(MonitorOrganizeRun.task_id == task_id)
-        .order_by(MonitorOrganizeRun.id.desc())
-        .limit(limit)
-    ).all()
+    runs = route_queries.list_task_runs(db, task_id, limit=limit)
     return [_run_out(run) for run in runs]
 
 
@@ -874,13 +864,19 @@ def list_task_runs(
 def get_run_detail(
     task_id: int,
     run_id: int,
+    include_items: bool = Query(default=True),
+    log_tail: int | None = Query(default=None, ge=1, le=5000),
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    run = db.get(MonitorOrganizeRun, run_id)
+    run = (
+        db.get(MonitorOrganizeRun, run_id, options=[noload(MonitorOrganizeRun.items)])
+        if not include_items
+        else db.get(MonitorOrganizeRun, run_id)
+    )
     if run is None or run.task_id != task_id:
         raise not_found("MONITOR_RUN_NOT_FOUND", "运行记录不存在")
-    return _run_detail(run)
+    return _run_detail(run, include_items=include_items, log_tail=log_tail)
 
 
 @router.post(
@@ -895,7 +891,7 @@ def stop_task(
     db: Session = Depends(get_db),
 ):
     """请求停止正在执行的整理任务（协同取消，当前文件完成后安全停止）。"""
-    task = db.get(MonitorOrganizeTask, task_id)
+    task = db.get(MonitorOrganizeTask, task_id, options=[noload(MonitorOrganizeTask.runs), noload(MonitorOrganizeTask.overrides)])
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
     run_id = runner.request_stop(task_id, db=db)
@@ -916,7 +912,7 @@ def get_task_status(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    task = db.get(MonitorOrganizeTask, task_id)
+    task = db.get(MonitorOrganizeTask, task_id, options=[noload(MonitorOrganizeTask.runs), noload(MonitorOrganizeTask.overrides)])
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
     active_run_id = runner.get_active_run_id(task_id, db=db)
@@ -986,7 +982,7 @@ def override_plan_item(
     db: Session = Depends(get_db),
 ):
     """看板单条目人工修正并锁定（换绑 TMDB / 改标题季集 / 改分类 / 跳过），立即重算目标路径。"""
-    task = db.get(MonitorOrganizeTask, task_id)
+    task = db.get(MonitorOrganizeTask, task_id, options=[noload(MonitorOrganizeTask.runs), noload(MonitorOrganizeTask.overrides)])
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
     run = db.get(MonitorOrganizeRun, run_id)
@@ -1185,7 +1181,7 @@ def batch_override_plan_items(
     db: Session = Depends(get_db),
 ):
     """看板批量人工修正（批量换绑 TMDB / 批量改季含 Season 0 / 批量跳过或恢复）。"""
-    task = db.get(MonitorOrganizeTask, task_id)
+    task = db.get(MonitorOrganizeTask, task_id, options=[noload(MonitorOrganizeTask.runs), noload(MonitorOrganizeTask.overrides)])
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
     run = db.get(MonitorOrganizeRun, run_id)
@@ -1239,7 +1235,7 @@ def batch_override_plan_items(
         updated_orm_items.append(updated)
 
     if updated_orm_items:
-        runner._compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb))
+        runner._compute_quality_flags(list(run.items or []), use_tmdb=bool(task.use_tmdb), source_dir_path=task.source.dir_path if task.source else None)
         runner._recalculate_stats(run)
         db.flush()
 
@@ -1259,14 +1255,10 @@ def list_task_overrides(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    task = db.get(MonitorOrganizeTask, task_id)
+    task = db.get(MonitorOrganizeTask, task_id, options=[noload(MonitorOrganizeTask.runs), noload(MonitorOrganizeTask.overrides)])
     if task is None:
         raise not_found("MONITOR_TASK_NOT_FOUND", "整理任务不存在")
-    rows = db.scalars(
-        select(MonitorOrganizeOverride)
-        .where(MonitorOrganizeOverride.task_id == task_id)
-        .order_by(MonitorOrganizeOverride.id.desc())
-    ).all()
+    rows = route_queries.list_task_overrides(db, task_id)
     return [MonitorOverrideOut.model_validate(row) for row in rows]
 
 
@@ -1315,7 +1307,7 @@ def get_category_rules(db: Session = Depends(get_db), current: CurrentUser = Dep
     db.commit()
 
     payload = CategoryRulesOut()
-    for rule in db.scalars(select(CategoryRule).order_by(CategoryRule.media_type.asc(), CategoryRule.sort_order.asc(), CategoryRule.id.asc())):
+    for rule in route_queries.list_all_category_rules(db):
         item = _rule_item(rule)
         if rule.media_type == "movie":
             payload.movie.append(item)
@@ -1565,6 +1557,9 @@ def fetch_ai_models_endpoint(
 class RedundantPurgeIn(BaseModel):
     keep_days: int = Field(default=30, ge=0, le=3650)
     dry_run: bool = True
+    item_ids: list[int] | None = None
+    allow_permanent_delete: bool = False
+    cleanup_missing_ghosts: bool = False
 
 
 class RedundantAccountSettingsIn(BaseModel):
@@ -1645,7 +1640,7 @@ def purge_redundant_items_endpoint(
     db: Session = Depends(get_db),
 ):
     body = payload or RedundantPurgeIn()
-    res = redundant_service.purge_redundant_items(db, keep_days=body.keep_days, dry_run=bool(body.dry_run))
+    res = redundant_service.purge_redundant_items(db, keep_days=body.keep_days, dry_run=bool(body.dry_run), item_ids=body.item_ids, allow_permanent_delete=bool(body.allow_permanent_delete), cleanup_missing_ghosts=bool(body.cleanup_missing_ghosts))
     if not body.dry_run:
         _audit(
             db,
@@ -2049,11 +2044,7 @@ def _resolve_plan_item_media_location(
                 raise bad_request("VALIDATION_ERROR", f"本地视频路径不合法或超出白名单：{exc}") from exc
         return item, source, None, None, origin_path, ""
     acc_name = str(getattr(source, "account_name", "") or "").strip()
-    acc = (
-        db.execute(select(DriveAccount).where(DriveAccount.name == acc_name)).scalars().first()
-        if acc_name
-        else None
-    )
+    acc = route_queries.get_drive_account_by_name(db, acc_name) if acc_name else None
     acc_id = int(acc.id) if acc is not None else None
     drive_type = str(acc.drive_type or "").strip().lower() if acc is not None else None
     return item, source, acc_id, drive_type, "", origin_path

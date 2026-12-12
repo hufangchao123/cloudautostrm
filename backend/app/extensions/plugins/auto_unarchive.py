@@ -4,15 +4,11 @@ import re
 import time
 
 
+from app.services.media_parser import VIDEO_EXTS as _VIDEO_EXTS
+
 logger = logging.getLogger(__name__)
 
 _ARCHIVE_NAME_RE = re.compile(r"\.(zip|rar|7z)$", re.I)
-_VIDEO_EXTS = frozenset(
-    {
-        ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".m2ts", ".ts",
-        ".mpeg", ".mpg", ".webm", ".rmvb", ".rm", ".vob", ".iso", ".asf", ".ogv",
-    }
-)
 _MAX_UNARCHIVE_POLLS = 60
 _MAX_CONCURRENT_RETRIES = 12
 
@@ -62,7 +58,15 @@ class Auto_unarchive:
             except Exception as exc:
                 logger.debug("auto_unarchive emit_line error: %s", exc)
 
-    def _maybe_tmdb_rename_extracted(self, task: dict, extracted_name: str, fallback_main_name: str) -> str:
+    def _maybe_tmdb_rename_extracted(
+        self,
+        task: dict,
+        extracted_name: str,
+        fallback_main_name: str,
+        *,
+        parent_dir: str = "",
+        sibling_names: list[str] | None = None,
+    ) -> str:
         """单文件解压后：若任务关联了 TMDB 且开启兜底重命名，优先按 TMDB 规则命名，否则沿用压缩包主名。"""
         ext = os.path.splitext(str(extracted_name or ""))[1]
         default_target = f"{fallback_main_name}{ext}" if fallback_main_name else str(extracted_name or "")
@@ -72,6 +76,12 @@ class Auto_unarchive:
         disable_guessit = bool(task.get("disable_guessit_tmdb_fallback_rename") or False)
         if not tmdb_series_title or disable_guessit:
             return default_target
+        eff_parent = "/".join(
+            p for p in (
+                str(task.get("savepath") or "").strip("/"),
+                str(parent_dir or "").strip("/"),
+            ) if p
+        ) or str(task.get("taskname") or "").strip()
         try:
             from app.extensions.runtime.guessit_fallback import guessit_media_target
 
@@ -92,6 +102,8 @@ class Auto_unarchive:
                     variety_extra_keywords=task.get("variety_extra_keywords") if isinstance(task.get("variety_extra_keywords"), (list, tuple)) else None,
                     global_identify_rules=task.get("global_identify_rules") if isinstance(task.get("global_identify_rules"), list) else None,
                     trace_tag="auto_unarchive",
+                    parent_dir=eff_parent,
+                    sibling_names=sibling_names,
                 )
                 if target:
                     return target
@@ -405,7 +417,10 @@ class Auto_unarchive:
             if len(direct_files) == 1:
                 item = direct_files[0]
                 old_name = str(item.get("file_name") or "")
-                new_name = self._maybe_tmdb_rename_extracted(task, old_name, p_task["main_name"])
+                rel_ctx = "/".join(p for p in (str(p_task.get("relative_dir") or "").strip("/"), str(p_task.get("main_name") or "").strip("/")) if p)
+                new_name = self._maybe_tmdb_rename_extracted(
+                    task, old_name, p_task["main_name"], parent_dir=rel_ctx, sibling_names=[old_name]
+                )
                 if new_name and new_name != old_name:
                     account.rename(item["fid"], new_name)
                     self._emit(emit_line, f"重命名解压产物: {old_name} -> {new_name}")
@@ -433,7 +448,11 @@ class Auto_unarchive:
         if len(items) == 1:
             item = items[0]
             old_name = str(item.get("file_name") or "")
-            new_name = self._maybe_tmdb_rename_extracted(task, old_name, p_task["main_name"])
+            rel_ctx = "/".join(p for p in (str(p_task.get("relative_dir") or "").strip("/"), str(p_task.get("main_name") or "").strip("/")) if p)
+            sib_names = [str(it.get("file_name") or "") for it in items if str(it.get("file_name") or "")]
+            new_name = self._maybe_tmdb_rename_extracted(
+                task, old_name, p_task["main_name"], parent_dir=rel_ctx, sibling_names=sib_names
+            )
             if new_name and new_name != old_name:
                 account.rename(item["fid"], new_name)
                 self._emit(emit_line, f"重命名解压产物: {old_name} -> {new_name}")

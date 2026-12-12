@@ -488,10 +488,11 @@ def _refresh_emby(plugin: Any, target: ExternalMediaTarget, paths: Sequence[str]
     url = _text(getattr(target, "url", ""))
     token = _text(getattr(target, "token", ""))
 
-    # 1) 如果传了 paths 且用的是真实 Emby 插件（并配了 path_prefix 或未指定 item_ids），先走 Emby 官方局部路径刷新 API
-    if paths and isinstance(plugin, Emby) and (prefix or not item_ids):
+    # 1) v2.66.0: 只要传了 paths 且用的是真实 Emby 插件，优先走 Emby 官方局部路径刷新 API；
+    #    局部路径刷新成功即立即终止返回，严禁再穿透遍历 item_ids 或触发全服 /Library/Refresh！
+    if paths and isinstance(plugin, Emby) and url and token:
         ok_path, mapped = _emby_notify_paths(url, token, paths, prefix)
-        if ok_path and not item_ids:
+        if ok_path:
             return {
                 "ok": True,
                 "message": f"局部路径刷新成功（{len(mapped)} 个目录）",

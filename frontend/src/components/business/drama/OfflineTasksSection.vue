@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   Magnet,
   Plus,
@@ -15,6 +15,8 @@ import {
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import { fetchDriveAccounts } from '@/api/extensions'
+import { fetchMonitorSources, fetchOrganizeTasks } from '@/api/monitorOrganize'
 import {
   createOfflineTask,
   deleteOfflineTask,
@@ -24,17 +26,20 @@ import {
   type OfflineCapableAccount,
   type OfflineTaskItem,
 } from '@/api/opsCenter'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { useAuthStore } from '@/stores/auth'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
 import Cloud115DirPickerDialog from '@/components/business/drive/Cloud115DirPickerDialog.vue'
+import type { DriveAccountItem } from '@/types/extensions'
 
 const emit = defineEmits<{
   (e: 'updated', summary: { total: number; active: number }): void
 }>()
 
 const { toast } = useToast()
+const { confirm: confirmDialog } = useConfirmDialog()
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 
@@ -44,6 +49,9 @@ const creating = ref(false)
 const submittingId = ref<number | null>(null)
 const items = ref<OfflineTaskItem[]>([])
 const accounts = ref<OfflineCapableAccount[]>([])
+const driveAccounts = ref<DriveAccountItem[]>([])
+const monitoredDirs = ref<Array<{ accountName: string; path: string; taskName: string }>>([])
+const savepathTouched = ref(false)
 
 const form = reactive({
   taskname: '',
@@ -78,6 +86,90 @@ const selectedAccount = computed(() => {
   }
   return accounts.value[0] || null
 })
+
+function normalizeCloudPath(p: string): string {
+  const clean = String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  return clean || '/'
+}
+
+function isPathCoveredBy(targetPath: string, monitoredPath: string): boolean {
+  const target = normalizeCloudPath(targetPath)
+  const mon = normalizeCloudPath(monitoredPath)
+  if (mon === '/') return true
+  return target === mon || target.startsWith(`${mon}/`)
+}
+
+const matchingAccountMonitoredDirs = computed(() => {
+  const accName = String(selectedAccount.value?.name || form.account_name || '').trim()
+  return monitoredDirs.value.filter((d) => !accName || !d.accountName || d.accountName === accName)
+})
+
+const savepathCoveredByMonitor = computed(() => {
+  const cur = normalizeCloudPath(form.savepath)
+  if (!cur) return true
+  return matchingAccountMonitoredDirs.value.some((d) => isPathCoveredBy(cur, d.path))
+})
+
+const recommendedMonitorDir = computed(() => matchingAccountMonitoredDirs.value[0] || null)
+
+function applyAccountDefaultTransferDir(accName: string) {
+  if (savepathTouched.value) return
+  const matched = driveAccounts.value.find((a) => a.name === accName)
+  const defDir = String(matched?.config?.default_transfer_dir || '').trim()
+  if (defDir) {
+    form.savepath = defDir
+  }
+}
+
+watch(
+  () => form.account_name,
+  (nextName) => {
+    if (nextName) applyAccountDefaultTransferDir(nextName)
+  },
+)
+
+function switchToRecommendedMonitorDir() {
+  if (!recommendedMonitorDir.value) return
+  form.savepath = recommendedMonitorDir.value.path
+  savepathTouched.value = true
+  toast.success(`已切换离线保存目录至已监控目录：${recommendedMonitorDir.value.path}`)
+}
+
+function extractAutoTaskName(url: string, idx: number): string {
+  const clean = url.trim()
+  const low = clean.toLowerCase()
+  if (low.startsWith('magnet:?')) {
+    try {
+      const qs = clean.slice(clean.indexOf('?') + 1)
+      const params = new URLSearchParams(qs)
+      const dn = params.get('dn')?.trim()
+      if (dn) return dn.slice(0, 120)
+      const xt = params.get('xt') || ''
+      const m = xt.match(/btih:([A-Za-z0-9]+)/i)
+      if (m?.[1]) return `磁力任务-${m[1].slice(0, 8)}`
+    } catch {
+      // ignore
+    }
+  }
+  if (low.startsWith('ed2k://')) {
+    const parts = clean.split('|')
+    if (parts.length >= 3 && parts[2]) {
+      try {
+        return decodeURIComponent(parts[2]).slice(0, 120)
+      } catch {
+        return parts[2].slice(0, 120)
+      }
+    }
+  }
+  try {
+    const parsed = new URL(clean)
+    const seg = decodeURIComponent(parsed.pathname.split('/').filter(Boolean).pop() || '')
+    if (seg) return seg.slice(0, 120)
+  } catch {
+    // ignore
+  }
+  return `离线下载-${idx + 1}`
+}
 
 const allowedSchemes = computed<string[]>(() => {
   const acc = selectedAccount.value
@@ -115,9 +207,28 @@ function isValidOfflineUrl(raw: string): boolean {
 async function loadList() {
   loading.value = true
   try {
-    const res = await fetchOfflineTasks()
+    const [res, driveList, orgTasks, orgSources] = await Promise.all([
+      fetchOfflineTasks(),
+      fetchDriveAccounts().catch(() => [] as DriveAccountItem[]),
+      fetchOrganizeTasks().catch(() => []),
+      fetchMonitorSources().catch(() => []),
+    ])
     items.value = res.items || []
     accounts.value = res.accounts || []
+    driveAccounts.value = driveList || []
+    const srcById = new Map((orgSources || []).map((s: any) => [Number(s.id), s]))
+    const dirs: Array<{ accountName: string; path: string; taskName: string }> = []
+    for (const t of (orgTasks || []) as any[]) {
+      if (!t?.enabled) continue
+      const src = srcById.get(Number(t.source_id))
+      if (!src) continue
+      if (String(src.source_type || '').toLowerCase() === 'local') continue
+      const sp = String(src.dir_path || '').trim()
+      const an = String(src.account_name || '').trim()
+      if (sp) dirs.push({ accountName: an, path: sp, taskName: String(t.name || `监控任务 #${t.id}`) })
+    }
+    monitoredDirs.value = dirs
+
     const active = items.value.filter((it) => {
       const st = String(it.offline_state?.status || 'pending').toLowerCase()
       return st === 'pending' || st === 'downloading' || st === 'running' || st === 'submitted'
@@ -126,6 +237,9 @@ async function loadList() {
     if (!form.account_name && accounts.value.length > 0) {
       form.account_name = accounts.value[0].name
     }
+    if (form.account_name) {
+      applyAccountDefaultTransferDir(form.account_name)
+    }
   } catch (e: any) {
     toast.error(extractErrorMessage(e, '加载磁力离线任务失败'))
   } finally {
@@ -133,40 +247,78 @@ async function loadList() {
   }
 }
 
+const parsedLinks = computed(() =>
+  form.shareurl
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean),
+)
+
 async function handleCreate() {
-  if (!form.taskname.trim()) {
-    toast.error('请输入离线任务名称')
-    return
-  }
-  if (!isValidOfflineUrl(form.shareurl)) {
+  const links = parsedLinks.value
+  if (!links.length) {
     toast.error(
       supportsDirectLinks.value
-        ? `请输入合法的离线下载链接（支持：${allowedSchemes.value.join(' / ')}）`
-        : '请输入合法的 magnet:? 磁力链接',
+        ? `请至少输入一条离线下载链接（支持：${allowedSchemes.value.join(' / ')}）`
+        : '请至少输入一条 magnet:? 磁力链接',
+    )
+    return
+  }
+  const invalid = links.find((u) => !isValidOfflineUrl(u))
+  if (invalid) {
+    toast.error(
+      supportsDirectLinks.value
+        ? `存在非法离线链接（支持：${allowedSchemes.value.join(' / ')}）：${invalid.slice(0, 48)}`
+        : `存在非法磁力链接（需以 magnet:? 开头）：${invalid.slice(0, 48)}`,
     )
     return
   }
   creating.value = true
+  let okCount = 0
+  let failCount = 0
+  let lastSubmitErr = ''
   try {
-    const res = await createOfflineTask({
-      taskname: form.taskname.trim(),
-      shareurl: form.shareurl.trim(),
-      savepath: form.savepath.trim() || '/离线下载',
-      account_name: form.account_name || null,
-      auto_submit: form.auto_submit,
-    })
-    if (res.submit_result && res.submit_result.ok === false) {
-      toast.info('已创建离线任务，但网盘提交失败（可稍后重试）', {
-        description: res.submit_result.error,
-      })
-    } else {
-      toast.success(form.auto_submit ? '已创建并提交至网盘离线队列' : '已创建离线任务')
+    const manualName = form.taskname.trim()
+    for (let i = 0; i < links.length; i += 1) {
+      const url = links[i]
+      const taskname = manualName
+        ? (links.length > 1 ? `${manualName} (${i + 1})` : manualName)
+        : extractAutoTaskName(url, i)
+      try {
+        const res = await createOfflineTask({
+          taskname,
+          shareurl: url,
+          savepath: form.savepath.trim() || '/离线下载',
+          account_name: form.account_name || null,
+          auto_submit: form.auto_submit,
+        })
+        okCount += 1
+        if (res.submit_result && res.submit_result.ok === false) {
+          lastSubmitErr = String(res.submit_result.error || '')
+        }
+      } catch (e: any) {
+        failCount += 1
+        lastSubmitErr = extractErrorMessage(e, '提交失败')
+      }
     }
-    form.taskname = ''
-    form.shareurl = ''
+    if (okCount > 0 && failCount === 0) {
+      if (lastSubmitErr) {
+        toast.info(`已创建 ${okCount} 条离线任务，部分网盘提交异常（可稍后重试）`, { description: lastSubmitErr })
+      } else {
+        toast.success(
+          links.length > 1
+            ? `已批量${form.auto_submit ? '创建并提交' : '创建'} ${okCount} 条离线任务`
+            : form.auto_submit ? '已创建并提交至网盘离线队列' : '已创建离线任务',
+        )
+      }
+      form.taskname = ''
+      form.shareurl = ''
+    } else if (okCount > 0) {
+      toast.info(`批量提交完成：成功 ${okCount} 条，失败 ${failCount} 条`, { description: lastSubmitErr })
+    } else {
+      toast.error(lastSubmitErr || '创建离线任务失败')
+    }
     await loadList()
-  } catch (e: any) {
-    toast.error(extractErrorMessage(e, '创建磁力离线任务失败'))
   } finally {
     creating.value = false
   }
@@ -205,6 +357,13 @@ async function handlePollAll() {
 }
 
 async function handleDelete(item: OfflineTaskItem) {
+  const ok = await confirmDialog({
+    title: `确认删除离线任务「${item.taskname}」？`,
+    description: '仅删除本站离线任务记录，不会删除已下载到网盘的视频文件。',
+    confirmText: '确认删除',
+    variant: 'destructive',
+  })
+  if (!ok) return
   try {
     await deleteOfflineTask(item.id)
     toast.success(`已删除离线任务「${item.taskname}」`)
@@ -266,22 +425,29 @@ onMounted(() => {
 
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
         <div>
-          <label class="mb-1 block text-xs font-medium">任务名称</label>
-          <Input v-model="form.taskname" placeholder="例如：沙丘2 2160p REMUX" />
+          <label class="mb-1 block text-xs font-medium">任务名称（可选，留空自动提取）</label>
+          <Input v-model="form.taskname" placeholder="留空自动从磁力 dn= 或链接提取" />
         </div>
         <div class="md:col-span-2">
           <label class="mb-1 block text-xs font-medium">
-            {{ supportsDirectLinks ? '离线链接（magnet:? / http(s):// / ed2k:// / ftp://）' : '磁力链接（magnet:?）' }}
+            {{ supportsDirectLinks ? '离线链接（支持多行批量：magnet:? / http(s):// / ed2k:// / ftp://）' : '磁力链接（支持多行批量，每行一条 magnet:?）' }}
           </label>
-          <Input
+          <textarea
             v-model="form.shareurl"
-            :placeholder="supportsDirectLinks ? 'magnet:?xt=urn:btih:... 或 https://... / ed2k://...' : 'magnet:?xt=urn:btih:...'"
+            rows="2"
+            :placeholder="supportsDirectLinks ? '每行粘贴一条链接，支持批量提交\nmagnet:?xt=urn:btih:... 或 https://... / ed2k://...' : '每行粘贴一条磁力链接，支持批量提交\nmagnet:?xt=urn:btih:...'"
+            class="w-full rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-3 py-2 font-mono text-xs text-[hsl(var(--foreground))] placeholder:text-[hsl(var(--muted-foreground))] focus:outline-none focus:ring-2 focus:ring-[hsl(var(--ring))]"
           />
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium">离线保存目录</label>
           <div class="flex items-center gap-1.5">
-            <Input v-model="form.savepath" placeholder="/离线下载" class="min-w-0 flex-1" />
+            <Input
+              v-model="form.savepath"
+              placeholder="/离线下载"
+              class="min-w-0 flex-1"
+              @input="savepathTouched = true"
+            />
             <Button
               type="button"
               variant="outline"
@@ -294,6 +460,39 @@ onMounted(() => {
               选择
             </Button>
           </div>
+        </div>
+      </div>
+
+      <!-- 目录未被监控整理覆盖时的提醒 + 一键切换 -->
+      <div
+        v-if="!loading && accounts.length > 0 && !savepathCoveredByMonitor"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200"
+      >
+        <div class="flex items-center gap-2 min-w-0">
+          <AlertTriangle class="h-4 w-4 shrink-0" />
+          <span>
+            当前离线目录 <code class="rounded bg-black/10 px-1 font-mono">{{ form.savepath || '/离线下载' }}</code>
+            尚未被已启用的监控整理任务覆盖，下载完成后不会自动识别刮削入库。
+          </span>
+        </div>
+        <div class="flex shrink-0 items-center gap-2">
+          <Button
+            v-if="recommendedMonitorDir"
+            type="button"
+            size="sm"
+            variant="outline"
+            class="h-7 border-amber-500/50 bg-[hsl(var(--background)/0.85)] px-2.5 text-[11px] font-medium text-amber-900 dark:text-amber-100"
+            @click="switchToRecommendedMonitorDir"
+          >
+            一键切换到已监控目录（{{ recommendedMonitorDir.path }}）
+          </Button>
+          <RouterLink
+            v-else
+            to="/organize/directories"
+            class="inline-flex items-center rounded-lg border border-amber-500/40 bg-[hsl(var(--background)/0.85)] px-2.5 py-1 text-[11px] font-medium hover:bg-amber-500/15"
+          >
+            去配置监控目录 →
+          </RouterLink>
         </div>
       </div>
 
@@ -333,7 +532,7 @@ onMounted(() => {
       :initial-path="form.savepath || '/'"
       title="选择离线保存目录"
       @update:open="(v: boolean) => { dirPicker.open = v }"
-      @select="(p: string) => { form.savepath = p }"
+      @select="(p: string) => { form.savepath = p; savepathTouched = true }"
     />
     <div v-if="loading && !items.length" class="py-12 text-center text-xs text-[hsl(var(--muted-foreground))]">
       加载磁力离线任务中...

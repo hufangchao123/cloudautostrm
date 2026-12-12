@@ -9,6 +9,7 @@ from app.api.routes import (
     credentials,
     dashboard,
     diagnostics,
+    dl302_cas_batch,
     dl302_settings,
     drive_accounts,
     errors_catalog,
@@ -52,6 +53,7 @@ from app.api.routes import (
     telegram,
     templates,
     tmdb_cache,
+    tmdb_episode_groups,
     tmdb_settings,
     users,
     webdav_settings,
@@ -63,6 +65,7 @@ api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(setup.router, prefix="/setup", tags=["setup"])
 api_router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboard"])
 api_router.include_router(dl302_settings.router, prefix="/dl302", tags=["dl302"])
+api_router.include_router(dl302_cas_batch.router, prefix="/dl302", tags=["dl302"])
 api_router.include_router(users.router, prefix="/users", tags=["users"])
 api_router.include_router(roles.router, prefix="/roles", tags=["roles"])
 api_router.include_router(permissions.router, prefix="/permissions", tags=["permissions"])
@@ -99,6 +102,7 @@ api_router.include_router(hdhive.router, prefix="/hdhive", tags=["hdhive"])
 api_router.include_router(subreq.router, prefix="/subreq", tags=["subreq"])
 api_router.include_router(execution_logs_v2.router, prefix="/infra", tags=["infra"])
 api_router.include_router(monitor_organize.router, prefix="/monitor-organize", tags=["monitor-organize"])
+api_router.include_router(tmdb_episode_groups.router, prefix="/media-organize", tags=["monitor-organize"])
 api_router.include_router(organize_hub.router, prefix="/organize-hub", tags=["organize-hub"])
 api_router.include_router(operation_logs.router, prefix="/operation-logs", tags=["operation-logs"])
 api_router.include_router(outbound.router, prefix="/outbound", tags=["outbound"])

@@ -38,10 +38,9 @@ from app.services.library_episode_dedup import (
 )
 from app.services.task_share_links import sanitize_shareurl
 
-_VIDEO_EXTS = {
-    ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
-    ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v", ".strm",
-}
+from app.services.media_parser.types import VIDEO_EXTS as _MP_VIDEO_EXTS
+
+_VIDEO_EXTS = _MP_VIDEO_EXTS | frozenset({".strm"})
 
 
 def _format_bytes_human(num_bytes: int | float) -> str:
@@ -55,9 +54,11 @@ def _format_bytes_human(num_bytes: int | float) -> str:
 
 
 def _resolve_account_remaining_space(
-    db: Session,
+    db: Session | None,
     adapter: Any,
     account_name: str,
+    *,
+    fallback_remaining_bytes: int | None = None,
 ) -> int | None:
     """v2.20 Q3: 解析账号剩余空间（优先适配器实时容量，缺省回落至 DriveAccount.profile_json）。"""
     total_space: int | None = None
@@ -76,6 +77,8 @@ def _resolve_account_remaining_space(
             logger.debug("plan-transfer 查询适配器实时容量失败 account=%s err=%s", account_name, exc)
 
     if total_space is None or used_space is None:
+        if db is None:
+            return fallback_remaining_bytes
         try:
             acc = (
                 db.execute(select(DriveAccount).where(DriveAccount.name == str(account_name or "").strip()))
@@ -95,7 +98,7 @@ def _resolve_account_remaining_space(
 
     if total_space is not None and used_space is not None and total_space > 0:
         return max(0, int(total_space) - int(used_space))
-    return None
+    return fallback_remaining_bytes
 
 
 def _is_dir(item: dict[str, Any]) -> bool:
@@ -190,19 +193,305 @@ def _collect_share_files_readonly(
     return files
 
 
-def plan_drama_task_transfer(
+def _build_zero_link_preview_payload(
+    *,
+    task_id: int,
+    keyword: str,
+    savepath: str,
+    account_name: str,
+    dedup_enabled: bool,
+    eff_qp: Any,
+    suggestions: list[dict[str, Any]],
+    search_msg: str | None,
+) -> dict[str, Any]:
+    items_preview: list[dict[str, Any]] = []
+    top_is_magnet = False
+    for idx, item in enumerate(suggestions[:20]):
+        url = str(item.get("shareurl") or "").strip()
+        dt = str(item.get("drive_type") or "").strip().lower()
+        is_mag = dt == "magnet" or url.lower().startswith("magnet:?")
+        if idx == 0 and is_mag:
+            top_is_magnet = True
+        title = str(item.get("taskname") or item.get("content") or url).strip()
+        items_preview.append(
+            {
+                "fid": f"candidate:{idx}",
+                "origin_name": title,
+                "target_name": title,
+                "rel_path": title,
+                "size": int(item.get("size") or 0),
+                "action": "offline_fallback_preview" if is_mag else "candidate_preview",
+                "drive_type": dt or ("magnet" if is_mag else "unknown"),
+                "account_name": item.get("account_name"),
+                "shareurl": url,
+                "source": item.get("source"),
+            }
+        )
+
+    if not items_preview:
+        msg = f"零链接只读预演完成：暂未命中候选分享或磁力源（{search_msg or '可稍后自动追更重试'}），未修改任务配置"
+    elif top_is_magnet:
+        msg = f"零链接只读预演命中 {len(items_preview)} 条候选（首位为磁力离线源，正式运行时将走 115 磁力离线兜底，本次预演未创建离线任务）"
+    else:
+        top_dt = items_preview[0].get("drive_type") or "网盘"
+        msg = f"零链接只读预演命中 {len(items_preview)} 条候选（优先 {top_dt} 分享源），正式运行时将自动校验并转存，本次预演 0 写库"
+
+    return {
+        "ok": True,
+        "dry_run": True,
+        "zero_link_preview": True,
+        "task_id": task_id,
+        "taskname": keyword,
+        "shareurl": "",
+        "savepath": savepath,
+        "account_name": account_name,
+        "dedup_enabled": dedup_enabled,
+        "only_after_episode": None,
+        "only_after_season": None,
+        "library_matched_files": 0,
+        "total_share_files": len(items_preview),
+        "total_share_bytes": sum(int(x.get("size") or 0) for x in items_preview),
+        "transfer_count": len(items_preview),
+        "transfer_bytes": sum(int(x.get("size") or 0) for x in items_preview),
+        "remaining_bytes": None,
+        "required_bytes": 0,
+        "risk_file_count": 0,
+        "skipped_count": 0,
+        "skipped_library_count": 0,
+        "skipped_dest_count": 0,
+        "skipped_filter_count": 0,
+        "skipped_junk_count": 0,
+        "skipped_quality_count": 0,
+        "waiting_count": 0,
+        "upgrade_count": 0,
+        "wait_deadline": None,
+        "quality_policy": {
+            "enabled": eff_qp.enabled,
+            "profile": eff_qp.profile,
+            "source": eff_qp.source,
+            "mode": eff_qp.mode,
+            "target_quality": eff_qp.target_quality,
+        },
+        "items_to_transfer": items_preview,
+        "waiting_items": [],
+        "skipped_items": [],
+        "message": msg,
+        "reason": "zero_link_readonly_preview",
+    }
+
+
+def _preview_zero_link_drama_transfer(
     db: Session,
     task: Task,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """v3.3.1 WP-D (INV-53): 零链接追剧任务纯只读转存预演（0 写 DB、0 改 shareurl、0 建离线任务）。"""
+    from app.services import drama_source_reputation, resource_search
+    from app.services.drama_quality_policy import resolve_effective_quality_policy
+    from app.services.system_settings import get_drama_quality_policy
+
+    extra: dict[str, Any] = {}
+    if getattr(task, "extra_json", None):
+        try:
+            parsed = json.loads(task.extra_json)
+            if isinstance(parsed, dict):
+                extra = parsed
+        except (TypeError, ValueError):
+            extra = {}
+
+    keyword = str(getattr(task, "taskname", "") or "").strip()
+    if not keyword:
+        raise bad_request("TASK_SHAREURL_EMPTY", "该任务当前没有分享链接与关键词，无法执行转存预演")
+
+    pref_accs, _acc_map, ordered_drives, _bonus = drama_source_reputation.compute_effective_drive_priority_map(
+        db, task, extra
+    )
+    magnet_enabled = bool(extra.get("magnet_fallback_enabled"))
+    drive_types = list(ordered_drives)
+    if magnet_enabled and "magnet" not in drive_types:
+        drive_types.append("magnet")
+
+    suggestions, _tok_updated, search_msg = resource_search.fetch_task_suggestions(
+        db,
+        keyword=keyword,
+        deep=0,
+        drive_types=drive_types or None,
+        tmdb_id=getattr(task, "tmdb_id", None),
+        media_type=getattr(task, "tmdb_media_type", None),
+    )
+
+    eff_qp = resolve_effective_quality_policy(get_drama_quality_policy(db), task_or_data=task)
+    return _build_zero_link_preview_payload(
+        task_id=int(getattr(task, "id", 0) or 0),
+        keyword=keyword,
+        savepath=str(getattr(task, "savepath", "") or ""),
+        account_name=(pref_accs[0] if pref_accs else str(getattr(task, "account_name", "") or "")),
+        dedup_enabled=bool(extra.get("dedup_library_episodes", True)),
+        eff_qp=eff_qp,
+        suggestions=suggestions,
+        search_msg=search_msg,
+    )
+
+
+def _snapshot_task_obj(task: Any) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=int(getattr(task, "id", 0) or 0),
+        task_uid=str(getattr(task, "task_uid", "") or ""),
+        task_type=str(getattr(task, "task_type", "") or ""),
+        taskname=str(getattr(task, "taskname", "") or ""),
+        shareurl=str(getattr(task, "shareurl", "") or ""),
+        savepath=str(getattr(task, "savepath", "") or ""),
+        account_name=str(getattr(task, "account_name", "") or ""),
+        tmdb_id=getattr(task, "tmdb_id", None),
+        tmdb_media_type=getattr(task, "tmdb_media_type", None),
+        extra_json=getattr(task, "extra_json", None),
+        addition_json=getattr(task, "addition_json", None),
+        pattern=str(getattr(task, "pattern", "") or ""),
+        replace=str(getattr(task, "replace", "") or ""),
+        ignore_extension=bool(getattr(task, "ignore_extension", False)),
+    )
+
+
+def _preload_link_plan_db_context(
+    db: Session,
+    task: Any,
+    *,
+    shareurl: str,
+    drive_type: str,
+    extra: dict[str, Any],
+    dedup_enabled: bool,
+    adapter_override: Any = None,
+) -> dict[str, Any]:
+    """Phase 1 纯 DB 读取：一次性装配账号管理器、TMDB 缓存、库内已存集、画质策略与魔法正则，供无 DB 外网阶段复用。"""
+    from app.models.tmdb_media_cache import TMDBMediaCache
+    from app.services import system_settings as _tp_sys_settings
+    from app.services.drama_quality_policy import normalize_quality_state, resolve_effective_quality_policy
+    from app.services.magic_regex import get_enabled_magic_regex_map
+    from app.services.system_settings import get_drama_quality_policy
+
+    account_name = str(getattr(task, "account_name", "") or "").strip() or None
+    task_spec = {"shareurl": shareurl, "account_name": account_name or ""}
+    mgr: DatabaseAccountManager | None = None
+    adapter = None
+    if adapter_override is not None:
+        adapter = adapter_override
+        resolved_account_name = account_name or "override"
+    else:
+        mgr = DatabaseAccountManager(db, no_login=True)
+        preview_adapter = mgr.get_adapter_for_task(task_spec, allow_inactive=True)
+        resolved_account_name = str(getattr(preview_adapter, "account_name", None) or account_name or drive_type)
+
+    task_tmdb_id = getattr(task, "tmdb_id", None)
+    task_media_type = getattr(task, "tmdb_media_type", None)
+    mt_norm = str(task_media_type or "").strip().lower()
+    tmdb_genres: Any = None
+    tmdb_series_title: str | None = None
+    tmdb_tv_seasons_full: list[dict[str, Any]] | None = None
+    if task_tmdb_id and mt_norm in ("tv", "movie"):
+        raw_tmdb_payload = (
+            db.execute(
+                select(TMDBMediaCache.payload_json)
+                .where(TMDBMediaCache.media_type == mt_norm, TMDBMediaCache.tmdb_id == int(task_tmdb_id))
+                .order_by(TMDBMediaCache.updated_at.desc())
+                .limit(1)
+            )
+            .scalars()
+            .first()
+        )
+        if raw_tmdb_payload:
+            try:
+                parsed_tp = json.loads(raw_tmdb_payload)
+                if isinstance(parsed_tp, dict):
+                    tmdb_genres = parsed_tp.get("genres")
+                    raw_title = (parsed_tp.get("name") if mt_norm == "tv" else parsed_tp.get("title")) or parsed_tp.get("name") or parsed_tp.get("title")
+                    tmdb_series_title = str(raw_title or "").strip() or None
+                    if mt_norm == "tv" and isinstance(parsed_tp.get("seasons_full"), list):
+                        tmdb_tv_seasons_full = parsed_tp.get("seasons_full")
+            except (TypeError, ValueError) as exc:
+                logger.debug("task_transfer_plan parse tmdb payload skipped: %s", exc)
+
+    pref_accs = [
+        str(x or "").strip()
+        for x in (extra.get("preferred_accounts") if isinstance(extra.get("preferred_accounts"), list) else [])
+        if str(x or "").strip()
+    ]
+    task_uid_str = str(getattr(task, "task_uid", "") or "").strip() or None
+    existing_keys = (
+        collect_library_existing_episodes(
+            db, account_name=resolved_account_name, account_names=pref_accs or None,
+            taskname=str(getattr(task, "taskname", "") or ""), tmdb_series_title=tmdb_series_title,
+            tmdb_id=task_tmdb_id, media_type=task_media_type, task_uid=task_uid_str, savepath=getattr(task, "savepath", None),
+        )
+        if dedup_enabled
+        else set()
+    )
+    effective_quality_policy = resolve_effective_quality_policy(get_drama_quality_policy(db), task_or_data=task, tmdb_genres=tmdb_genres)
+    preview_quality_state = normalize_quality_state(extra.get("quality_state"))
+    upgrade_policy_active = bool(effective_quality_policy.enabled and effective_quality_policy.mode in ("upgrade", "wait_then_upgrade"))
+    existing_detailed = (
+        collect_library_existing_episodes_detailed(
+            db, account_name=resolved_account_name, account_names=pref_accs or None,
+            taskname=str(getattr(task, "taskname", "") or ""), tmdb_series_title=tmdb_series_title,
+            tmdb_id=task_tmdb_id, media_type=task_media_type, task_uid=task_uid_str, savepath=getattr(task, "savepath", None),
+        )
+        if dedup_enabled and upgrade_policy_active
+        else {}
+    )
+    magic_regex_map = get_enabled_magic_regex_map(db)
+    variety_mode_default = _tp_sys_settings.get_variety_episode_mode(db)
+    fallback_remaining_bytes: int | None = None
+    try:
+        acc_row = db.execute(select(DriveAccount).where(DriveAccount.name == str(resolved_account_name or "").strip())).scalars().first()
+        if acc_row is not None and getattr(acc_row, "profile_json", None):
+            prof = json.loads(acc_row.profile_json)
+            if isinstance(prof, dict) and prof.get("total_space") is not None and prof.get("used_space") is not None:
+                t_sp, u_sp = int(prof["total_space"]), int(prof["used_space"])
+                if t_sp > 0:
+                    fallback_remaining_bytes = max(0, t_sp - u_sp)
+    except Exception as exc:
+        logger.debug("plan-transfer preload cached space skipped: %s", exc)
+
+    return {
+        "account_name": account_name,
+        "task_spec": task_spec,
+        "mgr": mgr,
+        "adapter": adapter,
+        "resolved_account_name": resolved_account_name,
+        "task_tmdb_id": task_tmdb_id,
+        "task_media_type": task_media_type,
+        "mt_norm": mt_norm,
+        "tmdb_series_title": tmdb_series_title,
+        "tmdb_tv_seasons_full": tmdb_tv_seasons_full,
+        "existing_keys": existing_keys,
+        "effective_quality_policy": effective_quality_policy,
+        "preview_quality_state": preview_quality_state,
+        "upgrade_policy_active": upgrade_policy_active,
+        "existing_detailed": existing_detailed,
+        "magic_regex_map": magic_regex_map,
+        "variety_mode_default": variety_mode_default,
+        "fallback_remaining_bytes": fallback_remaining_bytes,
+    }
+
+
+def plan_drama_task_transfer(
+    db: Session | None,
+    task: Any,
     *,
     adapter_override: Any = None,
     dest_file_names_override: list[str] | None = None,
     now_utc: datetime | None = None,
     force_bypass_quality_wait: bool = False,
+    _preloaded_ctx: dict[str, Any] | None = None,
+    _session_factory: Any = None,
 ) -> dict[str, Any]:
     """F-087: 只读计算追剧/订阅任务本次运行将转存的文件与体积（不落盘、不建目录、不调用 save_file）。"""
     shareurl = sanitize_shareurl(getattr(task, "shareurl", ""))
     if not shareurl:
-        raise bad_request("TASK_SHAREURL_EMPTY", "该任务当前没有分享链接，无法执行转存预演")
+        assert db is not None
+        return _preview_zero_link_drama_transfer(db, task, now_utc=now_utc)
 
     drive_type = AdapterRegistry.detect_drive_type(shareurl)
     if not drive_type or drive_type == "magnet":
@@ -231,119 +520,53 @@ def plan_drama_task_transfer(
     dedup_enabled = bool(extra.get("dedup_library_episodes", True))
     allow_archives = bool(extra.get("auto_unzip") or extra.get("include_archives") or auto_unarchive_cfg.get("enable"))
     only_after_episode = extra.get("only_after_episode")
+    only_after_season = extra.get("only_after_season")
     try:
         only_after_int = int(only_after_episode) if only_after_episode not in (None, "", 0, "0") else None
     except (TypeError, ValueError):
         only_after_int = None
+    try:
+        only_after_season_int = int(only_after_season) if only_after_season not in (None, "", 0, "0") else None
+    except (TypeError, ValueError):
+        only_after_season_int = None
 
-    account_name = str(getattr(task, "account_name", "") or "").strip() or None
-    task_spec = {"shareurl": shareurl, "account_name": account_name or ""}
-    mgr: DatabaseAccountManager | None = None
-    if adapter_override is not None:
-        adapter = adapter_override
-        resolved_account_name = account_name or "override"
-    else:
-        # R2-109 + 红线 2：事务内仅查库装配账号列表（no_login=True，不发网络 I/O）
-        mgr = DatabaseAccountManager(db, no_login=True)
-        preview_adapter = mgr.get_adapter_for_task(task_spec, allow_inactive=True)
-        resolved_account_name = str(getattr(preview_adapter, "account_name", None) or account_name or drive_type)
-
-    # v2.59.0 Stage 1+2-R: 事务内纯 DB 解析 TMDB 标题/genres、首选账号列表与全局+分档+单任务画质策略
-    from app.models.tmdb_media_cache import TMDBMediaCache
     from app.services.drama_quality_policy import (
         derive_episode_key,
         evaluate_episode_quality_decision,
-        normalize_quality_state,
         quality_candidate_sort_key,
-        resolve_effective_quality_policy,
     )
-    from app.services.system_settings import get_drama_quality_policy
 
-    task_tmdb_id = getattr(task, "tmdb_id", None)
-    task_media_type = getattr(task, "tmdb_media_type", None)
-    mt_norm = str(task_media_type or "").strip().lower()
-    tmdb_genres: Any = None
-    tmdb_series_title: str | None = None
-    tmdb_tv_seasons_full: list[dict[str, Any]] | None = None
-    if task_tmdb_id and mt_norm in ("tv", "movie"):
-        raw_tmdb_payload = (
-            db.execute(
-                select(TMDBMediaCache.payload_json)
-                .where(
-                    TMDBMediaCache.media_type == mt_norm,
-                    TMDBMediaCache.tmdb_id == int(task_tmdb_id),
-                )
-                .order_by(TMDBMediaCache.updated_at.desc())
-                .limit(1)
-            )
-            .scalars()
-            .first()
+    if _preloaded_ctx is not None:
+        db_ctx = _preloaded_ctx
+    else:
+        assert db is not None
+        db_ctx = _preload_link_plan_db_context(
+            db, task, shareurl=shareurl, drive_type=drive_type, extra=extra, dedup_enabled=dedup_enabled, adapter_override=adapter_override,
         )
-        if raw_tmdb_payload:
-            try:
-                parsed_tp = json.loads(raw_tmdb_payload)
-                if isinstance(parsed_tp, dict):
-                    tmdb_genres = parsed_tp.get("genres")
-                    raw_title = parsed_tp.get("name") if mt_norm == "tv" else parsed_tp.get("title")
-                    if not raw_title:
-                        raw_title = parsed_tp.get("name") or parsed_tp.get("title")
-                    tmdb_series_title = str(raw_title or "").strip() or None
-                    if mt_norm == "tv" and isinstance(parsed_tp.get("seasons_full"), list):
-                        tmdb_tv_seasons_full = parsed_tp.get("seasons_full")
-            except (TypeError, ValueError) as exc:
-                logger.debug("task_transfer_plan parse tmdb payload skipped: %s", exc)
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
-    pref_accs = [
-        str(x or "").strip()
-        for x in (extra.get("preferred_accounts") if isinstance(extra.get("preferred_accounts"), list) else [])
-        if str(x or "").strip()
-    ]
-
-    # 先收集目标媒体库已入库集数与电影签名（纯 DB 查缓存 + 本地 .nfo，与 TaskExecutor 100% 同源）
-    existing_keys = (
-        collect_library_existing_episodes(
-            db,
-            account_name=resolved_account_name,
-            account_names=pref_accs or None,
-            taskname=str(getattr(task, "taskname", "") or ""),
-            tmdb_series_title=tmdb_series_title,
-            tmdb_id=task_tmdb_id,
-            media_type=task_media_type,
-        )
-        if dedup_enabled
-        else set()
-    )
-
-    effective_quality_policy = resolve_effective_quality_policy(
-        get_drama_quality_policy(db),
-        task_or_data=task,
-        tmdb_genres=tmdb_genres,
-    )
-    preview_quality_state = normalize_quality_state(extra.get("quality_state"))
+    account_name = db_ctx["account_name"]
+    task_spec = db_ctx["task_spec"]
+    mgr = db_ctx["mgr"]
+    adapter = db_ctx["adapter"]
+    resolved_account_name = db_ctx["resolved_account_name"]
+    task_tmdb_id = db_ctx["task_tmdb_id"]
+    task_media_type = db_ctx["task_media_type"]
+    mt_norm = db_ctx["mt_norm"]
+    tmdb_series_title = db_ctx["tmdb_series_title"]
+    tmdb_tv_seasons_full = db_ctx["tmdb_tv_seasons_full"]
+    existing_keys = db_ctx["existing_keys"]
+    effective_quality_policy = db_ctx["effective_quality_policy"]
+    preview_quality_state = db_ctx["preview_quality_state"]
     manual_full_upgrade = bool(extra.get("manual_full_upgrade"))
-    upgrade_policy_active = bool(
-        effective_quality_policy.enabled
-        and effective_quality_policy.mode in ("upgrade", "wait_then_upgrade")
-    )
-    existing_detailed = (
-        collect_library_existing_episodes_detailed(
-            db,
-            account_name=resolved_account_name,
-            account_names=pref_accs or None,
-            taskname=str(getattr(task, "taskname", "") or ""),
-            tmdb_series_title=tmdb_series_title,
-            tmdb_id=task_tmdb_id,
-            media_type=task_media_type,
-        )
-        if dedup_enabled and upgrade_policy_active
-        else {}
-    )
-
-    # 释放事务后再发起网盘初始化与只读列表查询（遵循红线：事务内禁止网络 I/O）
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
+    upgrade_policy_active = db_ctx["upgrade_policy_active"]
+    existing_detailed = db_ctx["existing_detailed"]
+    magic_regex_map = db_ctx["magic_regex_map"]
+    variety_mode_default = db_ctx["variety_mode_default"]
+    fallback_remaining_bytes = db_ctx["fallback_remaining_bytes"]
 
     if mgr is not None:
         mgr.init_for_tasks([task_spec])
@@ -403,12 +626,10 @@ def plan_drama_task_transfer(
             except Exception as exc:
                 logger.debug("plan-transfer 查询目标目录现存文件跳过 savepath=%s err=%s", savepath, exc)
 
-    from app.services.magic_regex import get_enabled_magic_regex_map
-
     pattern = str(getattr(task, "pattern", "") or "")
     replace = str(getattr(task, "replace", "") or "")
     ignore_ext = bool(getattr(task, "ignore_extension", False))
-    mr = MagicRename(magic_regex=get_enabled_magic_regex_map(db))
+    mr = MagicRename(magic_regex=magic_regex_map)
     mr.set_taskname(str(getattr(task, "taskname", "") or ""))
     pattern_conv, replace_conv = mr.magic_regex_conv(pattern, replace)
     try:
@@ -432,14 +653,13 @@ def plan_drama_task_transfer(
     transfer_bytes = 0
     taskname_str = str(getattr(task, "taskname", "") or "")
     eff_media_type = task_media_type or ("movie" if effective_quality_policy.profile == "movie" else "tv")
-    from app.services import system_settings as _tp_sys_settings
     from app.services.monitor_organize.episode_seq import match_exclude_keyword, normalize_exclude_keywords
 
     task_exclude_kws = normalize_exclude_keywords(extra.get("exclude_keywords"))
     task_skip_unmatched = extra.get("tmdb_season_skip_unmatched") is True
     tp_tmdb_season_index: Any = None
     if task_skip_unmatched and mt_norm != "movie" and tmdb_tv_seasons_full:
-        eff_v_mode = str(extra.get("variety_episode_mode") or "").strip().lower() or _tp_sys_settings.get_variety_episode_mode(db)
+        eff_v_mode = str(extra.get("variety_episode_mode") or "").strip().lower() or variety_mode_default
         if eff_v_mode == "tmdb_season":
             from app.services.monitor_organize.tmdb_season_matcher import TmdbEpisodeIndex
 
@@ -509,11 +729,12 @@ def plan_drama_task_transfer(
 
         # v2.59.0 Stage 2: 洗版模式且库内存在详细元数据时，先守 only_after_episode，再交由画质洗版引擎决策
         if is_video and upgrade_policy_active and existing_detailed:
-            if only_after_int is not None:
+            if only_after_int is not None or only_after_season_int is not None:
                 skip_after, after_reason = should_skip_by_episode_dedup(
                     name,
                     existing_keys=set(),
                     only_after_episode=only_after_int,
+                    only_after_season=only_after_season_int,
                     file_size=size,
                     task_tmdb_id=task_tmdb_id,
                     media_type=task_media_type,
@@ -594,11 +815,12 @@ def plan_drama_task_transfer(
                 )
                 continue
 
-        if dedup_enabled or only_after_int is not None:
+        if dedup_enabled or only_after_int is not None or only_after_season_int is not None:
             skip_ep, reason = should_skip_by_episode_dedup(
                 name,
                 existing_keys=existing_keys if dedup_enabled else set(),
                 only_after_episode=only_after_int,
+                only_after_season=only_after_season_int,
                 file_size=size,
                 task_tmdb_id=task_tmdb_id,
                 media_type=task_media_type,
@@ -769,7 +991,7 @@ def plan_drama_task_transfer(
 
     risk_file_count = int(risk_counter[0])
     # v2.20 Q3: 预演阶段剩余空间前置校验（计划总量 * 1.05 > 账号剩余空间 → ok=false, reason="insufficient_space"）
-    remaining_bytes = _resolve_account_remaining_space(db, adapter, resolved_account_name) if transfer_bytes > 0 else None
+    remaining_bytes = _resolve_account_remaining_space(db, adapter, resolved_account_name, fallback_remaining_bytes=fallback_remaining_bytes) if transfer_bytes > 0 else None
     required_bytes = int(math.ceil(transfer_bytes * 1.05)) if transfer_bytes > 0 else 0
     insufficient_space = bool(
         transfer_bytes > 0
@@ -800,23 +1022,28 @@ def plan_drama_task_transfer(
         reason = f"{reason}；{risk_note}" if reason else risk_note
         message = f"{message}；{risk_note}"
         try:
-            operation_logs.write_operation_log(
-                db,
-                module="monitor_organize",
-                action="risk_file_skip",
-                status="partial",
-                trigger="manual",
-                target_type="task",
-                target_id=str(int(task.id)),
-                target_name=str(task.taskname or ""),
-                summary=risk_note,
-                detail={
-                    "task_id": int(task.id),
-                    "account_name": resolved_account_name,
-                    "risk_file_count": risk_file_count,
-                },
-            )
-            db.commit()
+            from contextlib import nullcontext
+            from app.db.session import SessionLocal as _DefaultSL
+
+            _open_w = (lambda: nullcontext(db)) if db is not None else (_session_factory or _DefaultSL)
+            with _open_w() as _wdb:
+                operation_logs.write_operation_log(
+                    _wdb,
+                    module="monitor_organize",
+                    action="risk_file_skip",
+                    status="partial",
+                    trigger="manual",
+                    target_type="task",
+                    target_id=str(int(task.id)),
+                    target_name=str(task.taskname or ""),
+                    summary=risk_note,
+                    detail={
+                        "task_id": int(task.id),
+                        "account_name": resolved_account_name,
+                        "risk_file_count": risk_file_count,
+                    },
+                )
+                _wdb.commit()
         except Exception as log_exc:
             logger.debug("plan-transfer 写入风控文件跳过日志失败 task_id=%s err=%s", task.id, log_exc)
 
@@ -829,7 +1056,7 @@ def plan_drama_task_transfer(
         "savepath": str(task.savepath or ""),
         "account_name": resolved_account_name,
         "dedup_enabled": dedup_enabled,
-        "only_after_episode": only_after_int,
+        "only_after_episode": only_after_int, "only_after_season": only_after_season_int,
         "library_matched_files": len(existing_keys),
         "total_share_files": len(share_files),
         "total_share_bytes": total_share_bytes,
@@ -862,3 +1089,84 @@ def plan_drama_task_transfer(
     if reason:
         result["reason"] = reason
     return result
+
+
+def plan_drama_task_transfer_short_session(
+    task_id: int,
+    *,
+    session_factory: Any = None,
+) -> dict[str, Any]:
+    """v3.3.1: 真三段式短会话预演（Phase 1 短读关连接 → 无 DB 执行多源搜索/分享树 I/O → 按需短写）。"""
+    from app.db.session import SessionLocal
+    from app.services import drama_source_reputation, resource_search
+    from app.services.drama_quality_policy import resolve_effective_quality_policy
+    from app.services.system_settings import get_drama_quality_policy
+    from app.services.tasks import get_task
+
+    sf = session_factory or SessionLocal
+    with sf() as db:
+        task = get_task(db, task_id)
+        task_snap = _snapshot_task_obj(task)
+        shareurl = sanitize_shareurl(task_snap.shareurl)
+        extra: dict[str, Any] = {}
+        if task_snap.extra_json:
+            try:
+                parsed_extra = json.loads(task_snap.extra_json)
+                if isinstance(parsed_extra, dict):
+                    extra = parsed_extra
+            except (TypeError, ValueError):
+                extra = {}
+        if not shareurl:
+            keyword = str(task_snap.taskname or "").strip()
+            if not keyword:
+                raise bad_request("TASK_SHAREURL_EMPTY", "该任务当前没有分享链接与关键词，无法执行转存预演")
+            pref_accs, _acc_map, ordered_drives, _bonus = drama_source_reputation.compute_effective_drive_priority_map(
+                db, task_snap, extra
+            )
+            eff_qp = resolve_effective_quality_policy(get_drama_quality_policy(db), task_or_data=task_snap)
+            zero_ctx = {
+                "keyword": keyword,
+                "pref_accs": pref_accs,
+                "ordered_drives": list(ordered_drives),
+                "magnet_enabled": bool(extra.get("magnet_fallback_enabled")),
+                "dedup_enabled": bool(extra.get("dedup_library_episodes", True)),
+                "eff_qp": eff_qp,
+            }
+            link_ctx = None
+        else:
+            drive_type = AdapterRegistry.detect_drive_type(shareurl)
+            if not drive_type or drive_type == "magnet":
+                raise bad_request("TASK_SHAREURL_UNSUPPORTED", f"暂不支持对该链接类型执行转存预演（{drive_type or 'unknown'}）")
+            link_ctx = _preload_link_plan_db_context(
+                db, task_snap, shareurl=shareurl, drive_type=drive_type, extra=extra,
+                dedup_enabled=bool(extra.get("dedup_library_episodes", True)),
+            )
+            zero_ctx = None
+
+    # DB 会话已完全关闭（active_conns == 0），安全执行全部外网检索或网盘分享树 I/O
+    if zero_ctx is not None:
+        drive_types = list(zero_ctx["ordered_drives"])
+        if zero_ctx["magnet_enabled"] and "magnet" not in drive_types:
+            drive_types.append("magnet")
+        suggestions, _tok_updated, search_msg = resource_search.fetch_task_suggestions(
+            None,
+            keyword=zero_ctx["keyword"],
+            deep=0,
+            drive_types=drive_types or None,
+            tmdb_id=task_snap.tmdb_id,
+            media_type=task_snap.tmdb_media_type,
+            session_factory=sf,
+            persist_tokens=False,
+        )
+        return _build_zero_link_preview_payload(
+            task_id=int(task_snap.id),
+            keyword=zero_ctx["keyword"],
+            savepath=str(task_snap.savepath or ""),
+            account_name=(zero_ctx["pref_accs"][0] if zero_ctx["pref_accs"] else str(task_snap.account_name or "")),
+            dedup_enabled=bool(zero_ctx["dedup_enabled"]),
+            eff_qp=zero_ctx["eff_qp"],
+            suggestions=suggestions,
+            search_msg=search_msg,
+        )
+
+    return plan_drama_task_transfer(None, task_snap, _preloaded_ctx=link_ctx, _session_factory=sf)

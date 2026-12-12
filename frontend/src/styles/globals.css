@@ -325,7 +325,6 @@
 @layer components {
   /* Full-app studio canvas: serene warm daylight stone (light) & warm cinema darkroom (dark) */
   .mp-app-bg {
-    position: relative;
     background-color: hsl(var(--background));
     background-image:
       radial-gradient(ellipse 72% 40% at 50% -14%, hsl(38 56% 86% / 0.45), transparent 64%),
@@ -372,10 +371,10 @@
 
   /* ===== Apple Liquid Glass Floating Topbar (Locked XL 44px Scale + F-077 Mobile Safe-Area) ===== */
   .cinema-topbar-wrap {
-    position: sticky;
-    top: 0;
+    position: relative;
     z-index: 40;
-    padding: max(0.6rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right)) 0.35rem
+    flex-shrink: 0;
+    padding: calc(0.6rem + env(safe-area-inset-top, 0px)) max(0.75rem, env(safe-area-inset-right)) 0.35rem
       max(0.75rem, env(safe-area-inset-left));
     background: linear-gradient(
       180deg,
@@ -387,7 +386,7 @@
 
   @media (min-width: 640px) {
     .cinema-topbar-wrap {
-      padding: max(0.95rem, env(safe-area-inset-top)) 1.5rem 0.45rem;
+      padding: calc(0.95rem + env(safe-area-inset-top, 0px)) 1.5rem 0.45rem;
     }
   }
 

@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, ref, watch } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import {
   AlertCircle,
   CheckCircle2,
@@ -223,10 +225,10 @@ async function copyLogs() {
     .map((x) => [x.ts, x.stage ? `[${x.stage}]` : '', x.message].filter(Boolean).join(' '))
     .join('\n')
   if (!text) return
-  try {
-    await navigator.clipboard.writeText(text)
+  const ok = await copyToClipboard(text)
+  if (ok) {
     toast.success('日志已复制到剪贴板')
-  } catch {
+  } else {
     toast.error('复制失败，请手动选中复制')
   }
 }
@@ -246,13 +248,15 @@ watch(
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open && task"
-      class="fixed inset-0 z-[85] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-      @click.self="emit('update:open', false)"
+  <BaseModal
+      :open="Boolean(open && task)"
+      hide-header
+      width="max-w-4xl"
+      z-class="z-[85]"
+      content-class="h-[86dvh]"
+      @close="emit('update:open', false)"
     >
-      <div class="modal-surface flex h-[86dvh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+      <template v-if="open && task">
         <!-- Header -->
         <div class="flex items-center justify-between gap-3 border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <div class="min-w-0">
@@ -492,7 +496,6 @@ watch(
             </div>
           </section>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </template>
+    </BaseModal>
 </template>

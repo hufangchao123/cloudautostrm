@@ -16,6 +16,8 @@ from app.schemas.system_settings import (
     LoginBackgroundUpdateIn,
     SaveRuleConfigOut,
     SaveRuleConfigUpdateIn,
+    UserUiPreferencesOut,
+    UserUiPreferencesPatchIn,
 )
 from app.services import audit
 from app.services.login_background import (
@@ -29,6 +31,10 @@ from app.services.system_settings import (
     load_save_rule_config,
     update_drama_quality_policy,
     update_save_rule_config,
+)
+from app.services.user_ui_preferences import (
+    get_user_ui_preferences,
+    update_user_ui_preferences,
 )
 
 
@@ -74,7 +80,6 @@ def patch_save_rule_config(
 )
 def get_login_background_settings(db: Session = Depends(get_db)) -> LoginBackgroundConfigOut:
     data = get_login_background_config(db)
-    db.commit()
     return LoginBackgroundConfigOut(**data)
 
 
@@ -118,8 +123,33 @@ def preview_login_background_settings(
     db: Session = Depends(get_db),
 ) -> LoginBackgroundPublicOut:
     data = get_public_login_background(db, force_refresh=refresh)
-    db.commit()
     return LoginBackgroundPublicOut(**data)
+
+
+@router.get("/ui-preferences", response_model=UserUiPreferencesOut)
+def get_my_ui_preferences(
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserUiPreferencesOut:
+    """v3.3.2 (UX-INV-4): 纯只读读取当前登录用户的 UI 偏好（零 INSERT、零写锁）。"""
+    data = get_user_ui_preferences(db, user_id=current.user.id)
+    return UserUiPreferencesOut(**data)
+
+
+@router.patch("/ui-preferences", response_model=UserUiPreferencesOut)
+def patch_my_ui_preferences(
+    payload: UserUiPreferencesPatchIn,
+    current: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserUiPreferencesOut:
+    """v3.3.2 (UX-INV-4): 强白名单浅合并更新当前登录用户的 UI 偏好（<= 8 KiB）。"""
+    data = update_user_ui_preferences(
+        db,
+        user_id=current.user.id,
+        patch=payload.model_dump(exclude_unset=True),
+    )
+    db.commit()
+    return UserUiPreferencesOut(**data)
 
 
 @settings_router.get(

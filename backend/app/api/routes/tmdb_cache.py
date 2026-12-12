@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 from zoneinfo import ZoneInfo
 
@@ -32,6 +31,7 @@ from app.schemas.tmdb_cache import (
 from app.services import audit
 from app.services.tmdb_cache import (
     delete_cache_item,
+    get_cache_entry,
     get_tmdb_detail_cached,
     list_cache,
     purge_cold_cache,
@@ -137,18 +137,7 @@ def get_tmdb_cache_status(
 
     language = str(cfg.get("language") or "zh-CN").strip() or "zh-CN"
     poster_language = str(cfg.get("poster_language") or "zh-CN").strip() or "zh-CN"
-    row = (
-        db.execute(
-            select(TMDBMediaCache).where(
-                TMDBMediaCache.media_type == mt,
-                TMDBMediaCache.tmdb_id == tmdb_id,
-                TMDBMediaCache.language == language,
-                TMDBMediaCache.poster_language == poster_language,
-            )
-        )
-        .scalars()
-        .first()
-    )
+    row = get_cache_entry(db, media_type=mt, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
     return _status_out(configured=configured, mt=mt, tid=tmdb_id, row=row)
 
 
@@ -170,18 +159,7 @@ def get_tmdb_cache_item(
 
     language = str(cfg.get("language") or "zh-CN").strip() or "zh-CN"
     poster_language = str(cfg.get("poster_language") or "zh-CN").strip() or "zh-CN"
-    row = (
-        db.execute(
-            select(TMDBMediaCache).where(
-                TMDBMediaCache.media_type == mt,
-                TMDBMediaCache.tmdb_id == tmdb_id,
-                TMDBMediaCache.language == language,
-                TMDBMediaCache.poster_language == poster_language,
-            )
-        )
-        .scalars()
-        .first()
-    )
+    row = get_cache_entry(db, media_type=mt, tmdb_id=tmdb_id, language=language, poster_language=poster_language)
 
     if row is None:
         return TMDBCacheItemOut(configured=True, media_type=mt, tmdb_id=tmdb_id, exists=False, payload_json=None, update_weekdays=[])
@@ -251,18 +229,7 @@ def post_tmdb_cache_refresh(
     language = str(cfg.get("language") or "zh-CN").strip() or "zh-CN"
     poster_language = str(cfg.get("poster_language") or "zh-CN").strip() or "zh-CN"
 
-    row = (
-        db.execute(
-            select(TMDBMediaCache).where(
-                TMDBMediaCache.media_type == mt,
-                TMDBMediaCache.tmdb_id == payload.tmdb_id,
-                TMDBMediaCache.language == language,
-                TMDBMediaCache.poster_language == poster_language,
-            )
-        )
-        .scalars()
-        .first()
-    )
+    row = get_cache_entry(db, media_type=mt, tmdb_id=payload.tmdb_id, language=language, poster_language=poster_language)
 
     queued = False
     if payload.async_refresh and row is not None:

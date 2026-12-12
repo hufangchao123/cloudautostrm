@@ -2,6 +2,8 @@
 import { ref, watch, nextTick, onBeforeUnmount, computed } from 'vue'
 import { useStreamLog, type StreamEvent } from '@/composables/useStreamLog'
 import { useToast } from '@/composables/useToast'
+import { copyToClipboard } from '@/lib/clipboard'
+import BaseModal from '@/components/ui/BaseModal.vue'
 
 const { toast } = useToast()
 
@@ -77,16 +79,28 @@ const { start, stop } = useStreamLog({
           progress.value = { current: data.current, total: data.total }
         }
         break
-      case 'done':
-        status.value = 'done'
-        if ((data as any).task_deleted) {
-          const reason = String((data as any).task_deleted_reason || '订阅已完成')
-          addLog('done', `订阅已完成（${reason}），已自动删除本追剧任务`)
-          toast.success(`订阅已完成（${reason}），已自动删除追剧任务`)
+      case 'done': {
+        const doneStatus = String(data.status ?? '').trim().toLowerCase()
+        const isFailed =
+          doneStatus === 'failed' ||
+          doneStatus === 'error' ||
+          data.ok === false ||
+          data.success === false
+        if (isFailed) {
+          status.value = 'error'
+          addLog('error', data.message || '执行失败')
         } else {
-          addLog('done', data.message || '执行完成')
+          status.value = 'done'
+          if ((data as any).task_deleted) {
+            const reason = String((data as any).task_deleted_reason || '订阅已完成')
+            addLog('done', `订阅已完成（${reason}），已自动删除本追剧任务`)
+            toast.success(`订阅已完成（${reason}），已自动删除追剧任务`)
+          } else {
+            addLog('done', data.message || '执行完成')
+          }
         }
         break
+      }
       case 'error':
         status.value = 'error'
         addLog('error', data.message || '发生错误')
@@ -116,9 +130,15 @@ function close() {
   emit('update:visible', false)
 }
 
-function handleCopy() {
+async function handleCopy() {
   const text = logs.value.map((l) => `[${l.time}] ${l.message}`).join('\n')
-  navigator.clipboard.writeText(text)
+  if (!text) return
+  const ok = await copyToClipboard(text)
+  if (ok) {
+    toast.success('日志已复制到剪贴板')
+  } else {
+    toast.error('复制失败，请手动选中复制')
+  }
 }
 
 function handleClear() {
@@ -126,7 +146,7 @@ function handleClear() {
   progress.value = null
 }
 
-// Watch visible to auto start/stop
+// Watch visible to auto start/stop (body 滚动锁统一由 BaseModal 引用计数接管)
 watch(
   () => props.visible,
   (val) => {
@@ -134,17 +154,14 @@ watch(
       if (props.autoStart) {
         startConnection()
       }
-      document.body.style.overflow = 'hidden'
     } else {
       stop()
-      document.body.style.overflow = ''
     }
   },
 )
 
 onBeforeUnmount(() => {
   stop()
-  document.body.style.overflow = ''
 })
 
 const statusLabel = computed(() => {
@@ -185,21 +202,14 @@ const progressPercent = computed(() => {
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="stream-log-dialog">
-      <div
-        v-if="visible"
-        class="fixed inset-0 z-50 flex items-center justify-center"
-      >
-        <!-- Overlay -->
-        <div
-          class="absolute inset-0 bg-black/60"
-          @click="close"
-        />
-        <!-- Panel -->
-        <div
-          class="modal-surface relative z-10 flex h-[85dvh] w-[90vw] max-w-5xl flex-col overflow-hidden"
-        >
+  <BaseModal
+    :open="visible"
+    hide-header
+    width="w-[90vw] max-w-5xl"
+    z-class="z-50"
+    content-class="h-[85dvh]"
+    @close="close"
+  >
           <!-- Header -->
           <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3">
             <div class="flex items-center gap-3">
@@ -289,10 +299,7 @@ const progressPercent = computed(() => {
               </button>
             </div>
           </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+  </BaseModal>
 </template>
 
 <style scoped>

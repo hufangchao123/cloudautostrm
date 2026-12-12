@@ -161,12 +161,13 @@ def _run_step(
             nfo_kwargs["is_local"] = is_local
         return nfo_module.write_nfo_for_items(db, items, **nfo_kwargs)
     if step == REFRESH:
-        # v2.42.0: 同时通知旧目录（清理移除残留）与新目录（扫描新入库），双路径去重刷新
+        # v2.42.0 / v3.0.0: 同时通知旧目录（清理移除残留）与新目录（扫描新入库），双路径去重刷新；
+        # 严格禁止在存在真实 run 且无任何变动目录时回退 paths=None 触发 Emby 整库刷新！
         applied_dirs: list[str] = []
         seen_dirs: set[str] = set()
         for item in (items or []):
             status = str(getattr(item, "status", "") or "").lower()
-            if status != "applied":
+            if status not in ("applied", "redundant"):
                 continue
             origin_path = str(getattr(item, "origin_path", "") or "").strip().replace("\\", "/")
             origin_dir = posixpath.dirname(origin_path) if origin_path else ""
@@ -177,6 +178,17 @@ def _run_step(
             if tdir and tdir not in seen_dirs:
                 seen_dirs.add(tdir)
                 applied_dirs.append(tdir)
+        if run is not None and not applied_dirs:
+            log.append("后处理刷库：跳过（本次无变动目录，禁止触发整库刷新）")
+            return {
+                "ok": True,
+                "total": 0,
+                "success": 0,
+                "failed": 0,
+                "targets": [],
+                "skipped": "no_changed_dirs",
+                "message": "无变动目录，已跳过整库刷新",
+            }
         return refresh_module.refresh_all_enabled(
             db,
             paths=applied_dirs or None,
@@ -235,9 +247,9 @@ def run_post_actions(
     confirm_cnt = int(raw_stats.get("needs_confirm") or 0) + sum(
         1 for it in items_list if str(getattr(it, "status", "") or "").lower() == "needs_confirm"
     )
+    has_storage_mutation = applied_cnt > 0 or redundant_cnt > 0
     has_meaningful_change = (
-        applied_cnt > 0
-        or redundant_cnt > 0
+        has_storage_mutation
         or failed_cnt > 0
         or confirm_cnt > 0
         or run_status in ("failed", "partial")
@@ -253,6 +265,16 @@ def run_post_actions(
     errors: list[str] = []
 
     for step in actions:
+        # v3.0.0: 0 入库且 0 冗余迁移（例如仅有待确认/失败项）时，严禁触发全库 STRM 扫描、NFO 写入或 Emby 整库刷新
+        if run is not None and not has_storage_mutation and step in (STRM, NFO, REFRESH):
+            result = {
+                "ok": True,
+                "skipped": "no_applied_changes",
+                "message": "本次无实际入库或迁移变动，已跳过媒体库后处理",
+            }
+            results[step] = result
+            log_lines.append(_summary_line(step, result))
+            continue
         try:
             result = _run_step(step, db, task=task, run=run, items=items_list, log=log_lines, results=results, actions=actions)
             if not isinstance(result, dict):

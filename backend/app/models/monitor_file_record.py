@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -27,6 +27,7 @@ class MonitorFileRecord(Base):
     __tablename__ = "monitor_file_records"
     __table_args__ = (
         UniqueConstraint("source_id", "fid", name="uq_monitor_file_records_source_fid"),
+        Index("ix_monitor_file_records_source_status", "source_id", "status"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

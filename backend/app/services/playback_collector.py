@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 import time
 from typing import Any
@@ -28,6 +29,37 @@ _UA_CACHE_TTL_SECONDS = 15.0
 # L3: 按需触发增量采集节流状态，保证读接口在 2 秒内可即时看到刚产生的播放日志
 _ON_DEMAND_LOCK = threading.Lock()
 _LAST_ON_DEMAND_AT = 0.0
+
+# 后台采集 stat() 短路缓存：(st_ino, st_mtime_ns, st_size)
+_LAST_INGEST_LOCK = threading.Lock()
+_LAST_INGEST_STAT: tuple[int, int, int] | None = None
+_LAST_INGEST_PATH: str | None = None
+
+
+def reset_ingest_stat_cache_for_tests() -> None:
+    global _LAST_INGEST_STAT, _LAST_INGEST_PATH
+    with _LAST_INGEST_LOCK:
+        _LAST_INGEST_STAT = None
+        _LAST_INGEST_PATH = None
+
+
+def should_skip_playback_log_ingest() -> bool:
+    """在打开 DB 连接前用 os.stat() 检查默认日志文件是否存在且自上次采集后是否有变化。"""
+    target = default_dl302_log_path()
+    try:
+        st = os.stat(target)
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode) or int(st.st_size) <= 0:
+        return True
+    sig = (
+        int(getattr(st, "st_ino", 0) or 0),
+        int(getattr(st, "st_mtime_ns", 0) or 0),
+        int(st.st_size),
+    )
+    target_key = str(target)
+    with _LAST_INGEST_LOCK:
+        return _LAST_INGEST_PATH == target_key and _LAST_INGEST_STAT == sig
 
 _DRIVE_HINTS: tuple[tuple[str, str], ...] = (
     ("quark", "quark"),
@@ -273,9 +305,10 @@ def ingest_playback_entries(db: Session, entries: list[str | dict[str, Any]]) ->
             continue
         parsed_list.append(parsed)
     _fill_missing_user_agents(parsed_list)
-    for rec in parsed_list:
-        playback_records.create_playback_record(db, rec)
-    db.flush()
+    if parsed_list:
+        rows = [playback_records.build_playback_record(rec) for rec in parsed_list]
+        db.add_all(rows)
+        db.flush()
     return {"ingested": len(parsed_list), "skipped": skipped}
 
 
@@ -304,12 +337,15 @@ def ingest_playback_log_file(
     max_lines: int = 2000,
 ) -> dict[str, Any]:
     """增量扫描 302/nginx 访问日志并批量落库到 `playback_records`。"""
+    global _LAST_INGEST_STAT, _LAST_INGEST_PATH
+    is_default = log_path is None
     target = Path(log_path) if log_path else default_dl302_log_path()
     if not target.exists() or not target.is_file():
         return {"ok": True, "ingested": 0, "skipped": 0, "log_path": str(target), "exists": False}
 
     st = target.stat()
     inode = int(getattr(st, "st_ino", 0) or 0)
+    stat_sig = (inode, int(getattr(st, "st_mtime_ns", 0) or 0), int(st.st_size))
     cursor_path = target.with_name(target.name + ".cursor.json")
     cursor = _load_cursor(cursor_path)
 
@@ -319,23 +355,38 @@ def ingest_playback_log_file(
 
     lines: list[str] = []
     new_offset = offset
+    reached_eof = False
+    limit = max(1, int(max_lines))
     with target.open("rb") as fp:
         fp.seek(offset)
-        for _ in range(max(1, int(max_lines))):
+        for _ in range(limit):
             raw_line = fp.readline()
             if not raw_line:
+                reached_eof = True
                 break
             if not raw_line.endswith(b"\n"):
                 # 半行未写完，等待下次采集
+                reached_eof = True
                 break
             new_offset = fp.tell()
             lines.append(raw_line.decode("utf-8", errors="replace"))
+        else:
+            # 恰好读满 limit 行时再探测 1 字节确认是否已到末尾
+            reached_eof = not fp.read(1)
 
     if not lines:
+        if is_default or str(target) == str(default_dl302_log_path()):
+            with _LAST_INGEST_LOCK:
+                _LAST_INGEST_PATH = str(target)
+                _LAST_INGEST_STAT = stat_sig
         return {"ok": True, "ingested": 0, "skipped": 0, "log_path": str(target), "exists": True, "offset": new_offset}
 
     res = ingest_playback_entries(db, lines)
     _save_cursor(cursor_path, inode=inode, offset=new_offset)
+    if reached_eof and (is_default or str(target) == str(default_dl302_log_path())):
+        with _LAST_INGEST_LOCK:
+            _LAST_INGEST_PATH = str(target)
+            _LAST_INGEST_STAT = stat_sig
     if int(res.get("ingested") or 0) > 0:
         operation_logs.write_operation_log(
             db,

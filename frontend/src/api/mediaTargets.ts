@@ -75,21 +75,59 @@ export async function fetchRemoteLibraries(targetId: number) {
   return data
 }
 
+export interface MediaTargetDraftProbePayload {
+  kind: 'emby' | 'plex' | 'fnv'
+  url: string
+  token?: string | null
+  username?: string | null
+  password?: string | null
+  secret?: string | null
+  api_key?: string | null
+  path_prefix?: string | null
+  extra_config?: Record<string, unknown> | null
+  target_id?: number | null
+}
+
+export interface MediaTargetDraftProbeResult {
+  ok: boolean
+  kind: string
+  message?: string | null
+  libraries: import('@/types/mediaTargets').RemoteLibraryItem[]
+  detail?: Record<string, unknown> | null
+}
+
+export async function probeDraftMediaTarget(payload: MediaTargetDraftProbePayload) {
+  const { data } = await http.post<MediaTargetDraftProbeResult>('/media-targets/probe-draft', payload, {
+    ...SILENT,
+    timeout: ACTION_TIMEOUT_MS,
+  })
+  return data
+}
+
+export interface EmbyWebhookPathMapping {
+  emby_prefix: string
+  local_prefix: string
+}
+
+export interface EmbyWebhookEventItem {
+  at: string
+  event: string
+  action: string
+  detail: string
+  work_path?: string
+}
+
 export interface EmbyWebhookConfig {
   enabled: boolean
   token: string
   token_configured?: boolean
   mode: 'clean_cache_only' | 'trash_drive' | string
   library_ids: string[]
+  path_mappings?: EmbyWebhookPathMapping[]
   debounce_seconds: number
   dry_run: boolean
-  last_event?: {
-    at: string
-    event: string
-    action: string
-    detail: string
-    work_path?: string
-  } | null
+  last_event?: EmbyWebhookEventItem | null
+  recent_events?: EmbyWebhookEventItem[]
 }
 
 export interface EmbyDriftReport {

@@ -7,6 +7,7 @@ import hashlib
 import html
 import os
 import re
+import threading
 import time
 import random
 import logging
@@ -14,17 +15,19 @@ import requests
 from typing import Dict, List, Tuple, Optional, Any
 from datetime import datetime
 
-from app.extensions.adapters.base_adapter import BaseCloudDriveAdapter
+from app.extensions.adapters.alibaba_web_tv_base import AlibabaPlfInvalidError, AlibabaWebTvAdapterBase, normalize_m3u8_policy
+from app.extensions.adapters.base_adapter import AdapterProtocolError
 
 
 logger = logging.getLogger(__name__)
 
 
-class UCAdapter(BaseCloudDriveAdapter):
+class UCAdapter(AlibabaWebTvAdapterBase):
     """UC网盘适配器"""
 
     DRIVE_TYPE = "uc"
     DRIVE_NAME = "UC 网盘"
+    TV_DRIVE_LABEL = "UC"
     CONFIG_FORMAT = "raw"
     supports_move: bool = True
     # R2-149 / R2-151: UC 删除进原生回收站，且支持面板内回收站列表与还原
@@ -169,11 +172,13 @@ class UCAdapter(BaseCloudDriveAdapter):
         
         self._share_folder_fid: Optional[str] = None
         self.refresh_token = str(self.config.get("refresh_token") or "").strip()
+        self.access_token = str(self.config.get("access_token") or "").strip()
         self.device_id = self._normalize_device_id(self.config.get("device_id"))
         self.query_token = str(self.config.get("query_token") or "").strip()
         self._session = requests.Session()
         self._apply_proxy_to_session(self._session)
         self._save_task_contexts: dict[str, dict[str, Any]] = {}
+        self._tv_refresh_lock = threading.Lock()
         self.last_init_error: str | None = None
         self.tv_only: bool = bool(not self.cookie and self._has_tv_credentials())
         self.web_playback_supported: bool = bool(self.cookie)
@@ -186,59 +191,6 @@ class UCAdapter(BaseCloudDriveAdapter):
                     k, v = item.split("=", 1)
                     self._cookies_dict[k.strip()] = v.strip()
 
-    @staticmethod
-    def _clean_message(payload: dict[str, Any] | None, default: str) -> str:
-        body = payload or {}
-        for key in ("message", "msg", "error_info", "error", "status_text"):
-            value = str(body.get(key) or "").strip()
-            if value:
-                return value
-        data = body.get("data")
-        if isinstance(data, dict):
-            for key in ("message", "msg", "error_info", "error"):
-                value = str(data.get(key) or "").strip()
-                if value:
-                    return value
-        return default
-
-    @staticmethod
-    def _normalize_device_id(value: Any) -> str:
-        return str(value or "").strip()
-
-    @classmethod
-    def _ensure_tv_device_id(cls, config: dict[str, Any] | None) -> str:
-        device_id = cls._normalize_device_id((config or {}).get("device_id"))
-        if device_id:
-            return device_id
-        raw = f"{time.time_ns()}:{cls.DRIVE_TYPE}"
-        return hashlib.md5(raw.encode("utf-8")).hexdigest()
-
-    @classmethod
-    def _tv_req_sign(cls, method: str, pathname: str, device_id: str) -> tuple[str, str, str]:
-        timestamp = str(int(time.time() * 1000))
-        req_id = hashlib.md5(f"{device_id}{timestamp}".encode("utf-8")).hexdigest()
-        token_raw = f"{method.upper()}&{pathname}&{timestamp}&{cls.TV_SIGN_KEY}"
-        token = hashlib.sha256(token_raw.encode("utf-8")).hexdigest()
-        return timestamp, token, req_id
-
-    @classmethod
-    def _tv_base_query(cls, *, device_id: str, access_token: str = "") -> dict[str, str]:
-        return {
-            "req_id": hashlib.md5(f"{device_id}{int(time.time() * 1000)}".encode("utf-8")).hexdigest(),
-            "access_token": access_token,
-            "app_ver": cls.TV_APP_VER,
-            "device_id": device_id,
-            "device_brand": cls.TV_DEVICE_BRAND,
-            "platform": cls.TV_PLATFORM,
-            "device_name": cls.TV_DEVICE_NAME,
-            "device_model": cls.TV_DEVICE_MODEL,
-            "build_device": cls.TV_BUILD_DEVICE,
-            "build_product": cls.TV_BUILD_PRODUCT,
-            "device_gpu": cls.TV_DEVICE_GPU,
-            "activity_rect": cls.TV_ACTIVITY_RECT,
-            "channel": cls.TV_CHANNEL,
-        }
-
     @classmethod
     def _tv_api_request(
         cls,
@@ -249,6 +201,8 @@ class UCAdapter(BaseCloudDriveAdapter):
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         access_token: str = "",
+        proxy_url: str | None = None,
+        session: Any = None,
     ) -> dict[str, Any]:
         tm, token, req_id = cls._tv_req_sign(method, pathname, device_id)
         query = cls._tv_base_query(device_id=device_id, access_token=access_token)
@@ -265,14 +219,11 @@ class UCAdapter(BaseCloudDriveAdapter):
             "x-pan-token": token,
             "x-pan-client-id": cls.TV_CLIENT_ID,
         }
-        response = requests.request(
-            method.upper(),
-            f"{cls.TV_API_BASE_URL}{pathname}",
-            headers=headers,
-            params=query,
-            json=json_body,
-            timeout=30,
-        )
+        req_kwargs: dict[str, Any] = {"headers": headers, "params": query, "json": json_body, "timeout": 30}
+        if session is not None:
+            response = session.request(method.upper(), f"{cls.TV_API_BASE_URL}{pathname}", **req_kwargs)
+        else:
+            response = cls.request_with_proxy(method.upper(), f"{cls.TV_API_BASE_URL}{pathname}", proxy_url=proxy_url, **req_kwargs)
         # D-34: UC TV OAuth (/oauth/code) 在未扫码时会返回 HTTP 400 + JSON {"errno": 11003, "error_info": "用户未确认授权"}，
         # 必须先解析 JSON 业务错误再兜底 raise_for_status()，避免把正常等待态误判成 HTTP 400 参数错误。
         payload: Any = None
@@ -302,22 +253,18 @@ class UCAdapter(BaseCloudDriveAdapter):
         value: str,
         is_refresh: bool,
         session: Any = None,
+        proxy_url: str | None = None,
     ) -> dict[str, Any]:
         pathname = "/token"
         _, _, req_id = cls._tv_req_sign("POST", pathname, device_id)
         body = cls._tv_base_query(device_id=device_id)
         body["req_id"] = req_id
-        if is_refresh:
-            body["refresh_token"] = value
+        body["refresh_token" if is_refresh else "code"] = value
+        req_headers = {"Content-Type": "application/json", "User-Agent": cls.TV_USER_AGENT}
+        if session is not None:
+            response = session.post(f"{cls.TV_CODE_API_BASE_URL}{pathname}", json=body, timeout=30, headers=req_headers)
         else:
-            body["code"] = value
-        post_fn = session.post if session is not None else requests.post
-        response = post_fn(
-            f"{cls.TV_CODE_API_BASE_URL}{pathname}",
-            json=body,
-            timeout=30,
-            headers={"Content-Type": "application/json", "User-Agent": cls.TV_USER_AGENT},
-        )
+            response = cls.request_with_proxy("POST", f"{cls.TV_CODE_API_BASE_URL}{pathname}", proxy_url=proxy_url, json=body, timeout=30, headers=req_headers)
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
@@ -354,9 +301,9 @@ class UCAdapter(BaseCloudDriveAdapter):
         return "; ".join(ordered)
 
     @classmethod
-    def _exchange_web_service_ticket(cls, service_ticket: str, initial_cookies: dict[str, str] | None = None) -> str:
+    def _exchange_web_service_ticket(cls, service_ticket: str, initial_cookies: dict[str, str] | None = None, *, proxy_url: str | None = None) -> str:
         """用 UC 网页扫码确认后的 service_ticket 换取完整网页 Cookie（含 __pus / __puus）。"""
-        session = requests.Session()
+        session = cls.create_proxy_session(proxy_url)
         if initial_cookies:
             for k, v in initial_cookies.items():
                 if k and v:
@@ -409,9 +356,10 @@ class UCAdapter(BaseCloudDriveAdapter):
         from urllib.parse import quote
         from app.utils.qrcode_svg import render_qrcode_data_uri
 
-        _ = (config, client_type)
+        if (tv_res := cls._maybe_start_tv_qrcode(config, client_type)) is not None: return tv_res
+        proxy_url = str((config or {}).get("proxy_url") or "").strip() or None
         request_id = str(int(time.time() * 1000))
-        session = requests.Session()
+        session = cls.create_proxy_session(proxy_url)
         try:
             resp = session.get(
                 f"{cls.WEB_QR_API_BASE}/getTokenForQrcodeLogin",
@@ -476,6 +424,7 @@ class UCAdapter(BaseCloudDriveAdapter):
                     "request_id": request_id,
                     "created_at": now_ts,
                     "cookies": session.cookies.get_dict(),
+                    "proxy_url": proxy_url or "",
                 },
             },
         }
@@ -484,9 +433,10 @@ class UCAdapter(BaseCloudDriveAdapter):
     def poll_qrcode_auth(cls, session_meta: dict[str, Any] | None = None) -> dict[str, Any]:
         """轮询 UC 网页扫码状态，确认后换取 service_ticket 并自动组装网页 Cookie。"""
         meta = dict(session_meta or {})
-        token = str(meta.get("token") or "").strip()
-        request_id = str(meta.get("request_id") or "").strip()
+        if (tv_res := cls._maybe_poll_tv_qrcode(meta)) is not None: return tv_res
+        token, request_id = str(meta.get("token") or "").strip(), str(meta.get("request_id") or "").strip()
         created_at = float(meta.get("created_at") or 0)
+        proxy_url = str(meta.get("proxy_url") or "").strip() or None
         if not token or not request_id:
             return {"success": False, "message": "UC 网页扫码会话参数缺失，请重新生成二维码"}
         if created_at and (time.time() - created_at) > max(60, int(cls.WEB_QR_TTL or 300)):
@@ -496,8 +446,10 @@ class UCAdapter(BaseCloudDriveAdapter):
             }
 
         try:
-            resp = requests.get(
+            resp = cls.request_with_proxy(
+                "GET",
                 f"{cls.WEB_QR_API_BASE}/getServiceTicketByQrcodeToken",
+                proxy_url=proxy_url,
                 params={
                     "client_id": cls.WEB_QR_CLIENT_ID,
                     "v": cls.WEB_QR_API_VERSION,
@@ -555,7 +507,7 @@ class UCAdapter(BaseCloudDriveAdapter):
 
         try:
             initial_cookies = meta.get("cookies") if isinstance(meta.get("cookies"), dict) else None
-            cookie_str = cls._exchange_web_service_ticket(service_ticket, initial_cookies=initial_cookies)
+            cookie_str = cls._exchange_web_service_ticket(service_ticket, initial_cookies=initial_cookies, proxy_url=proxy_url)
         except Exception as exc:
             logger.warning("[uc-web-qr] service_ticket 换取 Cookie 失败: %s", exc)
             return {
@@ -583,10 +535,12 @@ class UCAdapter(BaseCloudDriveAdapter):
     def start_tv_qrcode_auth(cls, config: dict[str, Any] | None = None) -> dict[str, Any]:
         runtime_config = cls.normalize_config(config)
         device_id = cls._ensure_tv_device_id(runtime_config)
+        proxy_url = str(runtime_config.get("proxy_url") or "").strip() or None
         payload = cls._tv_api_request(
             "GET",
             "/oauth/authorize",
             device_id=device_id,
+            proxy_url=proxy_url,
             params={
                 "auth_type": "code",
                 "client_id": cls.TV_CLIENT_ID,
@@ -619,20 +573,15 @@ class UCAdapter(BaseCloudDriveAdapter):
         meta = dict(session_meta or {})
         device_id = cls._normalize_device_id(meta.get("device_id"))
         query_token = str(meta.get("query_token") or "").strip()
+        proxy_url = str(meta.get("proxy_url") or "").strip() or None
         if not device_id:
             return {"success": False, "message": "缺少 TV 设备 ID"}
         if not query_token:
             return {"success": False, "message": "缺少 TV 查询令牌"}
         try:
             payload = cls._tv_api_request(
-                "GET",
-                "/oauth/code",
-                device_id=device_id,
-                params={
-                    "client_id": cls.TV_CLIENT_ID,
-                    "scope": "netdisk",
-                    "query_token": query_token,
-                },
+                "GET", "/oauth/code", device_id=device_id, proxy_url=proxy_url,
+                params={"client_id": cls.TV_CLIENT_ID, "scope": "netdisk", "query_token": query_token},
             )
         except Exception as exc:
             message = str(exc).strip() or "等待扫码确认"
@@ -671,7 +620,7 @@ class UCAdapter(BaseCloudDriveAdapter):
                     "query_token": query_token,
                 },
             }
-        token_data = cls._tv_exchange_token(device_id=device_id, value=code_value, is_refresh=False)
+        token_data = cls._tv_exchange_token(device_id=device_id, value=code_value, is_refresh=False, proxy_url=proxy_url)
         return {
             "success": True,
             "data": {
@@ -714,6 +663,7 @@ class UCAdapter(BaseCloudDriveAdapter):
                 timeout=timeout_val,
                 **kwargs,
             )
+            self._capture_rotating_cookies(response)
             return response
         except Exception as e:
             logger.error("[UC] 请求失败: %s", e)
@@ -750,45 +700,47 @@ class UCAdapter(BaseCloudDriveAdapter):
         except Exception as persist_exc:
             logger.debug("[uc-tv] 刷新 TV 令牌后落库跳过: %s", persist_exc)
 
-    def _refresh_tv_token_once(self) -> None:
+    def _refresh_tv_token_once(self, *, expected_old_access_token: str | None = None) -> None:
         """P1-4 (M-27): 接入跨进程刷新锁与 DB 持久化，防止多进程并发刷新 UC TV refresh_token 互顶作废。"""
+        _ = expected_old_access_token
         from app.extensions.runtime.adapter_credential_store import token_refresh_lock_context
 
-        if not self.refresh_token:
-            self.last_init_error = "缺少网页 Cookie 或有效 TV refresh_token，请重新扫码或填写 Cookie"
-            raise RuntimeError(self.last_init_error)
-        device_id = self.device_id or self._ensure_tv_device_id(self.config)
-        old_rt = str(self.refresh_token or "").strip()
-        with token_refresh_lock_context(self.DRIVE_TYPE, getattr(self, "account_name", None)) as latest_cfg:
-            if isinstance(latest_cfg, dict):
-                latest_rt = str(latest_cfg.get("refresh_token") or "").strip()
-                latest_at = str(latest_cfg.get("access_token") or "").strip()
-                if latest_rt and latest_rt != old_rt:
-                    self.refresh_token = latest_rt
-                    if latest_at:
-                        self.access_token = latest_at
-                    self.device_id = str(latest_cfg.get("device_id") or device_id)
-                    return
-                if latest_cfg.get("__lock_timeout__"):
-                    raise RuntimeError("UC TV 令牌刷新锁等待超时，请稍后重试")
-            try:
-                token_data = self._tv_exchange_token(
-                    device_id=device_id,
-                    value=self.refresh_token,
-                    is_refresh=True,
-                    session=getattr(self, "_session", None),
-                )
-            except Exception as exc:
-                self.last_init_error = f"UC TV 令牌已失效或换取失败，请重新扫码或粘贴网页 Cookie：{exc}"
-                raise RuntimeError(self.last_init_error) from exc
-            new_at = str((token_data or {}).get("access_token") or "").strip()
-            new_rt = str((token_data or {}).get("refresh_token") or "").strip()
-            if new_at:
-                self.access_token = new_at
-            if new_rt:
-                self.refresh_token = new_rt
-            self.device_id = device_id
-            self._persist_tv_runtime_config()
+        with self._tv_refresh_lock:
+            if not self.refresh_token:
+                self.last_init_error = "缺少网页 Cookie 或有效 TV refresh_token，请重新扫码或填写 Cookie"
+                raise RuntimeError(self.last_init_error)
+            device_id = self.device_id or self._ensure_tv_device_id(self.config)
+            old_rt = str(self.refresh_token or "").strip()
+            with token_refresh_lock_context(self.DRIVE_TYPE, getattr(self, "account_name", None)) as latest_cfg:
+                if isinstance(latest_cfg, dict):
+                    latest_rt = str(latest_cfg.get("refresh_token") or "").strip()
+                    latest_at = str(latest_cfg.get("access_token") or "").strip()
+                    if latest_rt and latest_rt != old_rt:
+                        self.refresh_token = latest_rt
+                        if latest_at:
+                            self.access_token = latest_at
+                        self.device_id = str(latest_cfg.get("device_id") or device_id)
+                        return
+                    if latest_cfg.get("__lock_timeout__"):
+                        raise RuntimeError("UC TV 令牌刷新锁等待超时，请稍后重试")
+                try:
+                    token_data = self._tv_exchange_token(
+                        device_id=device_id,
+                        value=self.refresh_token,
+                        is_refresh=True,
+                        session=getattr(self, "_session", None),
+                    )
+                except Exception as exc:
+                    self.last_init_error = f"UC TV 令牌已失效或换取失败，请重新扫码或粘贴网页 Cookie：{exc}"
+                    raise RuntimeError(self.last_init_error) from exc
+                new_at = str((token_data or {}).get("access_token") or "").strip()
+                new_rt = str((token_data or {}).get("refresh_token") or "").strip()
+                if new_at:
+                    self.access_token = new_at
+                if new_rt:
+                    self.refresh_token = new_rt
+                self.device_id = device_id
+                self._persist_tv_runtime_config()
 
     def init(self) -> Any:
         """初始化账户（支持浏览器 Cookie，或在仅存 TV refresh_token 时诚实标记 tv_only 且不伪装可播 Web 活跃态）。"""
@@ -1004,82 +956,53 @@ class UCAdapter(BaseCloudDriveAdapter):
         return result
 
     def ls_dir(self, pdir_fid: str, max_items: int = 0, **kwargs) -> Dict:
-        """列出目录内容"""
-        list_merge = []
-        seen_fids: set[str] = set()
-        max_pages = 500
-        page = 1
+        """列出目录内容（复用 API-4 页码分页器）。"""
+        page_size = self.get_effective_page_size(1000, max_size=1000)
+        base_url = self.get_effective_base_url(self.BASE_URL)
+        early_box: Dict[str, Any] = {"res": None}
 
-        while True:
-            url = f"{self.BASE_URL}/1/clouddrive/file/sort"
+        def _fetch(page: int, size: int) -> tuple[list[Any], Optional[int], Optional[bool]]:
             params = {
-                "pr": "UCBrowser",
-                "fr": "pc",
-                "pdir_fid": pdir_fid,
-                "_page": page,
-                "_size": "1000",
-                "_fetch_total": "1",
-                "_fetch_sub_dirs": "0",
-                "_sort": "file_type:asc,updated_at:desc",
-                "_fetch_full_path": kwargs.get("fetch_full_path", 0),
+                "pr": "UCBrowser", "fr": "pc", "pdir_fid": pdir_fid, "_page": page,
+                "_size": str(size), "_fetch_total": "1", "_fetch_sub_dirs": "0",
+                "_sort": "file_type:asc,updated_at:desc", "_fetch_full_path": kwargs.get("fetch_full_path", 0),
             }
-
+            response = self._send_request("GET", f"{base_url}/1/clouddrive/file/sort", params=params)
+            result = self._safe_json(response)
+            if result.get("code") != 0:
+                early_box["res"] = result
+                raise StopIteration()
+            data_obj = result.get("data")
+            if not isinstance(data_obj, dict) or "list" not in data_obj or not isinstance(data_obj.get("list"), list):
+                raise AdapterProtocolError(
+                    f"protocol_drift: UC 网盘第 {page} 页响应缺少 data.list 列表字段",
+                    reason="missing_data_list",
+                    code=1,
+                    protocol_drift=True,
+                )
+            raw_total = (result.get("metadata") or {}).get("_total")
             try:
-                response = self._send_request("GET", url, params=params)
-                result = self._safe_json(response)
-                
-                if result.get("code") != 0:
-                    return result
-                
-                data_obj = result.get("data")
-                if not isinstance(data_obj, dict) or "list" not in data_obj or not isinstance(data_obj.get("list"), list):
-                    return {
-                        "code": 1,
-                        "protocol_drift": True,
-                        "protocol_drift_reason": "missing_data_list",
-                        "message": f"protocol_drift: UC 网盘第 {page} 页响应缺少 data.list 列表字段",
-                        "data": {"list": []},
-                    }
-                file_list = data_obj["list"]
-                if not file_list:
-                    break
-                added_in_page = 0
-                for item in file_list:
-                    fid_key = str(item.get("fid") or "") if isinstance(item, dict) else ""
-                    if fid_key and fid_key in seen_fids:
-                        continue
-                    if fid_key:
-                        seen_fids.add(fid_key)
-                    list_merge.append(self._normalize_item_file_name(item))
-                    added_in_page += 1
-                    if max_items > 0 and len(list_merge) >= max_items:
-                        break
-                if max_items > 0 and len(list_merge) >= max_items:
-                    list_merge = list_merge[:max_items]
-                    break
-                if added_in_page == 0:
-                    break
+                total = int(raw_total) if raw_total is not None else 0
+            except (TypeError, ValueError):
+                total = 0
+            return data_obj["list"], total, None
 
-                raw_total = (result.get("metadata") or {}).get("_total")
-                try:
-                    total = int(raw_total) if raw_total is not None else 0
-                except (TypeError, ValueError):
-                    total = 0
-                if total > 0 and len(list_merge) >= total:
-                    break
-                if total <= 0 and len(file_list) < 1000:
-                    break
-                if page >= max_pages:
-                    return {
-                        "code": 1,
-                        "message": f"UC 网盘目录分页达到上限({max_pages}页)仍有余量，拒绝返回截断列表",
-                        "data": {"list": []},
-                    }
-                page += 1
-                    
-            except Exception as e:
-                logger.error(f"[UC] 列出目录失败: {e}")
-                return {"code": 1, "message": f"列出目录失败: {e}", "data": {"list": []}}
+        try:
+            list_merge = self._paginate_by_page(
+                _fetch,
+                convert_item=self._normalize_item_file_name,
+                page_size=page_size,
+                max_pages=500,
+                max_items=max_items,
+                drive_label="UC 网盘",
+            )
+        except StopIteration:
+            return early_box["res"]
+        except AdapterProtocolError as exc:
+            return exc.to_error_response()
+        except Exception as e:
+            logger.error("[UC] 列出目录失败: %s", e)
+            return {"code": 1, "message": f"列出目录失败: {e}", "data": {"list": []}}
 
         return {
             "code": 0,
@@ -1329,16 +1252,46 @@ class UCAdapter(BaseCloudDriveAdapter):
         response = self._send_request("POST", url, json=payload, params=params)
         return self._safe_json(response)
 
-    def get_download_info_by_fid(self, file_id: str, user_agent: str = "") -> Dict[str, Any]:
-        """v2.31.0 / v2.61.3: 获取 UC 网盘下载直链与会话头（强校验 Web Cookie 且强制与签链 UA 一致）。"""
+    def get_download_info_by_fid(
+        self,
+        file_id: str,
+        user_agent: str = "",
+        *,
+        download_api: str = "",
+        quality: str = "",
+        allow_raw_fallback: bool = True,
+        m3u8_policy: str = "auto",
+        requested_ext: str = "",
+    ) -> Dict[str, Any]:
+        """v3.0.0: 解锁 UC TV OpenAPI 真 302 与多码率流，并保留 Web Cookie 单跳流式代理回退。"""
         _ = user_agent
         fid = str(file_id or "").strip()
         if not fid:
             raise RuntimeError("file_id 不能为空")
+        norm_q = self._normalize_quark_quality(quality)
+        fallback_from_streaming = False
+        if norm_q and self._can_use_tv_download():
+            try:
+                return self.tv_get_streaming_info(fid, quality=norm_q, m3u8_policy=normalize_m3u8_policy(m3u8_policy), requested_ext=requested_ext)
+            except Exception as stream_exc:
+                if not allow_raw_fallback and not isinstance(stream_exc, AlibabaPlfInvalidError):
+                    raise RuntimeError(f"UC 转码流不可用（q={norm_q} fid={fid}）: {stream_exc}") from stream_exc
+                fallback_from_streaming = True
+        api_pref = str(download_api or self.config.get("uc_download_api") or "auto").strip().lower()
+        if api_pref not in {"auto", "tv", "web"}:
+            api_pref = "auto"
+        if api_pref == "tv" or (api_pref == "auto" and self._can_use_tv_download()):
+            try:
+                res_tv = self.tv_get_download_info(fid)
+                if fallback_from_streaming and not res_tv.get("quality"):
+                    res_tv["quality"] = "fallback-raw"
+                return res_tv
+            except Exception as tv_exc:
+                if (api_pref == "tv" and not isinstance(tv_exc, AlibabaPlfInvalidError)) or not str(self.cookie or "").strip():
+                    raise
+                logger.warning("[uc] TV API 取直链失败，自动回退网页 PC API fid=%s err=%s", fid, tv_exc)
         if not str(self.cookie or "").strip():
-            if self._has_tv_credentials():
-                raise RuntimeError("UC 网盘播放需配置 Web Cookie（当前账号仅含 TV 令牌）")
-            raise RuntimeError("UC 网盘播放需配置 Web Cookie（缺少有效登录 Cookie）")
+            raise RuntimeError("UC 网盘播放需配置 TV 令牌或 Web Cookie（缺少有效登录凭据）")
         url = f"{self.BASE_URL}/1/clouddrive/file/download"
         resp = self._send_request("POST", url, json={"fids": [fid]}, params={"pr": "UCBrowser", "fr": "pc"})
         data = self._safe_json(resp)
@@ -1358,23 +1311,19 @@ class UCAdapter(BaseCloudDriveAdapter):
                     k, v = chunk.split("=", 1)
                     if k.strip():
                         jar[k.strip()] = v.strip()
-        # v2.61.3 (PB-02): UC 签链强绑定 _send_request 所用 self.USER_AGENT，禁止被播放器 UA 覆写
-        ua = self.USER_AGENT
         return {
             "fid": fid,
             "url": dl_url,
             "file_name": self._unescape_file_name((entry or {}).get("file_name") or ""),
             "size": int((entry or {}).get("size") or 0),
-            "headers": {
-                "Cookie": "; ".join(f"{k}={v}" for k, v in jar.items()),
-                "Referer": "https://drive.uc.cn/",
-                "Origin": "https://drive.uc.cn",
-                "User-Agent": ua,
-            },
+            "mode": "proxy",
+            "api_source": "web",
+            "quality": "fallback-raw" if fallback_from_streaming else "",
+            "headers": {"Cookie": "; ".join(f"{k}={v}" for k, v in jar.items()), "Referer": "https://drive.uc.cn/", "Origin": "https://drive.uc.cn", "User-Agent": self.USER_AGENT},
         }
 
-    def resolve_download_by_path(self, file_path: str, user_agent: str = "") -> Dict[str, Any]:
-        """v2.31.0: 按路径定位 UC 文件并返回下载直链与会话头。"""
+    def resolve_download_by_path(self, file_path: str, user_agent: str = "", *, download_api: str = "", quality: str = "", allow_raw_fallback: bool = True, m3u8_policy: str = "auto") -> Dict[str, Any]:
+        """v2.31.0 / v3.0.0: 按路径定位 UC 文件并返回下载直链与会话头。"""
         normalized = re.sub(r"/{2,}", "/", f"/{str(file_path or '').strip()}").rstrip("/")
         if normalized in ("", "/"):
             raise RuntimeError("目标路径为根目录，非可播放文件")
@@ -1401,7 +1350,8 @@ class UCAdapter(BaseCloudDriveAdapter):
                 target_item = matched
         if not target_item:
             raise RuntimeError(f"路径不存在：{normalized}")
-        return self.get_download_info_by_fid(str(target_item.get("fid") or ""), user_agent=user_agent)
+        _, req_ext = os.path.splitext(normalized)
+        return self.get_download_info_by_fid(str(target_item.get("fid") or ""), user_agent=user_agent, download_api=download_api, quality=quality, allow_raw_fallback=allow_raw_fallback, m3u8_policy=m3u8_policy, requested_ext=req_ext)
 
     def move_file(self, filelist: List[str], to_pdir_fid: str) -> Dict:
         """移动文件到指定目录"""

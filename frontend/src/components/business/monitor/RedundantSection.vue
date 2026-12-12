@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Archive, FolderOpen, Loader2, RefreshCw, RotateCcw, Save, Trash2, X } from 'lucide-vue-next'
+import { Archive, ChevronLeft, ChevronRight, FolderOpen, Ghost, Loader2, RefreshCw, RotateCcw, Save, Trash2, X } from 'lucide-vue-next'
 import {
   fetchRedundantItems,
   fetchRedundantSettings,
@@ -11,6 +11,7 @@ import {
   type RedundantAccountItem,
   type RedundantAccountSettingsResult,
   type RedundantItem,
+  type RedundantPurgeResult,
   type RedundantStatsResult,
 } from '@/api/opsCenter'
 import Cloud115DirPickerDialog from '@/components/business/drive/Cloud115DirPickerDialog.vue'
@@ -40,9 +41,97 @@ const stats = ref<RedundantStatsResult | null>(null)
 const items = ref<RedundantItem[]>([])
 const total = ref(0)
 const page = ref(1)
+const pageSize = 20
 const keepDays = ref(30)
 const actionId = ref<number | null>(null)
 const purging = ref(false)
+const selectedIds = ref<number[]>([])
+const purgePreview = ref<RedundantPurgeResult | null>(null)
+const permanentConfirm = reactive({
+  open: false,
+  checked: false,
+  itemIds: undefined as number[] | undefined,
+  accounts: [] as string[],
+  desc: '',
+})
+const PERMANENT_DELETE_DRIVES = new Set(['xunlei', 'guangya'])
+const permanentDriveAccountSet = computed(() => {
+  const s = new Set<string>()
+  for (const acc of accountItems.value) {
+    if (PERMANENT_DELETE_DRIVES.has(String(acc.drive_type || '').toLowerCase()) && acc.account_name) {
+      s.add(acc.account_name)
+    }
+  }
+  return s
+})
+
+function detectPermanentAccounts(targetIds?: number[]): string[] {
+  const found = new Set<string>()
+  if (targetIds?.length) {
+    const idSet = new Set(targetIds)
+    for (const row of items.value) {
+      if (idSet.has(row.id) && row.account_name && permanentDriveAccountSet.value.has(row.account_name)) {
+        found.add(row.account_name)
+      }
+    }
+    return Array.from(found)
+  }
+  if (purgePreview.value?.permanent_drive_accounts?.length) {
+    return [...purgePreview.value.permanent_drive_accounts]
+  }
+  for (const row of activePageItems.value) {
+    if (row.account_name && permanentDriveAccountSet.value.has(row.account_name)) {
+      found.add(row.account_name)
+    }
+  }
+  return Array.from(found)
+}
+
+function openPermanentConfirm(opts: { itemIds?: number[]; accounts: string[]; desc: string }) {
+  permanentConfirm.itemIds = opts.itemIds
+  permanentConfirm.accounts = opts.accounts
+  permanentConfirm.desc = opts.desc
+  permanentConfirm.checked = false
+  permanentConfirm.open = true
+}
+
+function closePermanentConfirm() {
+  permanentConfirm.open = false
+  permanentConfirm.checked = false
+}
+
+async function submitPermanentConfirm() {
+  if (!permanentConfirm.checked || purging.value) return
+  const targetIds = permanentConfirm.itemIds
+  closePermanentConfirm()
+  await handlePurge(false, { itemIds: targetIds, allowPermanentDelete: true })
+}
+
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
+const activePageItems = computed(() => items.value.filter((it) => !it.restored && !it.purged))
+const selectedSet = computed(() => new Set(selectedIds.value))
+const allActiveSelected = computed(
+  () => activePageItems.value.length > 0 && activePageItems.value.every((it) => selectedSet.value.has(it.id)),
+)
+
+function toggleSelectRow(id: number) {
+  const next = new Set(selectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedIds.value = Array.from(next)
+}
+
+function toggleSelectAllActive() {
+  selectedIds.value = allActiveSelected.value ? [] : activePageItems.value.map((it) => it.id)
+}
+
+function goPage(nextPage: number) {
+  const safe = Math.max(1, Math.min(totalPages.value, nextPage))
+  if (safe === page.value) return
+  page.value = safe
+  selectedIds.value = []
+  void loadData()
+}
 
 // v2.60.0: 按云盘账号自定义整理冗余区目录配置
 const settingsSnapshot = ref<RedundantAccountSettingsResult | null>(null)
@@ -148,6 +237,7 @@ async function loadData() {
     stats.value = st
     items.value = list.items
     total.value = list.total
+    selectedIds.value = []
     syncSettingsState(cfg)
   } catch (err) {
     toast.error(extractErrorMessage(err, '加载冗余区台账失败'))
@@ -169,21 +259,65 @@ async function handleRestore(item: RedundantItem) {
   }
 }
 
-async function handlePurge(dryRun: boolean) {
-  if (!dryRun) {
+async function handlePurge(
+  dryRun: boolean,
+  opts?: { itemIds?: number[]; cleanupGhosts?: boolean; allowPermanentDelete?: boolean },
+) {
+  const targetIds = opts?.itemIds
+  const cleanupGhosts = Boolean(opts?.cleanupGhosts)
+  const allowPermanent = Boolean(opts?.allowPermanentDelete)
+  const desc = cleanupGhosts
+    ? '仅对经网盘实时目录列举确认已彻底不存在的失联冗余记录执行销账（遇限流/网络异常自动跳过不销账），不会删除任何仍存文件。'
+    : targetIds?.length
+      ? `将清理已勾选的 ${targetIds.length} 条冗余记录对应的云盘/本地旧版本文件，请确认不再需要还原。`
+      : `将清理冗余区中超过 ${Number(keepDays.value) || 0} 天的旧版本媒体文件。建议先点击「预览可清理」核对清单。`
+  if (!dryRun && !allowPermanent) {
+    const permAccs = cleanupGhosts ? [] : detectPermanentAccounts(targetIds)
+    if (permAccs.length > 0) {
+      openPermanentConfirm({ itemIds: targetIds, accounts: permAccs, desc })
+      return
+    }
     const ok = await confirmDialog({
-      title: '确认彻底清理冗余区文件',
-      description: `将永久清理冗余区中超过 ${Number(keepDays.value) || 0} 天的旧版本媒体文件，操作不可撤销。建议先点击「预览可清理」核对清单。`,
-      confirmText: '确认彻底清理',
-      variant: 'destructive',
+      title: cleanupGhosts ? '确认清理失联幽灵台账' : '确认清理冗余区文件',
+      description: desc,
+      confirmText: cleanupGhosts ? '确认核验并销账' : '确认清理',
+      variant: cleanupGhosts ? 'default' : 'destructive',
     })
     if (!ok) return
   }
   purging.value = true
   try {
-    const res = await purgeRedundantItems({ keep_days: Number(keepDays.value) || 0, dry_run: dryRun })
-    toast.success(res.message)
-    if (!dryRun) await loadData()
+    const res = await purgeRedundantItems({
+      keep_days: Number(keepDays.value) || 0,
+      dry_run: dryRun,
+      item_ids: targetIds ?? null,
+      allow_permanent_delete: allowPermanent,
+      cleanup_missing_ghosts: cleanupGhosts,
+    })
+    if (dryRun) {
+      purgePreview.value = res
+      toast.info(res.message)
+    } else {
+      const needPermRetry =
+        !allowPermanent &&
+        !cleanupGhosts &&
+        !res.ok &&
+        (Boolean(res.requires_permanent_confirm) ||
+          (res.errors || []).some((e) => /无回收站|不可恢复|allow_permanent_delete|DRIVE_TRASH_UNSUPPORTED/i.test(e)))
+      if (needPermRetry) {
+        openPermanentConfirm({
+          itemIds: targetIds,
+          accounts: res.permanent_drive_accounts?.length ? res.permanent_drive_accounts : ['无回收站网盘'],
+          desc,
+        })
+        return
+      }
+      purgePreview.value = null
+      if (res.ok) toast.success(res.message)
+      else toast.info(res.message, { description: res.errors?.[0] })
+      await loadData()
+      emit('settings-updated')
+    }
   } catch (err) {
     toast.error(extractErrorMessage(err, '清理冗余区失败'))
   } finally {
@@ -303,9 +437,9 @@ onMounted(() => void loadData())
 
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5">
-        <div class="text-xs text-[hsl(var(--muted-foreground))]">默认冗余根目录</div>
-        <div class="mt-1 truncate font-mono text-sm font-semibold text-[hsl(var(--foreground))]">
-          {{ stats?.root || '/冗余' }}
+        <div class="text-xs text-[hsl(var(--muted-foreground))]">生效冗余根目录</div>
+        <div class="mt-1 truncate font-mono text-sm font-semibold text-[hsl(var(--foreground))]" :title="(stats?.roots || ['/冗余']).join(', ')">
+          {{ (stats?.roots?.length || 0) > 1 ? `${stats?.roots?.length} 个隔离根目录` : (stats?.root || '/冗余') }}
         </div>
       </div>
       <div class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5">
@@ -322,22 +456,74 @@ onMounted(() => void loadData())
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5">
-      <div class="flex flex-wrap items-center gap-2 text-xs">
-        <span class="text-[hsl(var(--muted-foreground))]">按保留天数清理（天）：</span>
-        <Input v-model.number="keepDays" type="number" min="0" max="3650" class="h-8 w-24" />
-        <Button size="sm" variant="outline" :disabled="!canWrite || purging" @click="handlePurge(true)">
-          预览可清理
-        </Button>
-        <Button size="sm" variant="destructive" :disabled="!canWrite || purging" @click="handlePurge(false)">
-          <Trash2 class="mr-1 h-3.5 w-3.5" />
-          彻底清理
+    <div class="space-y-2.5 rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] p-3.5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="text-[hsl(var(--muted-foreground))]">按保留天数清理（天）：</span>
+          <Input v-model.number="keepDays" type="number" min="0" max="3650" class="h-8 w-24" />
+          <Button size="sm" variant="outline" :disabled="!canWrite || purging" @click="handlePurge(true)">
+            预览可清理
+          </Button>
+          <Button size="sm" variant="destructive" :disabled="!canWrite || purging" @click="handlePurge(false)">
+            <Trash2 class="mr-1 h-3.5 w-3.5" />
+            按天数清理
+          </Button>
+          <Button
+            v-if="selectedIds.length > 0"
+            size="sm"
+            variant="destructive"
+            :disabled="!canWrite || purging"
+            @click="handlePurge(false, { itemIds: selectedIds })"
+          >
+            <Trash2 class="mr-1 h-3.5 w-3.5" />
+            清理已选（{{ selectedIds.length }}）
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            :disabled="!canWrite || purging"
+            @click="handlePurge(false, { itemIds: selectedIds.length ? selectedIds : undefined, cleanupGhosts: true })"
+          >
+            <Ghost class="mr-1 h-3.5 w-3.5" />
+            清理失联幽灵台账
+          </Button>
+        </div>
+        <Button size="sm" variant="outline" :disabled="loading" @click="loadData">
+          <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+          刷新
         </Button>
       </div>
-      <Button size="sm" variant="outline" :disabled="loading" @click="loadData">
-        <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
-        刷新
-      </Button>
+
+      <div
+        v-if="purgePreview"
+        class="rounded-lg border border-amber-500/30 bg-amber-500/8 p-3 text-xs space-y-2"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-semibold text-amber-800 dark:text-amber-300">
+            清理预览：命中 {{ purgePreview.candidates_count }} 个文件 · 预计释放 {{ formatBytes(purgePreview.total_bytes || 0) }}
+          </span>
+          <button
+            type="button"
+            class="rounded p-0.5 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] cursor-pointer"
+            @click="purgePreview = null"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <div
+          v-if="purgePreview.requires_permanent_confirm"
+          class="rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          高危提示：包含无回收站网盘（{{ (purgePreview.permanent_drive_accounts || []).join('、') || '迅雷/光鸭' }}），执行清理时需勾选二次彻底删除确认。
+        </div>
+        <div v-if="purgePreview.candidates?.length" class="max-h-36 overflow-y-auto space-y-1 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+          <div v-for="c in purgePreview.candidates" :key="c.id" class="flex items-center justify-between gap-2">
+            <span class="truncate">#{{ c.id }} {{ c.account_name ? `[${c.account_name}] ` : '' }}{{ c.dst_path }}</span>
+            <span class="shrink-0">{{ formatBytes(c.size) }}</span>
+          </div>
+        </div>
+        <div v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">当前保留天数条件下暂无可清理条目</div>
+      </div>
     </div>
 
     <div class="overflow-hidden rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))]">
@@ -346,10 +532,20 @@ onMounted(() => void loadData())
         暂无冗余区移动记录（在整理任务中选择「冲突策略 = 移入冗余区」后自动记录）
       </div>
       <div v-else class="overflow-x-auto">
-        <table class="mp-table min-w-[640px] w-full text-left text-xs">
+        <table class="mp-table min-w-[740px] w-full text-left text-xs">
           <thead class="bg-[hsl(var(--muted)/0.55)] text-[hsl(var(--muted-foreground))]">
             <tr>
+              <th class="w-8 px-3 py-2.5">
+                <input
+                  type="checkbox"
+                  class="h-3.5 w-3.5 rounded accent-[hsl(var(--primary))] cursor-pointer"
+                  :checked="allActiveSelected"
+                  :disabled="!activePageItems.length"
+                  @change="toggleSelectAllActive"
+                />
+              </th>
               <th class="px-3 py-2.5">时间</th>
+              <th class="px-3 py-2.5">所属账号</th>
               <th class="px-3 py-2.5">原文件 / 源路径</th>
               <th class="px-3 py-2.5">冗余目标路径</th>
               <th class="px-3 py-2.5">体积</th>
@@ -359,12 +555,22 @@ onMounted(() => void loadData())
           </thead>
           <tbody class="divide-y divide-[hsl(var(--border)/0.6)]">
             <tr v-for="row in items" :key="row.id" class="hover:bg-[hsl(var(--accent)/0.35)]">
+              <td class="px-3 py-2.5">
+                <input
+                  v-if="!row.restored && !row.purged"
+                  type="checkbox"
+                  class="h-3.5 w-3.5 rounded accent-[hsl(var(--primary))] cursor-pointer"
+                  :checked="selectedSet.has(row.id)"
+                  @change="toggleSelectRow(row.id)"
+                />
+              </td>
               <td class="whitespace-nowrap px-3 py-2.5 text-[hsl(var(--muted-foreground))]">{{ formatTime(row.created_at) }}</td>
-              <td class="max-w-[260px] px-3 py-2.5">
+              <td class="whitespace-nowrap px-3 py-2.5 font-medium text-[hsl(var(--foreground))]">{{ row.account_name || '本地目录' }}</td>
+              <td class="max-w-[240px] px-3 py-2.5">
                 <div class="truncate font-medium text-[hsl(var(--foreground))]">{{ row.origin_name }}</div>
                 <div class="truncate font-mono text-[11px] text-[hsl(var(--muted-foreground))]">{{ row.src_path }}</div>
               </td>
-              <td class="max-w-[280px] px-3 py-2.5 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
+              <td class="max-w-[260px] px-3 py-2.5 font-mono text-[11px] text-[hsl(var(--muted-foreground))]">
                 <div class="truncate">{{ row.dst_path }}</div>
               </td>
               <td class="whitespace-nowrap px-3 py-2.5">{{ formatBytes(row.size) }}</td>
@@ -373,22 +579,47 @@ onMounted(() => void loadData())
                 <span v-else-if="row.purged" class="rounded-full bg-slate-500/15 px-2 py-0.5 text-[11px] text-slate-400">已清理</span>
                 <span v-else class="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-500">在冗余区</span>
               </td>
-              <td class="whitespace-nowrap px-3 py-2.5 text-right">
+              <td class="whitespace-nowrap px-3 py-2.5 text-right space-x-1">
                 <Button
                   v-if="!row.restored && !row.purged"
                   size="sm"
                   variant="outline"
-                  :disabled="!canWrite || actionId === row.id"
+                  class="h-7 px-2 text-[11px]"
+                  :disabled="!canWrite || actionId === row.id || purging"
                   @click="handleRestore(row)"
                 >
-                  <Loader2 v-if="actionId === row.id" class="mr-1 h-3.5 w-3.5 animate-spin" />
-                  <RotateCcw v-else class="mr-1 h-3.5 w-3.5" />
+                  <Loader2 v-if="actionId === row.id" class="mr-1 h-3 w-3 animate-spin" />
+                  <RotateCcw v-else class="mr-1 h-3 w-3" />
                   还原
+                </Button>
+                <Button
+                  v-if="!row.restored && !row.purged"
+                  size="sm"
+                  variant="ghost"
+                  class="h-7 px-2 text-[11px] text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
+                  :disabled="!canWrite || actionId === row.id || purging"
+                  @click="handlePurge(false, { itemIds: [row.id] })"
+                >
+                  <Trash2 class="h-3 w-3" />
                 </Button>
               </td>
             </tr>
           </tbody>
         </table>
+      </div>
+      <div
+        v-if="total > pageSize"
+        class="flex items-center justify-between border-t border-[hsl(var(--border)/0.6)] px-3.5 py-2 text-xs text-[hsl(var(--muted-foreground))]"
+      >
+        <span>共 {{ total }} 条 · 第 {{ page }} / {{ totalPages }} 页</span>
+        <div class="flex items-center gap-1.5">
+          <Button size="sm" variant="outline" class="h-7 px-2" :disabled="loading || page <= 1" @click="goPage(page - 1)">
+            <ChevronLeft class="h-3.5 w-3.5" />
+          </Button>
+          <Button size="sm" variant="outline" class="h-7 px-2" :disabled="loading || page >= totalPages" @click="goPage(page + 1)">
+            <ChevronRight class="h-3.5 w-3.5" />
+          </Button>
+        </div>
       </div>
     </div>
 
@@ -400,5 +631,46 @@ onMounted(() => void loadData())
       title="选择该账号的整理冗余区目录"
       @select="handleDirSelected"
     />
+
+    <Teleport to="body">
+      <div
+        v-if="permanentConfirm.open"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+        @click.self="closePermanentConfirm"
+      >
+        <div class="modal-surface w-full max-w-md rounded-[24px] sm:rounded-[28px] border border-[hsl(var(--border))] p-5 shadow-2xl space-y-4">
+          <div class="space-y-1">
+            <h3 class="text-base font-semibold text-rose-600 dark:text-rose-400">高危彻底删除二次确认</h3>
+            <p class="text-xs leading-relaxed text-[hsl(var(--muted-foreground))]">{{ permanentConfirm.desc }}</p>
+          </div>
+          <div class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300 space-y-1">
+            <div class="font-semibold">涉及无回收站网盘账号：{{ permanentConfirm.accounts.join('、') }}</div>
+            <div>迅雷/光鸭等开放接口不支持移入云端回收站，清理后文件将直接彻底删除且无法恢复。</div>
+          </div>
+          <label class="flex items-start gap-2 rounded-lg border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] px-3 py-2.5 text-xs cursor-pointer select-none">
+            <input
+              v-model="permanentConfirm.checked"
+              type="checkbox"
+              class="mt-0.5 h-4 w-4 rounded accent-rose-600 cursor-pointer"
+            />
+            <span class="leading-relaxed text-[hsl(var(--foreground))]">
+              我已确认以上无回收站网盘冗余文件不再需要，知晓清理后将<strong>彻底删除且不可恢复</strong>
+            </span>
+          </label>
+          <div class="flex items-center justify-end gap-2 pt-1">
+            <Button size="sm" variant="outline" :disabled="purging" @click="closePermanentConfirm">取消</Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              :disabled="!permanentConfirm.checked || purging"
+              @click="submitPermanentConfirm"
+            >
+              <Loader2 v-if="purging" class="mr-1 h-3.5 w-3.5 animate-spin" />
+              确认彻底清理
+            </Button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>

@@ -6,8 +6,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Literal, Mapping
+from urllib.parse import urljoin
 import requests
 import logging
+
+from app.core.net_safety import is_same_origin, validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +165,12 @@ class OpenListClient:
         allow_retry: bool = True,
         ensure_success: bool = False,
     ) -> Any:
-        url = self._url(endpoint)
+        url = validate_outbound_url(
+            self._url(endpoint),
+            allow_private_networks=True,
+            allow_loopback=True,
+            resolve_dns=True,
+        )
         last_exc: Exception | None = None
         retries = self.max_retries if allow_retry else 0
         timeout = float(timeout_seconds) if timeout_seconds is not None else self.timeout_seconds
@@ -181,16 +189,39 @@ class OpenListClient:
                         _summarize(params),
                         _summarize(json),
                     )
-                resp = self.session.request(
-                    method=str(method or "GET").upper(),
-                    url=url,
-                    params=dict(params) if params else None,
-                    json=json,
-                    data=data,
-                    headers=self._headers(headers),
-                    timeout=timeout,
-                    verify=self.verify,
-                )
+                cur_url = url
+                cur_headers = dict(self._headers(headers))
+                resp = None
+                for _hop in range(6):
+                    resp = self.session.request(
+                        method=str(method or "GET").upper(),
+                        url=cur_url,
+                        params=dict(params) if (params and _hop == 0) else None,
+                        json=json if _hop == 0 else None,
+                        data=data if _hop == 0 else None,
+                        headers=cur_headers,
+                        timeout=timeout,
+                        verify=self.verify,
+                        allow_redirects=False,
+                    )
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = str(resp.headers.get("Location") or "").strip()
+                        if not loc:
+                            break
+                        next_url = validate_outbound_url(
+                            urljoin(cur_url, loc),
+                            allow_private_networks=True,
+                            allow_loopback=True,
+                            resolve_dns=True,
+                        )
+                        if not is_same_origin(cur_url, next_url):
+                            cur_headers.pop("Authorization", None)
+                            cur_headers.pop("authorization", None)
+                            cur_headers.pop("Cookie", None)
+                        cur_url = next_url
+                        continue
+                    break
+                assert resp is not None
                 cost_ms = (time.monotonic() - t0) * 1000.0
                 if resp.status_code in (429, 500, 502, 503, 504):
                     raise requests.exceptions.HTTPError(f"status={resp.status_code}", response=resp)
@@ -220,6 +251,8 @@ class OpenListClient:
                         _summarize(resp.content),
                     )
                 return resp.content
+            except ValueError:
+                raise
             except Exception as e:
                 last_exc = e
                 if logger.isEnabledFor(logging.DEBUG):

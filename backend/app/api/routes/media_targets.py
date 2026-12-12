@@ -16,10 +16,15 @@ import json
 import logging
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.deps import CurrentUser, get_current_user, require_permissions
+from app.core.deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_scoped,
+    require_permissions,
+    require_permissions_scoped,
+)
 from app.core.errors import bad_request, not_found
 from app.core.net_safety import (
     get_client_ip,
@@ -37,6 +42,8 @@ from app.schemas.media_post import (
     MASKED_TOKEN,
     MediaRefreshLogOut,
     MediaTargetCreateIn,
+    MediaTargetDraftProbeIn,
+    MediaTargetDraftProbeOut,
     MediaTargetOut,
     MediaTargetRefreshIn,
     MediaTargetRefreshOut,
@@ -47,6 +54,7 @@ from app.schemas.media_post import (
     mask_token,
 )
 from app.services import audit
+from app.services.media_targets import list_external_media_targets, probe_draft_media_target
 from app.services.media_post import refresh as refresh_service
 
 logger = logging.getLogger(__name__)
@@ -142,7 +150,7 @@ def _clean_optional(value: str | None) -> str | None:
 @router.get("", response_model=list[MediaTargetOut], dependencies=[Depends(require_permissions(TASK_READ))])
 def list_targets(db: Session = Depends(get_db), current: CurrentUser = Depends(get_current_user)):
     """列出全部外部媒体库目标（token 已脱敏）。"""
-    rows = db.execute(select(ExternalMediaTarget).order_by(ExternalMediaTarget.id.asc())).scalars().all()
+    rows = list_external_media_targets(db)
     return [_to_out(row) for row in rows]
 
 
@@ -319,6 +327,37 @@ def delete_target(
 
 
 # ---------------------------------------------------------------- 测试连接 / 刷新
+
+
+@router.post(
+    "/probe-draft",
+    response_model=MediaTargetDraftProbeOut,
+    dependencies=[Depends(require_permissions_scoped(TASK_WRITE))],
+)
+def post_probe_draft_target(
+    payload: MediaTargetDraftProbeIn,
+    _current: CurrentUser = Depends(get_current_user_scoped),
+) -> MediaTargetDraftProbeOut:
+    """草稿态测试连接并拉取远端媒体库（无长锁、严守 SSRF 校验、零落库、零覆写存量凭据）。"""
+    outcome = probe_draft_media_target(
+        kind=payload.kind,
+        url=payload.url,
+        token=payload.token,
+        username=payload.username,
+        password=payload.password,
+        secret=payload.secret,
+        api_key=payload.api_key,
+        path_prefix=payload.path_prefix,
+        extra_config=payload.extra_config,
+        target_id=payload.target_id,
+    )
+    return MediaTargetDraftProbeOut(
+        ok=bool(outcome.get("ok")),
+        kind=str(outcome.get("kind") or payload.kind),
+        message=outcome.get("message"),
+        libraries=[RemoteLibraryItemOut(**row) for row in (outcome.get("libraries") or [])],
+        detail=outcome.get("detail"),
+    )
 
 
 @router.post(

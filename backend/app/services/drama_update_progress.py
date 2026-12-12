@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.path_utils import escape_like as _escape_like_pattern
+
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.task_savepath_snapshot import TaskSavepathSnapshot
@@ -161,10 +163,6 @@ def load_library_video_cache_rows(db: Session) -> tuple[list[tuple[int, str, str
     return video_rows, acc_id_by_name
 
 
-def _escape_like_pattern(raw: str) -> str:
-    return str(raw or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
 def _extract_task_sql_search_anchors(
     task: Any,
     tmdb_payload: dict[str, Any] | None,
@@ -302,6 +300,66 @@ def load_library_video_cache_rows_for_tasks(
             if ext in library_episode_dedup._VIDEO_EXTS:
                 video_rows.append((int(aid), full_p, fname))
     return video_rows, acc_id_by_name
+
+
+def resolve_tasks_library_progress_batch(
+    db: Session,
+    tasks: list[Any],
+    tmdb_payload_map: dict[Any, Any] | None = None,
+    extra_by_task_id: dict[int, dict[str, Any]] | None = None,
+) -> dict[int, dict[str, Any]]:
+    """v2.66.0: 优先单条 `IN (...)` 查物化索引 `drama_episode_progress_index`，仅对未物化冷任务回退 lsdir_cache。"""
+    from app.services.drama_progress_index import (
+        compute_progress_summary_from_index_rows,
+        query_drama_episode_progress_batch,
+    )
+
+    if not tasks:
+        return {}
+    task_ids = [int(getattr(t, "id", 0) or 0) for t in tasks if int(getattr(t, "id", 0) or 0) > 0]
+    indexed_map = query_drama_episode_progress_batch(db, task_ids)
+
+    out: dict[int, dict[str, Any]] = {}
+    cold_tasks: list[Any] = []
+    for it in tasks:
+        tid = int(getattr(it, "id", 0) or 0)
+        mt = str(getattr(it, "tmdb_media_type", "") or "").strip().lower()
+        tmdb_id = getattr(it, "tmdb_id", None)
+        tmdb_payload = None
+        if isinstance(tmdb_payload_map, dict) and tmdb_id is not None:
+            tmdb_payload = tmdb_payload_map.get((mt or "tv", int(tmdb_id))) or tmdb_payload_map.get(("tv", int(tmdb_id)))
+        extra = (extra_by_task_id or {}).get(tid) or {}
+        idx_rows = indexed_map.get(tid)
+        if idx_rows:
+            out[tid] = compute_progress_summary_from_index_rows(
+                task=it,
+                tmdb_payload=tmdb_payload if isinstance(tmdb_payload, dict) else None,
+                extra=extra,
+                rows=idx_rows,
+            )
+        else:
+            cold_tasks.append(it)
+
+    if cold_tasks:
+        video_rows, acc_id_by_name = load_library_video_cache_rows_for_tasks(db, cold_tasks, tmdb_payload_map)
+        norm_fp_cache: dict[str, str] = {}
+        for it in cold_tasks:
+            tid = int(getattr(it, "id", 0) or 0)
+            mt = str(getattr(it, "tmdb_media_type", "") or "").strip().lower()
+            tmdb_id = getattr(it, "tmdb_id", None)
+            tmdb_payload = None
+            if isinstance(tmdb_payload_map, dict) and tmdb_id is not None:
+                tmdb_payload = tmdb_payload_map.get((mt or "tv", int(tmdb_id))) or tmdb_payload_map.get(("tv", int(tmdb_id)))
+            extra = (extra_by_task_id or {}).get(tid) or {}
+            out[tid] = compute_task_library_progress(
+                task=it,
+                tmdb_payload=tmdb_payload if isinstance(tmdb_payload, dict) else None,
+                extra=extra,
+                video_rows=video_rows,
+                acc_id_by_name=acc_id_by_name,
+                norm_fp_cache=norm_fp_cache,
+            )
+    return out
 
 
 def compute_task_library_progress(
@@ -585,6 +643,7 @@ def evaluate_drama_task_completed(
     task: Any,
     *,
     execution: Any = None,
+    prefetched_lib_prog: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """严格判定追剧任务是否已达到「订阅完成」状态，宁保守不误删连载中或未集齐的任务。
 
@@ -636,14 +695,24 @@ def evaluate_drama_task_completed(
         except Exception as tmdb_exc:
             logger.debug("evaluate_drama_task_completed load tmdb detail failed: %s", tmdb_exc)
 
-    video_rows, acc_id_by_name = load_library_video_cache_rows(db)
-    lib_prog = compute_task_library_progress(
-        task=task,
-        tmdb_payload=tmdb_detail,
-        extra=extra,
-        video_rows=video_rows,
-        acc_id_by_name=acc_id_by_name,
-    )
+    if prefetched_lib_prog is not None:
+        lib_prog = prefetched_lib_prog
+    else:
+        tid_key = int(getattr(task, "id", 0) or 0)
+        tmdb_map = {(media_type or "tv", tmdb_id): tmdb_detail} if (tmdb_id > 0 and isinstance(tmdb_detail, dict)) else {}
+        batch_prog = resolve_tasks_library_progress_batch(
+            db,
+            [task],
+            tmdb_payload_map=tmdb_map,
+            extra_by_task_id={tid_key: extra} if tid_key > 0 else {},
+        )
+        lib_prog = batch_prog.get(tid_key) or compute_task_library_progress(
+            task=task,
+            tmdb_payload=tmdb_detail,
+            extra=extra,
+            video_rows=[],
+            acc_id_by_name={},
+        )
 
     # 电影任务：成功执行且已实际转存到文件即视为订阅完成
     if media_type == "movie" or not lib_prog.get("is_series", True):

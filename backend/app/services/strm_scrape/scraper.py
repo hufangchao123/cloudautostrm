@@ -16,7 +16,9 @@ from typing import Any, Sequence
 from sqlalchemy import case, false as sa_false, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.path_utils import escape_like as _escape_like
 from app.models.strm_scrape import StrmScrapeItem
+from app.services.dl302_strm import truncate_component_utf8
 from app.services.media_post import nfo as nfo_service
 from app.services.media_post.strm import DEFAULT_STRM_ROOT_DIR, load_strm_config_snapshot
 from app.services.monitor_organize import identify
@@ -66,10 +68,6 @@ def _now() -> datetime:
 
 def _now_iso_z() -> str:
     return _now().isoformat().replace("+00:00", "Z")
-
-
-def _escape_like(prefix: str) -> str:
-    return str(prefix or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def resolve_strm_root(db: Session, strm_root: str | None = None) -> Path:
@@ -192,28 +190,30 @@ def _check_nfo_and_poster(root: Path, rel_path: str, media_type: str | None) -> 
     full = root / rel_path
     stem = full.stem
     parent = full.parent
+    ep_nfo_name = truncate_component_utf8(f"{stem}.nfo")
+    stem_poster_name = truncate_component_utf8(f"{stem}-poster.jpg")
     shared_poster = (
-        (parent / f"{stem}-poster.jpg").exists()
+        (parent / stem_poster_name).exists()
         or (parent / "poster.jpg").exists()
         or (parent.parent / "poster.jpg").exists()
     )
     if media_type == "movie":
         if _is_flat_multi_movie_dir(parent):
-            has_nfo = (parent / f"{stem}.nfo").exists()
-            has_poster = (parent / f"{stem}-poster.jpg").exists()
+            has_nfo = (parent / ep_nfo_name).exists()
+            has_poster = (parent / stem_poster_name).exists()
         else:
-            has_nfo = (parent / "movie.nfo").exists() or (parent / f"{stem}.nfo").exists()
+            has_nfo = (parent / "movie.nfo").exists() or (parent / ep_nfo_name).exists()
             has_poster = shared_poster
     elif media_type == "tv":
-        has_nfo = (parent / f"{stem}.nfo").exists()
+        has_nfo = (parent / ep_nfo_name).exists()
         has_poster = shared_poster
     else:
         if _is_flat_multi_movie_dir(parent):
-            has_nfo = (parent / f"{stem}.nfo").exists() or (parent / "tvshow.nfo").exists()
-            has_poster = (parent / f"{stem}-poster.jpg").exists()
+            has_nfo = (parent / ep_nfo_name).exists() or (parent / "tvshow.nfo").exists()
+            has_poster = (parent / stem_poster_name).exists()
         else:
             has_nfo = (
-                (parent / f"{stem}.nfo").exists()
+                (parent / ep_nfo_name).exists()
                 or (parent / "movie.nfo").exists()
                 or (parent / "tvshow.nfo").exists()
             )
@@ -513,7 +513,6 @@ def list_items(
     page: int = 1,
     page_size: int = 50,
 ) -> dict[str, Any]:
-    from app.services.drive_account_lsdir_cache import _escape_like
     from app.services.strm_scrape.ai_assist import apply_identify_source_filter
 
     stmt = select(StrmScrapeItem).where(
@@ -624,6 +623,152 @@ def list_dirs(db: Session) -> list[dict[str, Any]]:
     return sorted(buckets.values(), key=lambda x: x["dir"])
 
 
+def _write_single_scrape_files(
+    item: StrmScrapeItem,
+    *,
+    root: Path,
+    root_resolved: Path,
+    full_strm: Path,
+    media_type: str,
+    tmdb_id: int,
+    details: dict[str, Any],
+    overwrite: bool,
+    download_images: bool,
+    download_episode_thumbs: bool,
+    tvshow_written_dirs: set[str] | None,
+    artwork_done_dirs: set[str] | None,
+) -> None:
+    parent_dir = full_strm.parent
+    stem = full_strm.stem
+    vtags = identify.parse_variety_tags(item.file_name)
+    tmdb_ep = vtags["period_no"] if (isinstance(vtags.get("period_no"), int) and vtags["period_no"] > 0) else item.episode
+    proxy_item = SimpleNamespace(
+        title=item.title,
+        year=item.year,
+        season=item.season,
+        episode=item.episode,
+        tmdb_id=tmdb_id,
+        file_name=item.file_name,
+        target_name=item.file_name,
+        origin_name=item.file_name,
+    )
+    ep_nfo_name = truncate_component_utf8(f"{stem}.nfo")
+    if media_type == "movie":
+        is_flat_multi = _is_flat_multi_movie_dir(parent_dir)
+        nfo_path = (parent_dir / ep_nfo_name) if is_flat_multi else (parent_dir / "movie.nfo")
+        if overwrite or not nfo_path.exists():
+            nfo_path.parent.mkdir(parents=True, exist_ok=True)
+            nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
+        if download_images:
+            nfo_service.download_artwork_for_dir(
+                parent_dir,
+                details,
+                overwrite=overwrite,
+                stem_prefix=stem if is_flat_multi else None,
+            )
+        return
+
+    from app.services.strm_scrape.batch_engine import is_season_dir_name
+
+    show_dir = parent_dir.parent if is_season_dir_name(parent_dir.name) and parent_dir.parent != root_resolved else parent_dir
+    show_dir_key = str(show_dir.resolve())
+    tvshow_nfo = show_dir / "tvshow.nfo"
+    should_write_tvshow = (
+        tvshow_written_dirs is None or show_dir_key not in tvshow_written_dirs
+    ) and (overwrite or not tvshow_nfo.exists())
+    if should_write_tvshow:
+        tvshow_nfo.parent.mkdir(parents=True, exist_ok=True)
+        tvshow_nfo.write_bytes(nfo_service.render_tvshow_nfo(proxy_item, details))
+    if tvshow_written_dirs is not None:
+        tvshow_written_dirs.add(show_dir_key)
+    ep_nfo = parent_dir / ep_nfo_name
+    if overwrite or not ep_nfo.exists():
+        ep_nfo.parent.mkdir(parents=True, exist_ok=True)
+        ep_nfo.write_bytes(nfo_service.render_episode_nfo(proxy_item, details))
+    if download_images:
+        should_dl_show_art = artwork_done_dirs is None or show_dir_key not in artwork_done_dirs
+        if should_dl_show_art:
+            nfo_service.download_artwork_for_dir(show_dir, details, overwrite=overwrite)
+            if artwork_done_dirs is not None:
+                artwork_done_dirs.add(show_dir_key)
+        if download_episode_thumbs:
+            nfo_service.download_artwork_for_dir(
+                parent_dir,
+                details,
+                overwrite=overwrite,
+                download_episode_thumb=True,
+                season=item.season,
+                episode=item.episode,
+                tmdb_episode=tmdb_ep,
+                episode_stem=stem,
+            )
+
+
+def _recover_stale_tmdb_detail(
+    db: Session,
+    item: StrmScrapeItem,
+    *,
+    media_type: str,
+    tmdb_id: int,
+) -> tuple[str | None, str, int, dict[str, Any] | None]:
+    """当缓存的 TMDB ID 已失效时，为未锁定条目尝试按文件名重搜恢复。"""
+    if item.locked:
+        item.status = "failed"
+        item.error = f"已锁定的 TMDB ID #{int(tmdb_id)} 在 TMDB 无效或已被删除，请手动重匹配"
+        return "failed", media_type, tmdb_id, None
+    stale_tid = int(tmdb_id)
+    fb_res = identify.identify_file(
+        db,
+        file_name=item.file_name,
+        parent_dir=item.dir_rel,
+        directory_title=identify.work_title_from_parent(item.dir_rel),
+        media_type_hint=media_type or "auto",
+        use_tmdb=True,
+        ai_enabled=False,
+        local_nfo_dir="",
+    )
+    fb_mt = fb_res.media_type if fb_res.media_type in ("movie", "tv") else media_type
+    fb_tid: int | None = None
+    if fb_res.tmdb_id:
+        try:
+            cand_tid = int(fb_res.tmdb_id)
+            if cand_tid > 0 and (fb_mt, cand_tid) != (media_type, stale_tid):
+                fb_tid = cand_tid
+        except (TypeError, ValueError) as exc:
+            logger.debug("single scrape stale fallback invalid tmdb_id=%r err=%s", fb_res.tmdb_id, exc)
+    details: dict[str, Any] | None = None
+    if fb_mt in ("movie", "tv") and fb_tid:
+        try:
+            configured, details, _uw, _ew, fb_cache_row = get_tmdb_detail_cached(
+                db, media_type=fb_mt, tmdb_id=int(fb_tid)  # type: ignore[arg-type]
+            )
+        except Exception as exc:
+            item.status = "failed"
+            item.error = f"获取 TMDB 详情失败：{exc}"
+            return "failed", media_type, tmdb_id, None
+        fb_status, fb_err, _fb_exc = classify_tmdb_detail_result(bool(configured), details, fb_cache_row)
+        if fb_status in ("upstream_error", "busy"):
+            item.status = "failed"
+            item.error = f"获取 TMDB 详情失败：{fb_err or '上游异常或刷新忙，请稍后重试'}"
+            return "failed", media_type, tmdb_id, None
+        if fb_status == "ok" and isinstance(details, dict):
+            item.media_type = fb_mt
+            item.tmdb_id = int(fb_tid)
+            if fb_res.title:
+                item.title = fb_res.title[:500]
+            if fb_res.year:
+                item.year = fb_res.year
+            if fb_res.season is not None:
+                item.season = fb_res.season
+            if fb_res.episode is not None:
+                item.episode = fb_res.episode
+            return None, fb_mt, int(fb_tid), details
+    item.status = "doubt"
+    item.tmdb_id = None
+    item.error = f"原 TMDB ID #{stale_tid} 在 TMDB 无效或已删除，按片名重搜仍未命中，请手动重匹配"
+    return "failed", media_type, tmdb_id, None
+
+
 def _scrape_single(
     db: Session,
     item: StrmScrapeItem,
@@ -698,63 +843,13 @@ def _scrape_single(
         return "failed"
 
     if detail_status == "not_found" or not isinstance(details, dict):
-        if item.locked:
-            item.status = "failed"
-            item.error = f"已锁定的 TMDB ID #{int(tmdb_id)} 在 TMDB 无效或已被删除，请手动重匹配"
-            return "failed"
-        stale_tid = int(tmdb_id)
-        fb_res = identify.identify_file(
-            db,
-            file_name=item.file_name,
-            parent_dir=item.dir_rel,
-            directory_title=identify.work_title_from_parent(item.dir_rel),
-            media_type_hint=media_type or "auto",
-            use_tmdb=True,
-            ai_enabled=False,
-            local_nfo_dir="",
+        fail_status, media_type, tmdb_id, recovered_details = _recover_stale_tmdb_detail(
+            db, item, media_type=media_type, tmdb_id=int(tmdb_id)
         )
-        fb_mt = fb_res.media_type if fb_res.media_type in ("movie", "tv") else media_type
-        fb_tid: int | None = None
-        if fb_res.tmdb_id:
-            try:
-                cand_tid = int(fb_res.tmdb_id)
-                if cand_tid > 0 and (fb_mt, cand_tid) != (media_type, stale_tid):
-                    fb_tid = cand_tid
-            except (TypeError, ValueError) as exc:
-                logger.debug("single scrape stale fallback invalid tmdb_id=%r err=%s", fb_res.tmdb_id, exc)
-        if fb_mt in ("movie", "tv") and fb_tid:
-            try:
-                configured, details, _uw, _ew, fb_cache_row = get_tmdb_detail_cached(
-                    db, media_type=fb_mt, tmdb_id=int(fb_tid)  # type: ignore[arg-type]
-                )
-            except Exception as exc:
-                item.status = "failed"
-                item.error = f"获取 TMDB 详情失败：{exc}"
-                return "failed"
-            fb_status, fb_err, _fb_exc = classify_tmdb_detail_result(bool(configured), details, fb_cache_row)
-            if fb_status in ("upstream_error", "busy"):
-                item.status = "failed"
-                item.error = f"获取 TMDB 详情失败：{fb_err or '上游异常或刷新忙，请稍后重试'}"
-                return "failed"
-            if fb_status == "ok" and isinstance(details, dict):
-                media_type = fb_mt
-                tmdb_id = int(fb_tid)
-                item.media_type = media_type
-                item.tmdb_id = tmdb_id
-                if fb_res.title:
-                    item.title = fb_res.title[:500]
-                if fb_res.year:
-                    item.year = fb_res.year
-                if fb_res.season is not None:
-                    item.season = fb_res.season
-                if fb_res.episode is not None:
-                    item.episode = fb_res.episode
-                stale_recovered = True
-        if not isinstance(details, dict):
-            item.status = "doubt"
-            item.tmdb_id = None
-            item.error = f"原 TMDB ID #{stale_tid} 在 TMDB 无效或已删除，按片名重搜仍未命中，请手动重匹配"
-            return "failed"
+        if fail_status is not None or not isinstance(recovered_details, dict):
+            return fail_status or "failed"
+        details = recovered_details
+        stale_recovered = True
 
     # 更新索引元数据（若手工锁定但标题为空，仍回填 TMDB 标题避免锁死空标题）
     tmdb_title = str(details.get("title") or details.get("name") or "").strip()
@@ -777,72 +872,22 @@ def _scrape_single(
         item.error = "路径越界，已拒绝写入"
         return "failed"
 
-    parent_dir = full_strm.parent
-    stem = full_strm.stem
-    vtags = identify.parse_variety_tags(item.file_name)
-    tmdb_ep = vtags["period_no"] if (isinstance(vtags.get("period_no"), int) and vtags["period_no"] > 0) else item.episode
-    proxy_item = SimpleNamespace(
-        title=item.title,
-        year=item.year,
-        season=item.season,
-        episode=item.episode,
-        tmdb_id=tmdb_id,
-        file_name=item.file_name,
-        target_name=item.file_name,
-        origin_name=item.file_name,
-    )
     overwrite = (mode == "overwrite") or stale_recovered
-
     try:
-        if media_type == "movie":
-            is_flat_multi = _is_flat_multi_movie_dir(parent_dir)
-            nfo_path = (parent_dir / f"{stem}.nfo") if is_flat_multi else (parent_dir / "movie.nfo")
-            if overwrite or not nfo_path.exists():
-                nfo_path.parent.mkdir(parents=True, exist_ok=True)
-                nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
-            if download_images:
-                nfo_service.download_artwork_for_dir(
-                    parent_dir,
-                    details,
-                    overwrite=overwrite,
-                    stem_prefix=stem if is_flat_multi else None,
-                )
-        else:
-            from app.services.strm_scrape.batch_engine import is_season_dir_name
-
-            # F-M11: 统一对齐 batch_engine.is_season_dir_name，兼容 S01 / Specials / 第1季 并将 tvshow.nfo 落于剧集根
-            show_dir = parent_dir.parent if is_season_dir_name(parent_dir.name) and parent_dir.parent != root_resolved else parent_dir
-            show_dir_key = str(show_dir.resolve())
-            tvshow_nfo = show_dir / "tvshow.nfo"
-            should_write_tvshow = (
-                tvshow_written_dirs is None or show_dir_key not in tvshow_written_dirs
-            ) and (overwrite or not tvshow_nfo.exists())
-            if should_write_tvshow:
-                tvshow_nfo.parent.mkdir(parents=True, exist_ok=True)
-                tvshow_nfo.write_bytes(nfo_service.render_tvshow_nfo(proxy_item, details))
-            if tvshow_written_dirs is not None:
-                tvshow_written_dirs.add(show_dir_key)
-            ep_nfo = parent_dir / f"{stem}.nfo"
-            if overwrite or not ep_nfo.exists():
-                ep_nfo.parent.mkdir(parents=True, exist_ok=True)
-                ep_nfo.write_bytes(nfo_service.render_episode_nfo(proxy_item, details))
-            if download_images:
-                should_dl_show_art = artwork_done_dirs is None or show_dir_key not in artwork_done_dirs
-                if should_dl_show_art:
-                    nfo_service.download_artwork_for_dir(show_dir, details, overwrite=overwrite)
-                    if artwork_done_dirs is not None:
-                        artwork_done_dirs.add(show_dir_key)
-                if download_episode_thumbs:
-                    nfo_service.download_artwork_for_dir(
-                        parent_dir,
-                        details,
-                        overwrite=overwrite,
-                        download_episode_thumb=True,
-                        season=item.season,
-                        episode=item.episode,
-                        tmdb_episode=tmdb_ep,
-                        episode_stem=stem,
-                    )
+        _write_single_scrape_files(
+            item,
+            root=root,
+            root_resolved=root_resolved,
+            full_strm=full_strm,
+            media_type=media_type,
+            tmdb_id=int(tmdb_id),
+            details=details,
+            overwrite=overwrite,
+            download_images=download_images,
+            download_episode_thumbs=download_episode_thumbs,
+            tvshow_written_dirs=tvshow_written_dirs,
+            artwork_done_dirs=artwork_done_dirs,
+        )
     except OSError as exc:
         item.status = "failed"
         item.error = f"写入本地 NFO 失败：{exc}"
@@ -1455,11 +1500,10 @@ def scrape_items(
         tvshow_written_dirs: set[str] = set()
         worker_session_factory = sessionmaker(bind=bind, autocommit=False, autoflush=False, expire_on_commit=False)
 
-        work_started_mono = time.monotonic()
+        work_started_mono, failed_samples = time.monotonic(), []
 
         def _absorb_group_result(group_key_label: str, g_res: dict[str, Any], hb: Any) -> None:
-            nonlocal scraped, skipped, failed, works_done, processed, done_since_start
-            nonlocal tmdb_cache_hits, tmdb_api_calls, stopped
+            nonlocal scraped, skipped, failed, works_done, processed, done_since_start, tmdb_cache_hits, tmdb_api_calls, stopped
             outcomes = g_res.get("outcomes") or []
             _apply_outcomes_to_db(db, rows_by_id, outcomes)
             tmdb_cache_hits += int(g_res.get("cache_hits") or 0)
@@ -1480,6 +1524,8 @@ def scrape_items(
                     skipped += 1
                 else:
                     failed += 1
+                    if len(failed_samples) < 10:
+                        failed_samples.append({"rel_path": str(out.rel_path or "")[:180], "error": str(getattr(out, "error", "") or "未匹配")[:160]})
             if not g_res.get("stopped"):
                 works_done += 1
 
@@ -1665,36 +1711,22 @@ def scrape_items(
                 if not _PROGRESS.get("running") and _PROGRESS.get("message"):
                     _PROGRESS["message"] = f"{_PROGRESS['message']} · 已通知 Emby 局部刷新 {len(scraped_dirs)} 个目录"
 
+    duration_ms = max(0, int(round((time.monotonic() - work_started_mono) * 1000)))
     res_out = {
-        "ok": failed == 0,
-        "stopped": stopped,
-        "paused": stopped,
-        "total": total_count,
-        "processed": processed,
-        "works_total": len(work_groups),
-        "works_done": works_done,
-        "scraped": scraped,
-        "skipped": skipped,
-        "failed": failed,
-        "emby_refresh_queued": emby_refresh_queued,
-        "tmdb_cache_hits": tmdb_cache_hits,
-        "tmdb_api_calls": tmdb_api_calls,
+        "ok": failed == 0, "stopped": stopped, "paused": stopped, "total": total_count, "processed": processed,
+        "works_total": len(work_groups), "works_done": works_done, "scraped": scraped, "skipped": skipped, "failed": failed,
+        "duration_ms": duration_ms, "failed_samples": failed_samples, "emby_refresh_queued": emby_refresh_queued,
+        "tmdb_cache_hits": tmdb_cache_hits, "tmdb_api_calls": tmdb_api_calls,
         "rate_limited_events": pacer.rate_limited_events if pacer is not None else 0,
-        "workers": eff_workers,
-        "message": get_progress()["message"],
+        "workers": eff_workers, "message": get_progress()["message"],
     }
     try:
         from app.services import operation_logs
 
+        op_status = "stopped" if stopped else ("success" if failed == 0 else ("partial" if (scraped > 0 or skipped > 0) else "failed"))
         operation_logs.write_operation_log(
-            db,
-            module="strm_scrape",
-            action=f"scrape:{mode}",
-            status="stopped" if stopped else ("success" if failed == 0 else "failed"),
-            trigger="scrape",
-            target_type="strm_scrape",
-            summary=res_out["message"],
-            detail=res_out,
+            db, module="strm_scrape", action=f"scrape:{mode}", status=op_status, trigger="scrape",
+            target_type="strm_scrape", summary=res_out["message"], detail=res_out, duration_ms=duration_ms,
         )
     except Exception as _exc:
         logger.warning("handled exception at services/strm_scrape/scraper.py:operation_log: %s", _exc)

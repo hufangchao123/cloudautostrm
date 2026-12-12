@@ -21,6 +21,7 @@ from sqlalchemy import false as sa_false, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.net_safety import mask_secrets
+from app.core.path_utils import escape_like as _escape_like
 from app.models.strm_scrape import StrmScrapeItem
 from app.schemas.strm_scrape import VALID_IDENTIFY_SOURCES, extract_identify_source
 from app.services.monitor_organize import ai_provider, identify
@@ -82,10 +83,6 @@ def merge_metadata_identify_source(
         if note_clean:
             data["ai_note"] = note_clean
     return json.dumps(data, ensure_ascii=False)
-
-
-def _escape_like(prefix: str) -> str:
-    return str(prefix or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _snapshot_for_preview(row: StrmScrapeItem) -> ScrapeItemSnap:

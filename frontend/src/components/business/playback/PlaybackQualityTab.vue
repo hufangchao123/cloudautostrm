@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import { AlertTriangle, Gauge, RefreshCw, Search } from 'lucide-vue-next'
 import {
   fetchPlaybackQualitySummary,
-  fetchPlaybackQualityTop,
   type PlaybackQualitySummary,
   type PlaybackQualityWorkItem,
 } from '@/api/v218Ops'
@@ -17,25 +17,62 @@ const hours = ref<'24' | '7d'>('24')
 const topKind = ref<'error' | 'slow'>('error')
 const loading = ref(false)
 const summary = ref<PlaybackQualitySummary | null>(null)
-const topItems = ref<PlaybackQualityWorkItem[]>([])
 
 const searchOpen = ref(false)
 const searchQuery = ref('')
 
+let reqSeq = 0
+let activeAbort: AbortController | null = null
+
+function abortInFlight() {
+  if (activeAbort) {
+    activeAbort.abort()
+    activeAbort = null
+  }
+}
+
+function isCanceledError(error: unknown): boolean {
+  const err = error as any
+  return Boolean(err?.code === 'ERR_CANCELED' || err?.name === 'AbortError' || err?.name === 'CanceledError')
+}
+
+const topItems = computed<PlaybackQualityWorkItem[]>(() => {
+  const works = summary.value?.works || []
+  if (!works.length) return []
+  if (topKind.value === 'slow') {
+    return [...works]
+      .sort((a, b) => (b.avg_ttfb_ms - a.avg_ttfb_ms) || (b.plays - a.plays))
+      .slice(0, 20)
+  }
+  return works
+    .filter((w) => w.errors > 0)
+    .sort((a, b) => (b.errors - a.errors) || (b.error_rate - a.error_rate) || (b.plays - a.plays))
+    .slice(0, 20)
+})
+
 async function loadQuality() {
+  abortInFlight()
+  const seq = ++reqSeq
+  const controller = new AbortController()
+  activeAbort = controller
   loading.value = true
   try {
-    const [sumRes, topRes] = await Promise.all([
-      fetchPlaybackQualitySummary(hours.value),
-      fetchPlaybackQualityTop(topKind.value, 20, hours.value),
-    ])
+    const sumRes = await fetchPlaybackQualitySummary(hours.value, { signal: controller.signal })
+    if (seq !== reqSeq || controller.signal.aborted) return
     summary.value = sumRes
-    topItems.value = topRes.items || []
-  } catch {
+  } catch (error) {
+    if (seq !== reqSeq || controller.signal.aborted || isCanceledError(error)) return
     toast.error('加载播放质量汇总失败')
   } finally {
-    loading.value = false
+    if (activeAbort === controller) activeAbort = null
+    if (seq === reqSeq) loading.value = false
   }
+}
+
+function switchHours(next: '24' | '7d') {
+  if (hours.value === next) return
+  hours.value = next
+  void loadQuality()
 }
 
 function openReplaceLink(item: PlaybackQualityWorkItem) {
@@ -43,11 +80,15 @@ function openReplaceLink(item: PlaybackQualityWorkItem) {
   searchOpen.value = true
 }
 
-function handlePickedLink(picked: any) {
+async function handlePickedLink(picked: any) {
   const url = String(picked?.shareurl || picked?.url || '').trim()
-  if (url && navigator.clipboard) {
-    navigator.clipboard.writeText(url).catch(() => undefined)
-    toast.success('已复制新分享链接，可粘贴至对应追剧任务主链', { description: url.slice(0, 72) })
+  if (url) {
+    const ok = await copyToClipboard(url)
+    if (ok) {
+      toast.success('已复制新分享链接，可粘贴至对应追剧任务主链', { description: url.slice(0, 72) })
+    } else {
+      toast.info('已选中新分享链接，请手动复制', { description: url.slice(0, 72) })
+    }
   }
   searchOpen.value = false
 }
@@ -57,12 +98,17 @@ function pct(val: number | undefined | null) {
 }
 
 onMounted(() => void loadQuality())
+
+onBeforeUnmount(() => {
+  reqSeq += 1
+  abortInFlight()
+})
 </script>
 
 <template>
   <div class="space-y-5">
     <p class="text-xs text-[hsl(var(--muted-foreground))]">
-      基于 302 直链与反代请求实时统计首帧响应延迟（TTFB）、错误率与转码占比；异常影片点击「去换链」可原地搜索替换链接并复制到剪贴板，再粘贴至对应追剧任务，不会删改现有媒体文件。
+      基于 302 直链与反代请求实时统计平均起播耗时（首包延迟）、错误率与转码播放占比；异常影片点击「去换链」可原地搜索替换链接并复制到剪贴板，再粘贴至对应追剧任务，不会删改现有媒体文件。
     </p>
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-2 text-xs">
@@ -70,7 +116,7 @@ onMounted(() => void loadQuality())
           type="button"
           class="rounded-full px-3 py-1 font-medium transition"
           :class="hours === '24' ? 'bg-primary text-primary-foreground' : 'border border-border bg-card text-muted-foreground'"
-          @click="hours = '24'; loadQuality()"
+          @click="switchHours('24')"
         >
           近 24 小时
         </button>
@@ -78,7 +124,7 @@ onMounted(() => void loadQuality())
           type="button"
           class="rounded-full px-3 py-1 font-medium transition"
           :class="hours === '7d' ? 'bg-primary text-primary-foreground' : 'border border-border bg-card text-muted-foreground'"
-          @click="hours = '7d'; loadQuality()"
+          @click="switchHours('7d')"
         >
           近 7 天
         </button>
@@ -103,7 +149,7 @@ onMounted(() => void loadQuality())
         </div>
       </div>
       <div class="glass-tile">
-        <div class="glass-tile__top"><span class="glass-tile__label">平均首包延迟</span></div>
+        <div class="glass-tile__top"><span class="glass-tile__label">平均起播耗时（首包延迟）</span></div>
         <div class="glass-tile__value">{{ summary?.avg_ttfb_ms ?? 0 }} ms</div>
       </div>
       <div class="glass-tile">
@@ -111,7 +157,7 @@ onMounted(() => void loadQuality())
         <div class="glass-tile__value text-emerald-500">{{ pct(summary?.cache_hit_rate) }}</div>
       </div>
       <div class="glass-tile">
-        <div class="glass-tile__top"><span class="glass-tile__label">HLS/转码占比</span></div>
+        <div class="glass-tile__top"><span class="glass-tile__label">转码播放占比</span></div>
         <div class="glass-tile__value">{{ pct(summary?.transcode_ratio) }}</div>
       </div>
     </div>
@@ -129,7 +175,7 @@ onMounted(() => void loadQuality())
             type="button"
             class="rounded-lg px-2.5 py-1 transition"
             :class="topKind === 'error' ? 'bg-rose-500/15 text-rose-500 font-medium' : 'text-muted-foreground hover:bg-muted'"
-            @click="topKind = 'error'; loadQuality()"
+            @click="topKind = 'error'"
           >
             按错误排序
           </button>
@@ -137,7 +183,7 @@ onMounted(() => void loadQuality())
             type="button"
             class="rounded-lg px-2.5 py-1 transition"
             :class="topKind === 'slow' ? 'bg-amber-500/15 text-amber-500 font-medium' : 'text-muted-foreground hover:bg-muted'"
-            @click="topKind = 'slow'; loadQuality()"
+            @click="topKind = 'slow'"
           >
             按慢响应排序
           </button>
@@ -145,13 +191,13 @@ onMounted(() => void loadQuality())
       </div>
 
       <div v-if="topItems.length" class="overflow-x-auto">
-        <table class="w-full text-left text-xs">
+        <table class="w-full min-w-[640px] text-left text-xs">
           <thead class="bg-muted/40 text-[11px] text-muted-foreground">
             <tr>
               <th class="px-4 py-2.5">作品</th>
               <th class="px-3 py-2.5">播放 / 错误</th>
-              <th class="px-3 py-2.5">平均 TTFB</th>
-              <th class="px-3 py-2.5">缓存命中 / 转码</th>
+              <th class="px-3 py-2.5">平均起播耗时（首包延迟）</th>
+              <th class="px-3 py-2.5">缓存命中 / 转码播放占比</th>
               <th class="px-3 py-2.5">最近播放</th>
               <th class="px-3 py-2.5 text-right">操作</th>
             </tr>
@@ -194,9 +240,8 @@ onMounted(() => void loadQuality())
     </div>
 
     <ResourceSearchDialog
-      :visible="searchOpen"
+      v-model:visible="searchOpen"
       :initial-query="searchQuery"
-      @close="searchOpen = false"
       @select="handlePickedLink"
     />
   </div>

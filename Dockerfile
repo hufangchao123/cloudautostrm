@@ -34,25 +34,27 @@ RUN pip install --no-cache-dir --timeout 120 --retries 10 -i ${PIP_INDEX_URL} -r
     || pip install --no-cache-dir --timeout 120 --retries 10 -i https://mirrors.aliyun.com/pypi/simple/ -r /app/backend/requirements.txt \
     || pip install --no-cache-dir --timeout 120 --retries 10 -i https://pypi.org/simple -r /app/backend/requirements.txt
 COPY backend/ /app/backend/
-# 显式物理剥离全部 18 个专有核心后端模块及 dl2_redirect_parts/（私有仓直接构建同样零核心残留，公开仓下亦安全幂等）
+# 显式物理剥离全部专有核心后端服务目录/模块及 4 个路由薄壳（私有仓直接构建同样零核心残留，公开仓下亦安全幂等）
 RUN rm -rf \
+    /app/core \
+    /app/core-go \
     /app/backend/app/services/dl2_redirect.py \
     /app/backend/app/services/dl2_redirect_parts \
-    /app/backend/app/services/dl2_reverse_proxy.py \
-    /app/backend/app/services/dl2_stream_proxy.py \
-    /app/backend/app/services/playback_accel.py \
-    /app/backend/app/services/webdav_service.py \
     /app/backend/app/services/dl2_playback_probe.py \
     /app/backend/app/services/native_cas.py \
+    /app/backend/app/services/native_cas \
     /app/backend/app/services/cas_rapid_upload.py \
     /app/backend/app/services/edge_gateway.py \
+    /app/backend/app/services/edge_gateway \
+    /app/backend/app/services/edge_gateway_handlers.py \
+    /app/backend/app/services/playback_replica \
+    /app/backend/app/services/uds_control_service.py \
     /app/backend/app/api/routes/dl2.py \
     /app/backend/app/api/routes/dl2_edge.py \
     /app/backend/app/api/routes/dl2_probe.py \
-    /app/backend/app/api/routes/webdav.py \
-    /app/backend/app/api/routes/core_internal.py
+    /app/backend/app/api/routes/uds_control.py
 
-# ---------- runtime (pure OSS single-process control plane + nginx) ----------
+# ---------- runtime (pure OSS single-process control plane + nginx :5115) ----------
 FROM python:3.13-alpine AS runtime
 ARG TARGETARCH=amd64
 ARG APK_MIRROR=mirrors.tuna.tsinghua.edu.cn
@@ -64,22 +66,22 @@ WORKDIR /app
 
 RUN ( \
       sed -i "s#dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories \
-      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor su-exec tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
     ) || ( \
       sed -i "s#${APK_MIRROR}#mirrors.aliyun.com#g" /etc/apk/repositories \
-      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor su-exec tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
     ) || ( \
       sed -i "s#mirrors.aliyun.com#dl-cdn.alpinelinux.org#g" /etc/apk/repositories \
-      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
+      && apk add --no-cache nginx nginx-mod-http-headers-more supervisor su-exec tzdata ca-certificates libffi openssl exiftool mkvtoolnix ffmpeg \
     ) \
     && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && mkdir -p /run/nginx /var/log/supervisor /app/backend/data /app/backend/data/backups \
     && chmod 700 /app/backend/data /app/backend/data/backups
 
 ARG BUILD_SHA=local
-ARG BUILD_TAG=v2.62.0
+ARG BUILD_TAG=v3.0.0
 LABEL org.opencontainers.image.title="cloudautostrm-oss" \
-      org.opencontainers.image.description="cloudautostrm 开源控制面外壳（不含专有核心边车）" \
+      org.opencontainers.image.description="cloudautostrm 开源控制面外壳（不含专有核心数据面）" \
       org.opencontainers.image.revision="$BUILD_SHA" \
       org.opencontainers.image.version="$BUILD_TAG"
 ENV BUILD_SHA=$BUILD_SHA \
@@ -104,6 +106,9 @@ RUN printf '%s\n' \
     '' \
     '[supervisord]' \
     'nodaemon=true' \
+    'logfile=/var/log/supervisor/supervisord.log' \
+    'logfile_maxbytes=0' \
+    'pidfile=/run/cloudautostrm/supervisord.pid' \
     '' \
     '[program:uvicorn]' \
     'directory=/app/backend' \

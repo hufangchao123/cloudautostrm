@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import BaseModal from '@/components/ui/BaseModal.vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Upload, X } from 'lucide-vue-next'
@@ -8,7 +9,7 @@ import type { DriveAccountBatchImportItem } from '@/types/extensions'
 import { useToast } from '@/composables/useToast'
 import { extractErrorMessage } from '@/lib/driveAuth'
 
-const props = defineProps<{
+defineProps<{
   open: boolean
 }>()
 
@@ -147,20 +148,6 @@ watch(
   },
 )
 
-function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.open) emit('close')
-}
-
-watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) window.addEventListener('keydown', handleKeydown)
-    else window.removeEventListener('keydown', handleKeydown)
-  },
-  { immediate: true },
-)
-onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
-
 async function handleSubmit() {
   const { items, invalidLines } = parsedPreview.value
   if (!items.length) {
@@ -195,16 +182,13 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-      role="dialog"
-      aria-modal="true"
-      aria-label="批量导入网盘账号"
-      @click.self="emit('close')"
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-50"
+      @close="emit('close')"
     >
-      <div class="modal-surface flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
         <div class="modal-header flex items-center justify-between gap-3 px-5 py-4 sm:px-6">
           <div class="flex items-center gap-2.5">
             <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]">
@@ -307,7 +291,5 @@ async function handleSubmit() {
             {{ submitting ? '导入中...' : `批量导入 (${parsedPreview.items.length})` }}
           </Button>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

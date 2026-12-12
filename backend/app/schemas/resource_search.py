@@ -85,6 +85,11 @@ class TaskSuggestionItemOut(BaseModel):
     # F-067: 磁力离线标记
     requires_offline: bool = False
     offline_targets: list[dict] = []
+    # v3.3.0 WP-1: 规范化去重聚合来源与透明排序分
+    rank_score: int | None = None
+    quality_label: str | None = None
+    episode_hint: str | None = None
+    merged_sources: list[str] = []
 
 
 class TaskSuggestionListOut(BaseModel):

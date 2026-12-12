@@ -5,8 +5,11 @@ import time
 import uuid
 
 from app.core.metrics import metrics_store
-from app.core.net_safety import resolve_client_ip, sanitize_query_string
+from app.core.net_safety import is_verified_local_uds_scope, redact_access_path, resolve_client_ip, sanitize_query_string
 from app.db.session import is_lock_error
+
+
+_redact_access_path = redact_access_path
 
 
 class TimingMiddleware:
@@ -23,7 +26,8 @@ class TimingMiddleware:
         start = time.perf_counter()
         method = str(scope.get("method") or "")
         path = str(scope.get("path") or "")
-        key = f"{method} {path}"
+        log_path = _redact_access_path(path)
+        key = f"{method} {log_path}"
         query_string = scope.get("query_string") or b""
         query = sanitize_query_string(query_string.decode("latin-1") if query_string else "-")
         headers = list(scope.get("headers") or [])
@@ -52,6 +56,8 @@ class TimingMiddleware:
         client = scope.get("client")
         if isinstance(client, (list, tuple)) and client:
             peer_ip = str(client[0] or "")
+        if not peer_ip and is_verified_local_uds_scope(scope):
+            peer_ip = "127.0.0.1"
         client_ip = resolve_client_ip(peer_ip, xff, xri)
 
         status_code = 0
@@ -61,7 +67,7 @@ class TimingMiddleware:
                 "rid=%s start method=%s path=%s query=%s client_ip=%s",
                 rid,
                 method,
-                path,
+                log_path,
                 query,
                 client_ip,
             )
@@ -87,7 +93,7 @@ class TimingMiddleware:
                     "rid=%s method=%s path=%s query=%s status=%s cost_ms=%.2f client_ip=%s",
                     rid,
                     method,
-                    path,
+                    log_path,
                     query,
                     status_code,
                     elapsed_ms,
@@ -99,7 +105,7 @@ class TimingMiddleware:
                         "rid=%s slow method=%s path=%s query=%s status=%s cost_ms=%.2f client_ip=%s",
                         rid,
                         method,
-                        path,
+                        log_path,
                         query,
                         status_code,
                         elapsed_ms,
@@ -123,7 +129,7 @@ class TimingMiddleware:
                     "rid=%s method=%s path=%s query=%s status=503 cost_ms=%.2f client_ip=%s exc=%s",
                     rid,
                     method,
-                    path,
+                    log_path,
                     query,
                     elapsed_ms,
                     client_ip,
@@ -134,7 +140,7 @@ class TimingMiddleware:
                     "rid=%s method=%s path=%s query=%s status=%s cost_ms=%.2f client_ip=%s",
                     rid,
                     method,
-                    path,
+                    log_path,
                     query,
                     resolved_status,
                     elapsed_ms,

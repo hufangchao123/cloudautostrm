@@ -120,6 +120,7 @@ class ProxyTargetOut(BaseModel):
     rewrite_playback_info: bool = True
     bypass_intranet: bool = False
     bypass_cidrs: list[str] = Field(default_factory=list)
+    block_download_endpoints: bool = False
     enabled: bool = True
 
 
@@ -134,6 +135,7 @@ class ProxyTargetIn(BaseModel):
     rewrite_playback_info: bool = True
     bypass_intranet: bool = False
     bypass_cidrs: list[str] = Field(default_factory=list)
+    block_download_endpoints: bool = False
     enabled: bool = True
 
 
@@ -156,7 +158,7 @@ class DL302ConfigOut(BaseModel):
     )
     strm_sidecar_max_files: int = 200
     strm_sidecar_overwrite_existing: bool = False
-    strm_auto_refresh_media: bool = False
+    strm_auto_refresh_media: bool = True
     strm_source_priority: Literal["video_first", "cas_first"] = "video_first"
     cas_root_dir: str | None = None
     cas_workers: int = 4
@@ -171,7 +173,11 @@ class DL302ConfigOut(BaseModel):
     quark_lan_default_quality: Literal["4k", "super", "high", "low"] = "4k"
     quark_wan_default_quality: Literal["4k", "super", "high", "low"] = "super"
     quark_streaming_fallback: Literal["fallback_raw", "strict"] = "fallback_raw"
+    quark_m3u8_policy: Literal["auto", "allow", "fallback_raw"] = "auto"
     dl2_url_token: str = ""
+    dl2_default_master_policy: Literal["master_fallback_only", "master_storage_only", "master_active"] = "master_fallback_only"
+    dl2_sticky_scope: Literal["auto", "client_ip", "client_ip_path", "device_id"] = "auto"
+    dl2_jit_timeout_sec: int = 10
     strm_summary: DL302StrmSummaryOut = Field(default_factory=DL302StrmSummaryOut)
     strm_rebuild_job_id: str | None = None
     proxy_targets: list[ProxyTargetOut] = Field(default_factory=list)
@@ -209,7 +215,11 @@ class DL302ConfigUpdateIn(BaseModel):
     quark_lan_default_quality: Literal["4k", "super", "high", "low"] | None = Field(default=None)
     quark_wan_default_quality: Literal["4k", "super", "high", "low"] | None = Field(default=None)
     quark_streaming_fallback: Literal["fallback_raw", "strict"] | None = Field(default=None)
+    quark_m3u8_policy: Literal["auto", "allow", "fallback_raw"] | None = Field(default=None)
     dl2_url_token: str | None = Field(default=None, max_length=128)
+    dl2_default_master_policy: Literal["master_fallback_only", "master_storage_only", "master_active"] | None = Field(default=None)
+    dl2_sticky_scope: Literal["auto", "client_ip", "client_ip_path", "device_id"] | None = Field(default=None)
+    dl2_jit_timeout_sec: int | None = Field(default=None, ge=3, le=30)
     proxy_targets: list[ProxyTargetIn] | None = Field(default=None)
 
 

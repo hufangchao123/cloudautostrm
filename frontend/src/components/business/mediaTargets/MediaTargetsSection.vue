@@ -20,12 +20,11 @@ import {
   testMediaTarget,
   updateMediaTarget,
 } from '@/api/mediaTargets'
-import ConfirmDialog from '@/components/business/monitor/ConfirmDialog.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
-import { useConfirm } from '@/composables/useConfirm'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import { TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
@@ -45,7 +44,7 @@ import MediaTargetDialog from './MediaTargetDialog.vue'
 const auth = useAuthStore()
 const canWrite = computed(() => auth.permissions.includes(TASK_WRITE))
 const { toast } = useToast()
-const confirm = useConfirm()
+const { confirm: confirmDialog } = useConfirmDialog()
 
 const KIND_META: Record<string, { label: string; pill: string }> = {
   emby: { label: 'Emby / Jellyfin', pill: 'pill--accent' },
@@ -160,28 +159,27 @@ async function handleTest(row: MediaTargetItem) {
   }
 }
 
-function handleRefresh(row: MediaTargetItem) {
-  confirm.ask({
+async function handleRefresh(row: MediaTargetItem) {
+  const ok = await confirmDialog({
     title: '刷新媒体库？',
     description: `将通知「${row.name}」扫描一次媒体库，库大的话会慢一会儿。`,
     confirmText: '刷新',
-    onConfirm: async () => {
-      acting[row.id] = 'refresh'
-      try {
-        const result = await refreshMediaTarget(row.id, {})
-        if (result.ok) {
-          toast.success('已触发刷新', { description: result.message || '' })
-        } else {
-          toast.error('刷新失败', { description: result.message || '' })
-        }
-        await loadTargets()
-      } catch (error) {
-        toast.error(extractErrorMessage(error, '刷新媒体库失败'))
-      } finally {
-        delete acting[row.id]
-      }
-    },
   })
+  if (!ok) return
+  acting[row.id] = 'refresh'
+  try {
+    const result = await refreshMediaTarget(row.id, {})
+    if (result.ok) {
+      toast.success('已触发刷新', { description: result.message || '' })
+    } else {
+      toast.error('刷新失败', { description: result.message || '' })
+    }
+    await loadTargets()
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '刷新媒体库失败'))
+  } finally {
+    delete acting[row.id]
+  }
 }
 
 function openLogs(row: MediaTargetItem) {
@@ -189,22 +187,21 @@ function openLogs(row: MediaTargetItem) {
   logsDrawer.visible = true
 }
 
-function handleDelete(row: MediaTargetItem) {
-  confirm.ask({
+async function handleDelete(row: MediaTargetItem) {
+  const ok = await confirmDialog({
     title: '删除媒体库目标？',
     description: `删除「${row.name}」后，整理/洗版的自动刷新不会再指向它。`,
     confirmText: '删除',
-    tone: 'danger',
-    onConfirm: async () => {
-      try {
-        await deleteMediaTarget(row.id)
-        toast.success('已删除媒体库目标')
-        await loadTargets()
-      } catch (error) {
-        toast.error(extractErrorMessage(error, '删除媒体库目标失败'))
-      }
-    },
+    variant: 'destructive',
   })
+  if (!ok) return
+  try {
+    await deleteMediaTarget(row.id)
+    toast.success('已删除媒体库目标')
+    await loadTargets()
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '删除媒体库目标失败'))
+  }
 }
 
 onMounted(loadTargets)
@@ -370,7 +367,5 @@ onMounted(loadTargets)
       :target="logsDrawer.target"
       @close="logsDrawer.visible = false"
     />
-
-    <ConfirmDialog :state="confirm.state" @accept="confirm.accept" @cancel="confirm.cancel" />
   </div>
 </template>

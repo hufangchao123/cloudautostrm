@@ -1,12 +1,14 @@
-import logging
-import requests
+from __future__ import annotations
 
+import logging
+from typing import Any
+
+from app.extensions.sync_plugins._base_media_server import BaseMediaServerSyncPlugin
 
 logger = logging.getLogger(__name__)
 
 
-class Emby:
-
+class Emby(BaseMediaServerSyncPlugin):
     default_config = {
         "url": "",  # Emby服务器地址
         "token": "",  # Emby服务器token
@@ -15,22 +17,13 @@ class Emby:
         "try_match": True,  # 是否尝试匹配
         "media_id": "",  # 媒体ID，当为0时不刷新
     }
-    is_active = False
+    required_config_keys = ("url", "token")
 
-    def __init__(self, **kwargs):
-        self.plugin_name = self.__class__.__name__.lower()
-        if kwargs:
-            for key, _ in self.default_config.items():
-                if key in kwargs:
-                    setattr(self, key, kwargs[key])
-                else:
-                    logger.warning("%s 模块缺少必要参数: %s", self.plugin_name, key)
-            if self.url and self.token:
-                if self.get_info():
-                    self.is_active = True
+    def _headers(self) -> dict[str, str]:
+        return {"X-Emby-Token": self.token}
 
-    def run(self, task, **kwargs):
-        task_config = task.get("addition", {}).get(self.plugin_name, self.default_task_config)
+    def run(self, task: dict[str, Any], **kwargs: Any):
+        task_config = self.get_task_config(task)
         media_name = str(task.get("name") or "").strip()
         if media_id := task_config.get("media_id"):
             if media_id != "0":
@@ -41,29 +34,24 @@ class Emby:
                 task_config["media_id"] = match_media_id
                 task.setdefault("addition", {})[self.plugin_name] = task_config
                 return task
+        return None
 
-    def get_info(self):
-        url = f"{self.url}/emby/System/Info"
-        headers = {"X-Emby-Token": self.token}
-        querystring = {}
+    def get_info(self) -> bool:
         try:
-            response = requests.request("GET", url, headers=headers, params=querystring, timeout=15)
-            if "application/json" in response.headers["Content-Type"]:
-                response = response.json()
-                logger.info("Emby媒体库: %s v%s", response.get("ServerName", ""), response.get("Version", ""))
+            response = self._request("GET", "/emby/System/Info", headers=self._headers())
+            if "application/json" in str(response.headers.get("Content-Type", "")):
+                info = response.json()
+                logger.info("Emby媒体库: %s v%s", info.get("ServerName", ""), info.get("Version", ""))
                 return True
-            else:
-                logger.warning("Emby媒体库: 连接失败 %s", response.text)
-        except Exception as e:
-            logger.exception("获取Emby媒体库信息出错: %s", e)
+            logger.warning("Emby媒体库: 连接失败 %s", response.text)
+        except Exception as exc:
+            logger.exception("获取Emby媒体库信息出错: %s", exc)
         return False
 
-    def refresh(self, emby_id):
+    def refresh(self, emby_id: str) -> bool:
         if not emby_id:
             return False
-        url = f"{self.url}/emby/Items/{emby_id}/Refresh"
-        headers = {"X-Emby-Token": self.token}
-        querystring = {
+        params = {
             "Recursive": "true",
             "MetadataRefreshMode": "FullRefresh",
             "ImageRefreshMode": "FullRefresh",
@@ -71,22 +59,19 @@ class Emby:
             "ReplaceAllImages": "false",
         }
         try:
-            response = requests.request("POST", url, headers=headers, params=querystring, timeout=15)
+            response = self._request("POST", f"/emby/Items/{emby_id}/Refresh", headers=self._headers(), params=params)
             if response.text == "":
                 logger.info("🎞️ 刷新Emby媒体库：成功")
                 return True
-            else:
-                logger.warning("🎞️ 刷新Emby媒体库：%s", response.text)
-        except Exception as e:
-            logger.exception("刷新Emby媒体库出错: %s", e)
+            logger.warning("🎞️ 刷新Emby媒体库：%s", response.text)
+        except Exception as exc:
+            logger.exception("刷新Emby媒体库出错: %s", exc)
         return False
 
-    def search(self, media_name):
+    def search(self, media_name: str) -> str:
         if not media_name:
             return ""
-        url = f"{self.url}/emby/Items"
-        headers = {"X-Emby-Token": self.token}
-        querystring = {
+        params = {
             "IncludeItemTypes": "Series",
             "StartIndex": 0,
             "SortBy": "SortName",
@@ -98,17 +83,15 @@ class Emby:
             "IncludeSearchTypes": "false",
         }
         try:
-            response = requests.request("GET", url, headers=headers, params=querystring, timeout=15)
-            if "application/json" in response.headers["Content-Type"]:
-                response = response.json()
-                if response.get("Items"):
-                    for item in response["Items"]:
-                        if item["IsFolder"]:
-                            logger.info("🎞️ 《%s》匹配到Emby媒体库ID：%s", item.get("Name"), item.get("Id"))
-                            return item["Id"]
+            response = self._request("GET", "/emby/Items", headers=self._headers(), params=params)
+            if "application/json" in str(response.headers.get("Content-Type", "")):
+                data = response.json()
+                for item in data.get("Items") or []:
+                    if item.get("IsFolder"):
+                        logger.info("🎞️ 《%s》匹配到Emby媒体库ID：%s", item.get("Name"), item.get("Id"))
+                        return str(item["Id"])
             else:
                 logger.warning("🎞️ 搜索Emby媒体库：%s", response.text)
-        except Exception as e:
-            logger.exception("搜索Emby媒体库出错: %s", e)
+        except Exception as exc:
+            logger.exception("搜索Emby媒体库出错: %s", exc)
         return ""
-

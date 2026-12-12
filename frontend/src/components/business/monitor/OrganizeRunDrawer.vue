@@ -11,10 +11,11 @@ import {
   Sparkles,
   Square,
   Unlock,
-  X,
+  Zap,
 } from 'lucide-vue-next'
 
 import {
+  applyOrganizeTask,
   batchOverridePlanItems,
   deleteTaskOverride,
   fetchOrganizeRunBoard,
@@ -28,6 +29,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleSwitch } from '@/components/ui/toggle-switch'
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { useToast } from '@/composables/useToast'
 import { TASK_RUN, TASK_WRITE } from '@/constants/permissions'
 import { extractErrorMessage } from '@/lib/driveAuth'
@@ -82,10 +84,12 @@ const overrides = ref<MonitorOverrideItem[]>([])
 const loading = ref(false)
 const detailLoading = ref(false)
 const stopping = ref(false)
+const applyingNow = ref(false)
 const polling = ref(false)
 const viewMode = ref<'board' | 'table' | 'overrides'>('board')
 const filterFlag = ref<'all' | 'needs_confirm' | 'unmatched' | 'ambiguous' | 'mismatch' | 'override'>('all')
 const selectedIds = ref<number[]>([])
+const inspectItemsRequested = ref(false)
 const overrideDrawer = reactive({
   open: false,
   item: null as OrganizePlanItem | null,
@@ -222,10 +226,45 @@ function qualityFlagLabel(flag?: string | null): string {
   return flag ? map[flag] || flag : ''
 }
 
+function triggerText(trigger?: string | null): string {
+  const map: Record<string, string> = {
+    manual: '手动',
+    schedule: '定时',
+    internal_hook: '站内直推',
+    watcher: '目录监控',
+    offline_complete: '离线完成',
+    life_event: '生活事件',
+  }
+  const key = String(trigger || '').trim()
+  return key ? map[key] || key : '—'
+}
+
+function planStatusText(status?: string | null): string {
+  const map: Record<string, string> = {
+    applied: '已执行',
+    planned: '已计划',
+    skipped: '已跳过',
+    needs_confirm: '待确认',
+    failed: '失败',
+    conflict: '冲突',
+  }
+  const key = String(status || '').trim()
+  return key ? map[key] || key : '未知'
+}
+
 let runPollInFlight = false
 let runPollAbort: AbortController | null = null
 let runPollAttempts = 0
 let drawerDisposed = false
+let detailReqSeq = 0
+let detailAbort: AbortController | null = null
+
+function abortDetailRequest() {
+  if (detailAbort) {
+    detailAbort.abort()
+    detailAbort = null
+  }
+}
 
 function stopRunPolling() {
   if (runTimer) {
@@ -258,22 +297,64 @@ async function loadOverrides() {
   }
 }
 
-async function loadRunDetail(runId: number) {
-  if (!props.taskId) return
+async function loadRunDetail(runId: number, opts?: { forceFull?: boolean }) {
+  if (drawerDisposed || !props.open || !props.taskId) return
+  if (!opts?.forceFull && detail.value?.id !== runId) {
+    inspectItemsRequested.value = false
+  }
+  abortDetailRequest()
+  const reqSeq = ++detailReqSeq
+  const controller = new AbortController()
+  detailAbort = controller
   detailLoading.value = true
   selectedIds.value = []
   try {
-    const d = await fetchOrganizeRunDetail(props.taskId, runId)
-    detail.value = d
-    if (d.status === 'running') {
-      board.value = null
+    const knownRunning = runs.value.find((item) => item.id === runId)?.status === 'running'
+    const useLight = knownRunning && !opts?.forceFull && !inspectItemsRequested.value
+    const d = await fetchOrganizeRunDetail(
+      props.taskId,
+      runId,
+      useLight ? { include_items: false, log_tail: 20 } : undefined,
+      controller.signal,
+    )
+    if (drawerDisposed || !props.open || reqSeq !== detailReqSeq) return
+    if (useLight && d.status !== 'running') {
+      const full = await fetchOrganizeRunDetail(props.taskId, runId, undefined, controller.signal)
+      if (drawerDisposed || !props.open || reqSeq !== detailReqSeq) return
+      detail.value = full
+      board.value = await fetchOrganizeRunBoard(props.taskId, runId, controller.signal).catch(() => null)
     } else {
-      board.value = await fetchOrganizeRunBoard(props.taskId, runId).catch(() => null)
+      detail.value = d
+      if (d.status === 'running') {
+        board.value = null
+      } else {
+        board.value = await fetchOrganizeRunBoard(props.taskId, runId, controller.signal).catch(() => null)
+      }
     }
-  } catch (error) {
+  } catch (error: any) {
+    if (drawerDisposed || controller.signal.aborted || error?.code === 'ERR_CANCELED' || reqSeq !== detailReqSeq) return
     toast.error(extractErrorMessage(error, '加载运行详情失败'))
   } finally {
-    detailLoading.value = false
+    if (detailAbort === controller) detailAbort = null
+    if (reqSeq === detailReqSeq) detailLoading.value = false
+  }
+}
+
+function handleInspectRunningItems() {
+  if (!detail.value) return
+  inspectItemsRequested.value = true
+  if (runPollAbort) {
+    runPollAbort.abort()
+    runPollAbort = null
+  }
+  abortDetailRequest()
+  void loadRunDetail(detail.value.id, { forceFull: true })
+}
+
+function handleSelectViewMode(nextMode: 'board' | 'table' | 'overrides') {
+  viewMode.value = nextMode
+  if (nextMode === 'table' && isDetailRunning.value && !inspectItemsRequested.value) {
+    handleInspectRunningItems()
   }
 }
 
@@ -313,19 +394,41 @@ async function pollRuns() {
     if (drawerDisposed || !props.open) return
     runs.value = list
     const targetId = detail.value?.id || list[0]?.id
+    const targetRun = list.find((item) => item.id === targetId)
     const anyRunning = list.some((item) => item.status === 'running')
     if (targetId) {
-      const nextDetail = await fetchOrganizeRunDetail(props.taskId, targetId, controller.signal)
+      const detailSeqAtStart = detailReqSeq
+      const isTargetRunning = targetRun?.status === 'running'
+      const pollParams = isTargetRunning && !inspectItemsRequested.value
+        ? { include_items: false, log_tail: 20 }
+        : undefined
+      const nextDetail = await fetchOrganizeRunDetail(props.taskId, targetId, pollParams, controller.signal)
       if (drawerDisposed || !props.open) return
-      detail.value = nextDetail
+      // 防止切换运行或用户点击「查看明细」后，迟到的轻量轮询把完整明细清回 [] 或把日志截回 20 行
+      const currentDetailId = detail.value?.id
+      const targetStillMatches = currentDetailId == null || currentDetailId === targetId
+      const lightSupersededByInspect = Boolean(pollParams) && inspectItemsRequested.value
+      if (targetStillMatches && detailSeqAtStart === detailReqSeq && !lightSupersededByInspect) {
+        if (pollParams && nextDetail.status !== 'running') {
+          const fullDetail = await fetchOrganizeRunDetail(props.taskId, targetId, undefined, controller.signal)
+          if (drawerDisposed || !props.open) return
+          if ((detail.value?.id == null || detail.value.id === targetId) && detailSeqAtStart === detailReqSeq) {
+            detail.value = fullDetail
+          }
+        } else {
+          detail.value = nextDetail
+        }
+      }
       // 运行中跳过空转的 /board 请求；仅在脱离 running 终态时一次性拉取 /board + /overrides
-      if (!anyRunning && nextDetail.status !== 'running') {
+      if (!anyRunning && detail.value?.id === targetId && detail.value.status !== 'running') {
         const [nextBoard] = await Promise.all([
           fetchOrganizeRunBoard(props.taskId, targetId, controller.signal).catch(() => null),
           loadOverrides(),
         ])
         if (drawerDisposed || !props.open) return
-        board.value = nextBoard
+        if (detail.value?.id === targetId) {
+          board.value = nextBoard
+        }
       }
     }
     if (!anyRunning && detail.value?.status !== 'running') {
@@ -353,6 +456,21 @@ async function handleStopTask() {
     toast.error(extractErrorMessage(error, '停止任务失败'))
   } finally {
     stopping.value = false
+  }
+}
+
+async function handleApplyNowFromDrawer() {
+  if (!props.taskId || applyingNow.value || hasRunning.value) return
+  applyingNow.value = true
+  try {
+    const run = await applyOrganizeTask(props.taskId)
+    toast.success(`已发起真实执行 #${run.id}，正在后台运行`)
+    await loadRuns(run.id)
+    emit('changed')
+  } catch (error) {
+    toast.error(extractErrorMessage(error, '立即执行失败'))
+  } finally {
+    applyingNow.value = false
   }
 }
 
@@ -486,11 +604,14 @@ async function handleUnlockOverride(ov: MonitorOverrideItem) {
 
 function reset() {
   stopRunPolling()
+  abortDetailRequest()
+  detailReqSeq += 1
   runs.value = []
   detail.value = null
   board.value = null
   overrides.value = []
   selectedIds.value = []
+  inspectItemsRequested.value = false
   loading.value = false
   detailLoading.value = false
   editModal.open = false
@@ -527,57 +648,52 @@ watch(
 onBeforeUnmount(() => {
   drawerDisposed = true
   stopRunPolling()
+  abortDetailRequest()
 })
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" role="dialog" aria-modal="true" class="fixed inset-0 z-[82] flex items-end justify-center p-2 sm:items-center sm:p-5">
-      <div class="absolute inset-0 modal-backdrop" @click="emit('close')" />
-      <aside
-        class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-6xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]"
+  <BaseModal
+    :open="open"
+    :title="`运行记录与校对看板：${taskName}`"
+    subtitle="支持看板人工换绑 TMDB / 改季集 / 锁定覆盖（下次试运行或执行自动保留）；运行中可随时安全停止。"
+    width="max-w-6xl"
+    z-class="z-[82]"
+    body-class="space-y-5 px-5 py-4"
+    @close="emit('close')"
+  >
+    <template #header-extra>
+      <span v-if="hasRunning" class="pill pill--warning">
+        <Loader2 class="h-3 w-3 animate-spin" />
+        运行中 · 自动刷新
+      </span>
+      <Button
+        v-if="!hasRunning && canWrite"
+        size="sm"
+        class="rounded-full bg-amber-600 text-white hover:bg-amber-700"
+        :disabled="applyingNow || loading"
+        @click="handleApplyNowFromDrawer"
       >
-        <header class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/0.45)] px-5 py-4">
-          <div class="min-w-0">
-            <h3 class="truncate text-[15px] font-semibold tracking-tight text-[hsl(var(--foreground))] sm:text-base">
-              运行记录与校对看板：{{ taskName }}
-            </h3>
-            <p class="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">
-              支持看板人工换绑 TMDB / 改季集 / 锁定覆盖（下次生成计划保留）；运行中可随时安全停止。
-            </p>
-          </div>
-          <div class="flex shrink-0 items-center gap-2">
-            <span v-if="hasRunning" class="pill pill--warning">
-              <Loader2 class="h-3 w-3 animate-spin" />
-              运行中 · 自动刷新
-            </span>
-            <Button
-              v-if="hasRunning && canRun"
-              variant="outline"
-              size="sm"
-              class="rounded-full border-[hsl(var(--destructive))]/50 text-[hsl(var(--destructive))]"
-              :disabled="stopping"
-              @click="handleStopTask"
-            >
-              <Square class="mr-1 h-3.5 w-3.5" />
-              {{ stopping ? '停止中…' : '停止任务' }}
-            </Button>
-            <Button variant="outline" size="sm" class="rounded-full" :disabled="loading" @click="loadRuns(detail?.id ?? null)">
-              <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
-              刷新
-            </Button>
-            <button
-              type="button"
-              class="shrink-0 rounded-full border border-[hsl(var(--border)/0.45)] bg-[hsl(var(--background)/0.45)] p-1.5 text-[hsl(var(--muted-foreground))] backdrop-blur-md transition hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] active:scale-95 cursor-pointer"
-              aria-label="关闭"
-              @click="emit('close')"
-            >
-              <X class="h-4 w-4" />
-            </button>
-          </div>
-        </header>
-
-        <div class="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+        <Loader2 v-if="applyingNow" class="mr-1 h-3.5 w-3.5 animate-spin" />
+        <Zap v-else class="mr-1 h-3.5 w-3.5" />
+        {{ applyingNow ? '启动中…' : '立即执行' }}
+      </Button>
+      <Button
+        v-if="hasRunning && canRun"
+        variant="outline"
+        size="sm"
+        class="rounded-full border-[hsl(var(--destructive))]/50 text-[hsl(var(--destructive))]"
+        :disabled="stopping"
+        @click="handleStopTask"
+      >
+        <Square class="mr-1 h-3.5 w-3.5" />
+        {{ stopping ? '停止中…' : '停止任务' }}
+      </Button>
+      <Button variant="outline" size="sm" class="rounded-full" :disabled="loading" @click="loadRuns(detail?.id ?? null)">
+        <RefreshCw class="mr-1 h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+        刷新
+      </Button>
+    </template>
           <!-- 运行列表 -->
           <div class="overflow-x-auto overflow-hidden rounded-lg border border-[hsl(var(--border))]">
             <table class="mp-table-lg w-full text-xs">
@@ -615,7 +731,7 @@ onBeforeUnmount(() => {
                   <td class="px-3 py-2">
                     <span class="pill" :class="runStatusPill(run.status)">{{ runStatusText(run.status) }}</span>
                   </td>
-                  <td class="px-3 py-2">{{ run.trigger || '—' }}</td>
+                  <td class="px-3 py-2">{{ triggerText(run.trigger) }}</td>
                   <td class="px-3 py-2">{{ formatTime(run.started_at) }}</td>
                   <td class="px-3 py-2">{{ formatDuration(run.started_at, run.finished_at) }}</td>
                   <td class="max-w-[240px] truncate px-3 py-2" :title="run.message || ''">
@@ -648,7 +764,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="inline-flex items-center gap-1 rounded-md px-2.5 py-1"
                   :class="viewMode === 'board' ? 'bg-[hsl(var(--card))] font-medium shadow-sm' : 'text-[hsl(var(--muted-foreground))]'"
-                  @click="viewMode = 'board'"
+                  @click="handleSelectViewMode('board')"
                 >
                   <LayoutGrid class="h-3.5 w-3.5" />
                   作品看板
@@ -657,7 +773,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="inline-flex items-center gap-1 rounded-md px-2.5 py-1"
                   :class="viewMode === 'table' ? 'bg-[hsl(var(--card))] font-medium shadow-sm' : 'text-[hsl(var(--muted-foreground))]'"
-                  @click="viewMode = 'table'"
+                  @click="handleSelectViewMode('table')"
                 >
                   <List class="h-3.5 w-3.5" />
                   明细表
@@ -666,7 +782,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="inline-flex items-center gap-1 rounded-md px-2.5 py-1"
                   :class="viewMode === 'overrides' ? 'bg-[hsl(var(--card))] font-medium shadow-sm' : 'text-[hsl(var(--muted-foreground))]'"
-                  @click="viewMode = 'overrides'"
+                  @click="handleSelectViewMode('overrides')"
                 >
                   <Lock class="h-3.5 w-3.5" />
                   人工锁定 ({{ overrides.length }})
@@ -822,7 +938,7 @@ onBeforeUnmount(() => {
                       <div class="min-w-0 flex-1">
                         <div class="flex flex-wrap items-center gap-1.5">
                           <span class="truncate font-mono" :title="item.origin_name">{{ item.origin_name }}</span>
-                          <span class="pill" :class="planStatusPill(item.status)">{{ item.status }}</span>
+                          <span class="pill" :class="planStatusPill(item.status)">{{ planStatusText(item.status) }}</span>
                           <span v-if="item.is_override" class="pill pill--primary">
                             <Lock class="h-2.5 w-2.5" />
                             人工锁定
@@ -887,7 +1003,7 @@ onBeforeUnmount(() => {
                         {{ item.origin_name }}
                       </td>
                       <td class="px-3 py-1.5">
-                        <span class="pill" :class="planStatusPill(item.status)">{{ item.status }}</span>
+                        <span class="pill" :class="planStatusPill(item.status)">{{ planStatusText(item.status) }}</span>
                       </td>
                       <td class="max-w-[180px] truncate px-3 py-1.5">
                         {{ item.title || '—' }}
@@ -973,8 +1089,18 @@ onBeforeUnmount(() => {
             </div>
 
             <div>
-              <div class="mb-1.5 text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
-                日志
+              <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-semibold uppercase tracking-wide text-[hsl(var(--muted-foreground))]">
+                  日志
+                </span>
+                <button
+                  v-if="isDetailRunning && !inspectItemsRequested"
+                  type="button"
+                  class="text-[11px] font-medium text-[hsl(var(--primary))] hover:underline cursor-pointer"
+                  @click="handleInspectRunningItems"
+                >
+                  运行中仅拉取最近 20 行日志（点击加载完整日志与计划明细）
+                </button>
               </div>
               <pre
                 class="max-h-60 overflow-auto rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/40 p-3 text-[11px] leading-relaxed"
@@ -985,9 +1111,7 @@ onBeforeUnmount(() => {
           <div v-else class="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">
             点上方任意一条运行记录查看详情
           </div>
-        </div>
-      </aside>
-    </div>
+  </BaseModal>
 
     <!-- 单条目人工校对弹窗 -->
     <MonitorModal
@@ -1130,5 +1254,4 @@ onBeforeUnmount(() => {
       @close="overrideDrawer.open = false"
       @saved="handleIdentifySaved"
     />
-  </Teleport>
 </template>

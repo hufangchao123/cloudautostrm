@@ -74,6 +74,11 @@ export async function fetchTaskSuggestions(
   sources?: string[] | null,
   drive_types?: string[] | null,
   force?: boolean,
+  opts?: {
+    tmdb_id?: number | null
+    media_type?: string | null
+    season?: number | null
+  },
 ) {
   const params: any = { q, d }
   const dt = String(drive_type || '').trim()
@@ -83,6 +88,9 @@ export async function fetchTaskSuggestions(
   const src = (sources || []).map((x) => String(x || '').trim()).filter(Boolean)
   if (src.length) params.sources = src.join(',')
   if (force) params.force = true
+  if (opts?.tmdb_id && opts.tmdb_id > 0) params.tmdb_id = opts.tmdb_id
+  if (opts?.media_type) params.media_type = opts.media_type
+  if (opts?.season && opts.season > 0) params.season = opts.season
   const { data } = await http.get<TaskSuggestionResponse>('/tasks/suggestions', { params, timeout: 60000 })
   return data
 }

@@ -1,4 +1,5 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, inject, type InjectionKey } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Activity,
@@ -96,6 +97,15 @@ import {
   taskProgressText,
 } from '@/lib/dl302'
 import { useLongJob } from '@/composables/useLongJob'
+import {
+  QUARK_PRESETS,
+  QUARK_PLAY_MODE_GUIDES,
+  QUARK_API_GUIDES,
+  QUARK_TRANSPORT_GUIDES,
+  parseCIDRText,
+  type QuarkPresetKey,
+} from './dl302Guides'
+import { checkStrmPreSyncGuard } from './strmSyncGuard'
 import type { DL302Config, DL302CASTask, DL302SkippedAccount, DL302SupportedAccount, DL302SupportedDriver, DL302StrmGenerateResult, ProxyTarget, ReverseProxyStatus } from '@/types/dl302'
 
 export type Dl302Mode = 'full' | 'strm' | 'policy' | 'analytics'
@@ -131,7 +141,19 @@ export function useDl302State(props: Dl302SectionProps) {
     { key: 'edge', label: '外部边缘网关', icon: Network, advanced: true },
   ]
 
-  function selectPolicySubTab(sub: PolicySubTabKey) {
+  async function selectPolicySubTab(sub: PolicySubTabKey) {
+    if (sub === policySubTab.value) return
+    if (hasUnsavedChanges.value) {
+      const ok = await confirmDialog({
+        title: '当前子分区有未保存的配置改动',
+        description: '切换子分区将放弃未保存的修改，确认继续吗？',
+        confirmText: '放弃改动并切换',
+        cancelText: '留下继续编辑',
+        variant: 'destructive',
+      })
+      if (!ok) return
+      discardUnsavedChanges()
+    }
     policySubTab.value = sub
     if (sub === 'cas') void loadCasEngine()
     else if (sub === 'routes') {
@@ -344,21 +366,119 @@ export function useDl302State(props: Dl302SectionProps) {
     write_sidecar_json: true,
   })
   const savingFirstPlay = ref(false)
+  const savingAccelAndFirstPlay = computed(() => savingAccel.value || savingFirstPlay.value)
 
-  async function loadFirstPlayConfig() {
+  function isFirstPlayFormDirty(): boolean {
+    const snap = firstPlayServerSnapshot.value
+    if (!snap) return false
+    return (
+      Boolean(firstPlayForm.mediainfo_preprobe_enabled) !== Boolean(snap.mediainfo_preprobe_enabled) ||
+      Boolean(firstPlayForm.write_sidecar_json) !== Boolean(snap.write_sidecar_json) ||
+      Number(firstPlayForm.max_changed_strm_trigger) !== Number(snap.max_changed_strm_trigger) ||
+      Number(firstPlayForm.max_batch_items) !== Number(snap.max_batch_items) ||
+      Number(firstPlayForm.delay_seconds) !== Number(snap.delay_seconds) ||
+      Number(firstPlayForm.interval_115_seconds) !== Number(snap.interval_115_seconds) ||
+      Number(firstPlayForm.interval_other_seconds) !== Number(snap.interval_other_seconds)
+    )
+  }
+
+  async function loadFirstPlayConfig(options?: { forceHydrate?: boolean }) {
     try {
       const res = await fetchPlaybackFirstPlayConfig()
+      const shouldHydrate = !firstPlayLoaded.value || Boolean(options?.forceHydrate) || !isFirstPlayFormDirty()
       firstPlayServerSnapshot.value = { ...res }
-      firstPlayForm.mediainfo_preprobe_enabled = Boolean(res.mediainfo_preprobe_enabled)
-      firstPlayForm.max_changed_strm_trigger = Number(res.max_changed_strm_trigger)
-      firstPlayForm.max_batch_items = Number(res.max_batch_items)
-      firstPlayForm.delay_seconds = Number(res.delay_seconds)
-      firstPlayForm.interval_115_seconds = Number(res.interval_115_seconds)
-      firstPlayForm.interval_other_seconds = Number(res.interval_other_seconds)
-      firstPlayForm.write_sidecar_json = Boolean(res.write_sidecar_json)
+      if (shouldHydrate) {
+        firstPlayForm.mediainfo_preprobe_enabled = Boolean(res.mediainfo_preprobe_enabled)
+        firstPlayForm.max_changed_strm_trigger = Number(res.max_changed_strm_trigger)
+        firstPlayForm.max_batch_items = Number(res.max_batch_items)
+        firstPlayForm.delay_seconds = Number(res.delay_seconds)
+        firstPlayForm.interval_115_seconds = Number(res.interval_115_seconds)
+        firstPlayForm.interval_other_seconds = Number(res.interval_other_seconds)
+        firstPlayForm.write_sidecar_json = Boolean(res.write_sidecar_json)
+      }
       firstPlayLoaded.value = true
     } catch {
       // ignore optional panel load error
+    }
+  }
+
+  async function handleSaveAccelAndFirstPlay() {
+    if (!canWrite.value || savingAccelAndFirstPlay.value) return
+    const tasks: Array<Promise<boolean>> = []
+    if (accelLoaded.value) {
+      tasks.push(
+        (async () => {
+          savingAccel.value = true
+          try {
+            const saved = await updatePlaybackAccelConfig({
+              head_cache_enabled: Boolean(accelForm.head_cache_enabled),
+              head_cache_mb_per_file: Number(accelForm.head_cache_mb_per_file),
+              head_cache_max_total_mb: Number(accelForm.head_cache_max_total_mb),
+              prefetch_chunks: Number(accelForm.prefetch_chunks),
+            })
+            accelServerSnapshot.value = { ...saved }
+            accelForm.head_cache_enabled = saved.head_cache_enabled
+            accelForm.head_cache_mb_per_file = saved.head_cache_mb_per_file
+            accelForm.head_cache_max_total_mb = saved.head_cache_max_total_mb
+            accelForm.prefetch_chunks = saved.prefetch_chunks
+            await loadAccelStats({ forceHydrate: true })
+            return true
+          } catch (err) {
+            toast.error(extractErrorMessage(err, '保存片头缓存配置失败'))
+            return false
+          } finally {
+            savingAccel.value = false
+          }
+        })(),
+      )
+    }
+    if (firstPlayServerSnapshot.value) {
+      const triggerLimit = Math.round(Number(firstPlayForm.max_changed_strm_trigger))
+      const batchItems = Math.round(Number(firstPlayForm.max_batch_items))
+      const delaySec = Number(firstPlayForm.delay_seconds)
+      const int115 = Number(firstPlayForm.interval_115_seconds)
+      const intOther = Number(firstPlayForm.interval_other_seconds)
+      if (
+        !Number.isFinite(triggerLimit) ||
+        !Number.isFinite(batchItems) ||
+        !Number.isFinite(delaySec) ||
+        !Number.isFinite(int115) ||
+        !Number.isFinite(intOther)
+      ) {
+        toast.error('请填写合法的首播预探测数字参数')
+        return
+      }
+      tasks.push(
+        (async () => {
+          savingFirstPlay.value = true
+          try {
+            const merged: PlaybackFirstPlayConfig = {
+              ...firstPlayServerSnapshot.value!,
+              mediainfo_preprobe_enabled: Boolean(firstPlayForm.mediainfo_preprobe_enabled),
+              write_sidecar_json: Boolean(firstPlayForm.write_sidecar_json),
+              max_changed_strm_trigger: triggerLimit,
+              max_batch_items: batchItems,
+              delay_seconds: delaySec,
+              interval_115_seconds: int115,
+              interval_other_seconds: intOther,
+            }
+            const saved = await updatePlaybackFirstPlayConfig(merged)
+            firstPlayServerSnapshot.value = { ...saved }
+            Object.assign(firstPlayForm, saved)
+            return true
+          } catch (err) {
+            toast.error(extractErrorMessage(err, '保存首播预探测配置失败'))
+            return false
+          } finally {
+            savingFirstPlay.value = false
+          }
+        })(),
+      )
+    }
+    if (!tasks.length) return
+    const results = await Promise.all(tasks)
+    if (results.every(Boolean)) {
+      toast.success('播放加速与首播秒开配置已全部保存')
     }
   }
 
@@ -472,125 +592,7 @@ export function useDl302State(props: Dl302SectionProps) {
   }
   watch(() => [route.query.tab, route.query.sub], ([t]) => applyRouteTab(t))
 
-  // ---------------- v2.39.12: 夸克播放策略 3 大板块场景与优缺点 + 一键预设 + 组合体检 ----------------
-  type QuarkPresetKey = 'lan_remux' | 'anti_limit_302' | 'multi_wan_smooth'
-
-  const QUARK_PRESETS: ReadonlyArray<{
-    key: QuarkPresetKey
-    title: string
-    badge: string
-    desc: string
-  }> = [
-    {
-      key: 'lan_remux',
-      title: '家庭内网看 4K 原盘',
-      badge: '画质无损',
-      desc: '内网走原画保杜比/原盘音轨，外网自动切超清转码 302 省上行带宽',
-    },
-    {
-      key: 'anti_limit_302',
-      title: '防下载限速全转码 302',
-      badge: '最省心推荐',
-      desc: '内外网全走夸克云端转码真 302，零下载额度消耗、不占 NAS 带宽',
-    },
-    {
-      key: 'multi_wan_smooth',
-      title: '多人外网兼顾流畅',
-      badge: '抗并发稳播',
-      desc: '优先转码流降码率，降级走网页窗口反代避开单号 TV 异地多 IP 风控',
-    },
-  ]
-
-  const QUARK_PLAY_MODE_GUIDES: Record<
-    'all_streaming' | 'wan_streaming' | 'download',
-    {
-      title: string
-      tags: { text: string; tone: 'emerald' | 'sky' | 'amber' }[]
-      scenario: string
-      pros: string
-      cons: string
-    }
-  > = {
-    all_streaming: {
-      title: '全场景转码 302（推荐）',
-      tags: [
-        { text: '省下载额度', tone: 'emerald' },
-        { text: '不占 NAS 带宽', tone: 'sky' },
-      ],
-      scenario: '日常看剧/综艺/动漫，追求起播快、不被夸克下载额度限速，且不想消耗 NAS 上行流量。',
-      pros: '内外网统一走夸克 TV method=streaming 真 307/302 直连，几乎不扣下载流量配额、不经 NAS 中转。',
-      cons: '非原盘封装（部分杜比视界/无损全景声/多音轨/外挂内封字幕可能被云端转码精简）；极少数刚上传新片或 .iso 无转码流需靠下方兜底策略。',
-    },
-    wan_streaming: {
-      title: '仅外网转码 302',
-      tags: [
-        { text: '内网杜比原盘', tone: 'emerald' },
-        { text: '外网真 302', tone: 'sky' },
-      ],
-      scenario: '在家电视/Apple TV 用 Infuse/Kodi 看 4K REMUX 原盘，出门手机/平板外网追剧兼顾省流量。',
-      pros: '内网（命中下方内网 CIDR）走原画流保留完整音轨字幕，外网自动切云端转码 302 避免卡顿与 NAS 上行打满。',
-      cons: '内网播放原画仍计入夸克下载通道额度（重度刷大体积原盘可能触发官方限速），需正确填写内网网段 CIDR。',
-    },
-    download: {
-      title: '原画下载（传统）',
-      tags: [
-        { text: '杜比/原盘无损', tone: 'emerald' },
-        { text: '会耗下载额度', tone: 'amber' },
-      ],
-      scenario: '极致画质党、家庭影音室高码率原盘/全景声，或云端尚未转码的蓝光 ISO/特殊封装资源。',
-      pros: '100% 原始文件比特流，完整保留杜比视界、DTS-HD/TrueHD、多音轨与内封特效字幕。',
-      cons: '消耗夸克下载通道流量额度（超额后易限速）；若回退到网页接口反代，会占用 NAS 出口带宽。',
-    },
-  }
-
-  const QUARK_API_GUIDES: Record<
-    'auto' | 'tv' | 'web',
-    { title: string; scenario: string; pros: string; cons: string }
-  > = {
-    auto: {
-      title: '自动（TV 优先 · 推荐）',
-      scenario: '绝大多数单人/家庭用户通用首选。',
-      pros: '账号已绑定 TV 扫码凭据时优先走 TV 接口拿免 Referer 高速直链，未绑或失效时自动平滑回退网页接口不中断。',
-      cons: '多地多人共享同一个夸克账号并发看原画时，TV 接口可能触发官方设备/IP 并发风控。',
-    },
-    tv: {
-      title: '仅 TV API',
-      scenario: '已完成夸克 TV 扫码授权，希望严格走 307 直连、彻底杜绝任何流量走 NAS 网页反代。',
-      pros: '链接不强绑网页 Referer，播放器 307 直连成功率高、基本不占 NAS 带宽。',
-      cons: '若账号 TV 凭据过期或未扫码则直接报错无回退；夸克官方对单账号 TV 端异地多 IP 并发更敏感，多人共享建议配多账号负载均衡。',
-    },
-    web: {
-      title: '仅网页反代',
-      scenario: '未扫 TV 码（仅有网页 Cookie），或多人多地共享同一账号希望绕开 TV 端并发风控。',
-      pros: '仅需普通网页 Cookie，多端通过 NAS 统一出口访问，规避单号异地多 IP 触发 TV 设备风控。',
-      cons: '夸克网页直链强制校验 Cookie 与 Referer，必须经 NAS 流式反代转发，会消耗 NAS 本地上下行带宽。',
-    },
-  }
-
-  const QUARK_TRANSPORT_GUIDES: Record<
-    'auto' | 'proxy' | 'redirect',
-    { title: string; scenario: string; pros: string; cons: string }
-  > = {
-    auto: {
-      title: '自动（推荐）',
-      scenario: '默认最佳实践：智能区分接口特性与客户端兼容性。',
-      pros: 'TV 直链自动 307 零中转，网页直链自动走 Range 窗口反代注入 Cookie/Referer + 片头缓存加速首帧。',
-      cons: '不同账号类型行为略有差异（可在下方「播放记录」一眼看到实际命中的是 302 还是反代）。',
-    },
-    proxy: {
-      title: '强制窗口反代',
-      scenario: '播放器较挑剔（电视内置播放器/旧版 Kodi/浏览器网页播放），或多人异地共享需统一收口到 NAS 出口 IP。',
-      pros: '兼容几乎全部播放器，支持片头片尾内存快缓与 Seek 加速，所有请求从 NAS 单 IP 发出减少多地风控。',
-      cons: '视频流全程经过 NAS 转发，受 NAS 带宽与 CPU 约束，高码率 4K 多路并发时对带宽要求较高。',
-    },
-    redirect: {
-      title: '强制 307 直链',
-      scenario: '确定使用 TV API 且播放器支持 307 跳转（Infuse / VidHub / 爆米花 / MPV），希望 NAS 带宽占用绝对为 0。',
-      pros: 'NAS 仅返回几百字节 307 跳转头，完全不中转媒体流，带宽零开销。',
-      cons: '若上方取链接口落到网页接口，外部播放器因缺失夸克 Cookie/Referer 极易直接 403 播不了。',
-    },
-  }
-
+  // ---------------- v2.39.12 / v3.0.0: 夸克/UC 播放策略（静态文案已拆至 dl302Guides.ts） ----------------
   function applyQuarkPreset(key: QuarkPresetKey) {
     if (!canWrite.value) return
     if (key === 'lan_remux') {
@@ -661,6 +663,9 @@ export function useDl302State(props: Dl302SectionProps) {
     dl2_strm_drives: ['cloud189'] as string[],
     dl2_route_strategy: 'priority' as 'priority' | 'weighted_rr' | 'smart' | 'sticky_ip',
     dl2_prefer_cached_account: true,
+    dl2_default_master_policy: 'master_fallback_only' as 'master_fallback_only' | 'master_storage_only' | 'master_active',
+    dl2_sticky_scope: 'auto' as 'auto' | 'client_ip' | 'client_ip_path' | 'device_id',
+    dl2_jit_timeout_sec: 10,
     quark_download_api: 'auto' as 'auto' | 'tv' | 'web',
     quark_intranet_transport: 'auto' as 'auto' | 'redirect' | 'proxy',
     pan123_transport: 'wan_proxy' as 'redirect' | 'proxy' | 'wan_proxy',
@@ -669,6 +674,7 @@ export function useDl302State(props: Dl302SectionProps) {
     quark_lan_default_quality: '4k' as '4k' | 'super' | 'high' | 'low',
     quark_wan_default_quality: 'super' as '4k' | 'super' | 'high' | 'low',
     quark_streaming_fallback: 'fallback_raw' as 'fallback_raw' | 'strict',
+    quark_m3u8_policy: 'auto' as 'auto' | 'allow' | 'fallback_raw',
     dl2_url_token: '',
     strm_enabled: true,
     strm_mode: 'auto' as 'auto' | 'independent',
@@ -678,7 +684,7 @@ export function useDl302State(props: Dl302SectionProps) {
     strm_include_cas_root_dir: false,
     strm_embed_fid_anchor: true,
     strm_mirror_sidecars: false,
-    strm_auto_refresh_media: false,
+    strm_auto_refresh_media: true,
     strm_source_priority: 'video_first' as 'video_first' | 'cas_first',
   })
 
@@ -698,27 +704,10 @@ export function useDl302State(props: Dl302SectionProps) {
   async function copyDl2UrlToken() {
     const tok = form.dl2_url_token.trim()
     if (!tok) return
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(tok)
-        toast.success('已复制播放直链 Token')
-        return
-      }
-      const ta = document.createElement('textarea')
-      ta.value = tok
-      ta.setAttribute('readonly', '')
-      ta.style.position = 'fixed'
-      ta.style.opacity = '0'
-      document.body.appendChild(ta)
-      ta.select()
-      const ok = document.execCommand('copy')
-      document.body.removeChild(ta)
-      if (ok) {
-        toast.success('已复制播放直链 Token')
-      } else {
-        toast.error('复制失败，请手动选中复制')
-      }
-    } catch {
+    const ok = await copyToClipboard(tok)
+    if (ok) {
+      toast.success('已复制播放直链 Token')
+    } else {
       toast.error('复制失败，请手动选中复制')
     }
   }
@@ -740,7 +729,7 @@ export function useDl302State(props: Dl302SectionProps) {
       value: 'weighted_rr' as const,
       label: '平滑加权轮询 (SWRR)',
       badge: '负载均衡',
-      desc: '按各账号播放权重 (0–100) 平滑分摊并发播放压力（多副本池下自动按客户端 IP 粘性防挤单号）；权重 0 仅作故障备胎。',
+      desc: '按各账号播放权重 (0–100) 平滑分摊并发播放压力（多副本池下自动按客户端 IP 粘性防挤单号）；权重 0 仅在其余号全挂时作备用兜底。',
     },
     {
       value: 'smart' as const,
@@ -823,6 +812,35 @@ export function useDl302State(props: Dl302SectionProps) {
   }
   const savingStrm = ref(false)
   const generatingStrm = ref(false)
+  const strmControlCardExpanded = ref(false)
+  const strmFocusTarget = ref<{ field: 'root' | 'prefix'; seq: number } | null>(null)
+  let strmFocusSeq = 0
+
+  function expandAndFocusStrmConfig(field: 'root' | 'prefix') {
+    strmControlCardExpanded.value = true
+    strmFocusTarget.value = { field, seq: ++strmFocusSeq }
+  }
+
+  function guardStrmBeforeSync(): boolean {
+    if (!configLoaded.value) return true
+    const windowHostname = typeof window !== 'undefined' ? window.location.hostname : ''
+    const check = checkStrmPreSyncGuard({
+      rootDir: form.strm_root_dir,
+      prefixUrl: form.strm_prefix_url,
+      savedRootDir: savedStrmSnapshot.strm_root_dir,
+      savedPrefixUrl: savedStrmSnapshot.strm_prefix_url,
+      windowHostname,
+    })
+    if (!check.ok) {
+      expandAndFocusStrmConfig(check.focusField)
+      toast.error(check.errorMessage)
+      return false
+    }
+    if (check.localhostWarning) {
+      toast.info(check.localhostWarning)
+    }
+    return true
+  }
   const savingSidecarPrefs = ref(false)
   const mirroringSidecars = ref(false)
   const stoppingSidecars = ref(false)
@@ -841,7 +859,7 @@ export function useDl302State(props: Dl302SectionProps) {
     strm_prefix_url: '',
     strm_include_cas_root_dir: false,
     strm_embed_fid_anchor: true,
-    strm_auto_refresh_media: false,
+    strm_auto_refresh_media: true,
     strm_source_priority: 'video_first' as 'video_first' | 'cas_first',
   })
   const lastStrmSaveTriggeredRebuild = ref(false)
@@ -1039,19 +1057,25 @@ export function useDl302State(props: Dl302SectionProps) {
     }
   }
 
-  function addProxyTarget() {
+  function addProxyTarget(preset?: { name?: string; type?: string; target_url?: string }) {
+    const usedPorts = new Set(proxyTargets.value.map((t) => String(t.listen_addr || '').trim()))
+    let port = 8097
+    while (usedPorts.has(`:${port}`) && port < 8120) port += 1
+    const rawType = String(preset?.type || 'emby').toLowerCase()
+    const mappedType = rawType === 'fnv' ? 'fnv' : rawType === 'jellyfin' ? 'jellyfin' : 'emby'
     proxyTargets.value.push({
       id: '',
-      name: 'Emby 302 反代',
-      type: 'emby',
-      target_url: '',
-      listen_addr: ':8097',
+      name: preset?.name ? `${preset.name} 302 反代` : 'Emby 302 反代',
+      type: mappedType as ProxyTarget['type'],
+      target_url: preset?.target_url || '',
+      listen_addr: `:${port}`,
       path_offset: 0,
       strm_path_map: '',
       rewrite_playback_info: true,
       bypass_intranet: false,
       bypass_cidrs: [],
       _bypass_cidrs_text: '',
+      block_download_endpoints: false,
       enabled: true,
       _key: ++proxyTargetKeySeq,
     })
@@ -1060,6 +1084,126 @@ export function useDl302State(props: Dl302SectionProps) {
   function removeProxyTarget(index: number) {
     proxyTargets.value.splice(index, 1)
   }
+
+  const savedProxySnapshot = ref('')
+  const savedRoutesSnapshot = ref('')
+  const savedStrmMirrorSidecars = ref(false)
+
+  function buildProxySnapshot(): string {
+    return JSON.stringify({
+      intranet_cidrs_text: form.intranet_cidrs_text,
+      targets: proxyTargets.value.map((t) => ({
+        name: t.name,
+        type: t.type,
+        target_url: t.target_url,
+        listen_addr: t.listen_addr,
+        path_offset: Number(t.path_offset || 0),
+        strm_path_map: String(t.strm_path_map || ''),
+        rewrite_playback_info: Boolean(t.rewrite_playback_info),
+        bypass_intranet: Boolean(t.bypass_intranet),
+        _bypass_cidrs_text: String(t._bypass_cidrs_text || ''),
+        block_download_endpoints: Boolean(t.block_download_endpoints),
+        enabled: Boolean(t.enabled),
+      })),
+    })
+  }
+
+  function buildRoutesSnapshot(): string {
+    return JSON.stringify({
+      auto_balance: Boolean(form.auto_balance),
+      cas_root_dir: String(form.cas_root_dir || ''),
+      cas_workers: Number(form.cas_workers || 4),
+      copy_download_mode: form.copy_download_mode,
+      dl2_strm_drives: [...form.dl2_strm_drives].sort(),
+      dl2_route_strategy: form.dl2_route_strategy,
+      dl2_prefer_cached_account: Boolean(form.dl2_prefer_cached_account),
+      dl2_default_master_policy: form.dl2_default_master_policy,
+      dl2_sticky_scope: form.dl2_sticky_scope,
+      dl2_jit_timeout_sec: Number(form.dl2_jit_timeout_sec || 10),
+      pan123_transport: form.pan123_transport,
+      quark_download_api: form.quark_download_api,
+      quark_intranet_transport: form.quark_intranet_transport,
+      quark_play_mode: form.quark_play_mode,
+      quark_wan_streaming_enabled: Boolean(form.quark_wan_streaming_enabled),
+      quark_lan_default_quality: form.quark_lan_default_quality,
+      quark_wan_default_quality: form.quark_wan_default_quality,
+      quark_streaming_fallback: form.quark_streaming_fallback,
+      quark_m3u8_policy: form.quark_m3u8_policy,
+      dl2_url_token: form.dl2_url_token,
+    })
+  }
+
+  function isStrmFormDirty(): boolean {
+    if (!configLoaded.value) return false
+    return (
+      Boolean(form.strm_enabled) !== Boolean(savedStrmSnapshot.strm_enabled) ||
+      form.strm_mode !== savedStrmSnapshot.strm_mode ||
+      form.strm_layout !== savedStrmSnapshot.strm_layout ||
+      (form.strm_root_dir.trim() || '/strm') !== (savedStrmSnapshot.strm_root_dir.trim() || '/strm') ||
+      form.strm_prefix_url.trim() !== savedStrmSnapshot.strm_prefix_url.trim() ||
+      Boolean(form.strm_include_cas_root_dir) !== Boolean(savedStrmSnapshot.strm_include_cas_root_dir) ||
+      Boolean(form.strm_embed_fid_anchor) !== Boolean(savedStrmSnapshot.strm_embed_fid_anchor) ||
+      Boolean(form.strm_mirror_sidecars) !== Boolean(savedStrmMirrorSidecars.value) ||
+      Boolean(form.strm_auto_refresh_media) !== Boolean(savedStrmSnapshot.strm_auto_refresh_media) ||
+      form.strm_source_priority !== savedStrmSnapshot.strm_source_priority
+    )
+  }
+
+  type SubPanelDirtyEntry = {
+    isDirty: () => boolean
+    discard?: () => void
+  }
+  const subPanelDirtyEntries = ref<Map<symbol, SubPanelDirtyEntry>>(new Map())
+
+  function registerSubPanelDirty(entry: SubPanelDirtyEntry): () => void {
+    const token = Symbol('dl302-sub-dirty')
+    const next = new Map(subPanelDirtyEntries.value)
+    next.set(token, entry)
+    subPanelDirtyEntries.value = next
+    return () => {
+      const cur = new Map(subPanelDirtyEntries.value)
+      cur.delete(token)
+      subPanelDirtyEntries.value = cur
+    }
+  }
+
+  const lastLoadedConfig = ref<DL302Config | null>(null)
+
+  function discardUnsavedChanges(): void {
+    for (const entry of subPanelDirtyEntries.value.values()) {
+      try {
+        if (entry.isDirty()) {
+          entry.discard?.()
+        }
+      } catch {
+        // ignore child discard error
+      }
+    }
+    if (accelServerSnapshot.value) {
+      accelForm.head_cache_enabled = accelServerSnapshot.value.head_cache_enabled
+      accelForm.head_cache_mb_per_file = accelServerSnapshot.value.head_cache_mb_per_file
+      accelForm.head_cache_max_total_mb = accelServerSnapshot.value.head_cache_max_total_mb
+      accelForm.prefetch_chunks = accelServerSnapshot.value.prefetch_chunks
+    }
+    if (firstPlayServerSnapshot.value) {
+      Object.assign(firstPlayForm, firstPlayServerSnapshot.value)
+    }
+    if (lastLoadedConfig.value) {
+      applyConfig(JSON.parse(JSON.stringify(lastLoadedConfig.value)))
+    }
+  }
+
+  const hasUnsavedChanges = computed(() => {
+    for (const entry of subPanelDirtyEntries.value.values()) {
+      if (entry.isDirty()) return true
+    }
+    if (!configLoaded.value) return false
+    if (isAccelFormDirty() || isFirstPlayFormDirty()) return true
+    if (savedRoutesSnapshot.value && buildRoutesSnapshot() !== savedRoutesSnapshot.value) return true
+    if (savedProxySnapshot.value && buildProxySnapshot() !== savedProxySnapshot.value) return true
+    if (isStrmFormDirty()) return true
+    return false
+  })
 
   const casSubmitting = reactive<Record<number, boolean>>({})
   const casActionLoading = reactive<Record<string, boolean>>({})
@@ -1091,6 +1235,7 @@ export function useDl302State(props: Dl302SectionProps) {
   }
 
   function applyConfig(data: DL302Config) {
+    lastLoadedConfig.value = JSON.parse(JSON.stringify(data))
     configLoaded.value = true
     form.intranet_cidrs_text = Array.isArray(data.intranet_cidrs) ? data.intranet_cidrs.filter(Boolean).join('\n') : ''
     form.auto_balance = Boolean(data.auto_balance)
@@ -1108,6 +1253,20 @@ export function useDl302State(props: Dl302SectionProps) {
         ? data.dl2_route_strategy
         : 'priority'
     form.dl2_prefer_cached_account = data.dl2_prefer_cached_account !== false
+    form.dl2_default_master_policy =
+      data.dl2_default_master_policy === 'master_storage_only' || data.dl2_default_master_policy === 'master_active'
+        ? data.dl2_default_master_policy
+        : 'master_fallback_only'
+    form.dl2_sticky_scope =
+      data.dl2_sticky_scope === 'client_ip' ||
+      data.dl2_sticky_scope === 'client_ip_path' ||
+      data.dl2_sticky_scope === 'device_id'
+        ? data.dl2_sticky_scope
+        : 'auto'
+    form.dl2_jit_timeout_sec =
+      Number.isFinite(Number(data.dl2_jit_timeout_sec)) && Number(data.dl2_jit_timeout_sec) >= 3
+        ? Math.min(30, Math.max(3, Math.round(Number(data.dl2_jit_timeout_sec))))
+        : 10
     form.quark_download_api =
       data.quark_download_api === 'tv' || data.quark_download_api === 'web'
         ? data.quark_download_api
@@ -1140,6 +1299,10 @@ export function useDl302State(props: Dl302SectionProps) {
         ? data.quark_wan_default_quality
         : 'super'
     form.quark_streaming_fallback = data.quark_streaming_fallback === 'strict' ? 'strict' : 'fallback_raw'
+    form.quark_m3u8_policy =
+      data.quark_m3u8_policy === 'allow' || data.quark_m3u8_policy === 'fallback_raw'
+        ? data.quark_m3u8_policy
+        : 'auto'
     form.dl2_url_token = String(data.dl2_url_token || '')
     savedDl2UrlToken.value = form.dl2_url_token.trim()
     form.strm_enabled = Boolean(data.strm_enabled)
@@ -1196,13 +1359,22 @@ export function useDl302State(props: Dl302SectionProps) {
           bypass_intranet: Boolean(t.bypass_intranet),
           bypass_cidrs: bypassCidrs,
           _bypass_cidrs_text: bypassCidrs.join('\n'),
+          block_download_endpoints: Boolean(t.block_download_endpoints),
           _key: ++proxyTargetKeySeq,
         }
       })
     }
+    savedRoutesSnapshot.value = buildRoutesSnapshot()
+    savedProxySnapshot.value = buildProxySnapshot()
+    savedStrmMirrorSidecars.value = Boolean(form.strm_mirror_sidecars)
   }
 
   async function loadPage() {
+    if (props.mode === 'analytics') {
+      stopPoller()
+      loading.value = false
+      return
+    }
     stopPoller()
     loading.value = true
     try {
@@ -1459,16 +1631,6 @@ export function useDl302State(props: Dl302SectionProps) {
     taskDialog.open = true
   }
 
-  // --- CIDR parse ---
-  function parseCIDRText(text: string): string[] | null {
-    const parts = String(text || '')
-      .split(/[\r\n,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (!parts.length) return null
-    return Array.from(new Set(parts))
-  }
-
   // --- section saves ---
   async function saveProxy() {
     if (!canWrite.value || !configLoaded.value) return
@@ -1483,6 +1645,7 @@ export function useDl302State(props: Dl302SectionProps) {
           path_offset: Number.isFinite(rawOff) ? Math.trunc(rawOff) : 0,
           bypass_intranet: Boolean(rest.bypass_intranet),
           bypass_cidrs: parseCIDRText(_bypass_cidrs_text) || [],
+          block_download_endpoints: Boolean(rest.block_download_endpoints),
         }
       })
       const data = await patchDL302Config({
@@ -1513,6 +1676,9 @@ export function useDl302State(props: Dl302SectionProps) {
         dl2_strm_drives: [...form.dl2_strm_drives],
         dl2_route_strategy: form.dl2_route_strategy,
         dl2_prefer_cached_account: Boolean(form.dl2_prefer_cached_account),
+        dl2_default_master_policy: form.dl2_default_master_policy,
+        dl2_sticky_scope: form.dl2_sticky_scope,
+        dl2_jit_timeout_sec: Math.min(30, Math.max(3, Math.round(Number(form.dl2_jit_timeout_sec) || 10))),
         quark_download_api: form.quark_download_api,
         quark_intranet_transport: form.quark_intranet_transport,
         pan123_transport: form.pan123_transport,
@@ -1521,6 +1687,7 @@ export function useDl302State(props: Dl302SectionProps) {
         quark_lan_default_quality: form.quark_lan_default_quality,
         quark_wan_default_quality: form.quark_wan_default_quality,
         quark_streaming_fallback: form.quark_streaming_fallback,
+        quark_m3u8_policy: form.quark_m3u8_policy,
         dl2_url_token: nextToken,
       })
       applyConfig(data)
@@ -1812,6 +1979,7 @@ export function useDl302State(props: Dl302SectionProps) {
   }
   async function handleGenerateStrm() {
     if (!canWrite.value) return
+    if (!guardStrmBeforeSync()) return
     generatingStrm.value = true
     try {
       const result: DL302StrmGenerateResult = await generateDL302Strm({ mode: form.strm_mode, persist_prefix_if_empty: true })
@@ -2335,6 +2503,7 @@ export function useDl302State(props: Dl302SectionProps) {
     opts?: { forceEmptyOverwrite?: boolean },
   ) {
     if (!canWrite.value) return
+    if (!guardStrmBeforeSync()) return
     const parsedInterval = Number(strmScanIntervalSec.value.trim())
     const validInterval =
       strmScanIntervalSec.value.trim() !== '' && Number.isFinite(parsedInterval) && parsedInterval > 0
@@ -2397,7 +2566,7 @@ export function useDl302State(props: Dl302SectionProps) {
       void pollSidecarMirrorStatus(false)
       strmLongJob.restoreIfActive()
     }
-    if (props.mode === 'analytics' || props.mode === 'full') {
+    if (props.mode === 'full') {
       void loadDl2Stats()
     }
   })
@@ -2444,8 +2613,13 @@ export function useDl302State(props: Dl302SectionProps) {
     firstPlayServerSnapshot,
     firstPlayForm,
     savingFirstPlay,
+    savingAccelAndFirstPlay,
     loadFirstPlayConfig,
     handleSaveFirstPlay,
+    handleSaveAccelAndFirstPlay,
+    hasUnsavedChanges,
+    registerSubPanelDirty,
+    discardUnsavedChanges,
     strmHealthResult,
     strmLongJob,
     handleTabSelect,
@@ -2476,6 +2650,9 @@ export function useDl302State(props: Dl302SectionProps) {
     casEngine,
     savingStrm,
     generatingStrm,
+    strmControlCardExpanded,
+    strmFocusTarget,
+    expandAndFocusStrmConfig,
     PROXY_TYPE_OPTIONS,
     proxyTargets,
     reverseProxyStatus,

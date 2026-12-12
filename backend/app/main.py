@@ -90,6 +90,27 @@ class _NormalizeApiTrailingSlashMiddleware:
         await self.app(scope, receive, send)
 
 
+def _push_initial_dataplane_snapshot() -> None:
+    from app.services import uds_control_service as _uds
+
+    _uds.push_dataplane_snapshot()
+
+
+def _reset_process_shutdown_latches() -> None:
+    """Wave 0 纯内存复位：防止同进程多次启停 lifespan 时残留停机哨兵拦截站内直推/局部刷新/伴随镜像。"""
+    for _label, _mod_path, _fn_name in (
+        ("internal_hook", "app.services.monitor_organize.internal_hook", "reset_internal_hook_state"),
+        ("media_refresh", "app.services.dl302_strm_parts.media_refresh", "reset_media_refresh_shutdown"),
+        ("sidecar_mirror", "app.services.dl302_strm_parts.sidecar_mirror", "reset_sidecar_mirror_shutdown"),
+    ):
+        try:
+            import importlib
+
+            getattr(importlib.import_module(_mod_path), _fn_name)()
+        except Exception as _exc:
+            logger.debug("Wave 0 复位停机哨兵忽略 (%s): %s", _label, _exc)
+
+
 def create_app(app_role: str | None = None) -> FastAPI:
     from app.services import core_client as _core_client
     from app.services.playback_sync import (
@@ -99,10 +120,9 @@ def create_app(app_role: str | None = None) -> FastAPI:
     )
 
     role = str(app_role or get_app_role()).strip().lower()
-    if role not in {"all", "control", "playback"}:
+    if role not in {"all", "control"}:
         role = "all"
     local_core_ready = _core_client.is_local_core_available()
-    split_playback = role == "control" and is_dual_process_enabled() and local_core_ready
 
     setup_logging()
     _prepare_db_environment()
@@ -112,74 +132,8 @@ def create_app(app_role: str | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        if role == "playback":
-            if not local_core_ready:
-                logger.warning("playback 角色未检测到本地核心模块（dl2_redirect 缺失），仅启动健康检查与 503 兜底路由")
-                yield
-                return
-            # v2.46.1 / v2.60.0 (M-2): 纯播放数据面（:8001）不跑迁移/定时调度/扫盘/STRM，
-            # 显式等待 dl302_settings 表就绪（而非仅 SELECT 1），再只读启动播放反代与 5s 轻量配置监听
-            import time as _time
-            from sqlalchemy import text as _sa_text
-
-            deadline = _time.monotonic() + 20.0
-            while _time.monotonic() < deadline:
-                try:
-                    with SessionLocal() as _pdb:
-                        _pdb.execute(_sa_text("SELECT id FROM dl302_settings LIMIT 1"))
-                    break
-                except Exception as _wait_exc:
-                    logger.debug("playback role waiting for dl302_settings ready: %s", _wait_exc)
-                    _time.sleep(0.5)
-            try:
-                from app.services.diagnostics import restore_diagnostic_mode_on_startup
-
-                with SessionLocal() as _pdb:
-                    restore_diagnostic_mode_on_startup(_pdb)
-            except Exception as e:
-                logger.debug("播放面恢复诊断模式跳过: %s", e)
-            try:
-                from app.services import dl2_reverse_proxy
-
-                if dl2_reverse_proxy.is_reverse_proxy_enabled():
-                    dl2_reverse_proxy.reload_reverse_proxy()
-            except Exception as e:
-                logger.warning("播放面反代 302 插件启动失败: %s", e)
-            try:
-                from app.services import playback_accel
-
-                playback_accel.refresh_accel_config_from_db()
-            except Exception as e:
-                logger.debug("播放面预加载 playback_accel 配置跳过: %s", e)
-            try:
-                _core_client.reconcile_zombie_cas_tasks_on_startup()
-            except Exception as e:
-                logger.debug("播放面 CAS 僵尸任务启动自愈跳过: %s", e)
-            playback_state_watcher.start()
-            yield
-            playback_state_watcher.stop()
-            try:
-                from app.services import dl2_reverse_proxy
-
-                dl2_reverse_proxy.stop_reverse_proxy()
-            except Exception as e:
-                logger.debug("播放面反代 302 插件关闭异常: %s", e)
-            try:
-                from app.services.dl2_stream_proxy import shutdown_stream_proxy_client
-
-                await shutdown_stream_proxy_client()
-            except Exception as e:
-                logger.debug("播放面流式代理异步客户端关闭异常: %s", e)
-            # m-05: 播放面进程 (:8001) 停机同步收口后台作业引擎（Webhook/边缘告警线程），防止非优雅残留
-            try:
-                from app.services.background_jobs import background_job_manager
-
-                background_job_manager.shutdown(wait_seconds=3.0)
-            except Exception as e:
-                logger.debug("播放面后台作业管理器关闭异常: %s", e)
-            return
-
-        # Wave 0 (T=0s, yield 前): 仅执行迁移、权限/遗留脱敏、脏锁/中断态清理与纯只读反代加载
+        # Wave 0 (T=0s, yield 前): 仅执行迁移、权限/遗留脱敏与脏锁/中断态清理
+        _reset_process_shutdown_latches()
         _run_db_migrations_if_needed()
         try:
             with SessionLocal() as db:
@@ -211,14 +165,6 @@ def create_app(app_role: str | None = None) -> FastAPI:
                 reconcile_zombie_cas_tasks_wave0()
             except Exception as e:
                 logger.warning("Wave 0 CAS 僵尸任务自愈失败: %s", e, exc_info=True)
-        if not split_playback and local_core_ready:
-            try:
-                from app.services import dl2_reverse_proxy
-
-                if dl2_reverse_proxy.is_reverse_proxy_enabled():
-                    dl2_reverse_proxy.reload_reverse_proxy()
-            except Exception as e:
-                logger.warning("可选纯 Python 反代 302 插件启动失败: %s", e)
 
         # Wave 1 (T+3~8s) & Wave 2 (T+20~45s): 经轻量开机编排器错峰启动，彻底消除冷启前 60s SQLite 写锁惊群
         from app.services.startup_sequencer import StartupStep, startup_sequencer
@@ -243,34 +189,22 @@ def create_app(app_role: str | None = None) -> FastAPI:
             StartupStep(name="telegram_user_monitor", wave=1, delay_seconds=4.0, fn=_start_tg_user_monitor),
             StartupStep(name="local_monitor_watcher", wave=1, delay_seconds=5.0, fn=_start_local_monitor_watcher),
         ]
-        if _core_client.get_core_mode() == "external":
-            wave_steps.append(
-                StartupStep(
-                    name="cas_zombie_reconcile",
-                    wave=1,
-                    delay_seconds=5.5,
-                    fn=_core_client.reconcile_zombie_cas_tasks_on_startup,
-                )
-            )
+        core_mode = _core_client.get_core_mode()
+        if core_mode == "inprocess":
+            wave_steps.append(StartupStep(name="dataplane_snapshot_warmup", wave=1, delay_seconds=1.0, fn=_push_initial_dataplane_snapshot))
+        elif core_mode == "external":
+            wave_steps.append(StartupStep(name="cas_zombie_reconcile", wave=1, delay_seconds=5.5, fn=_core_client.reconcile_zombie_cas_tasks_on_startup))
         if bool(getattr(settings, "scheduler_enabled", True)):
-            wave_steps.append(
-                StartupStep(name="task_scheduler", wave=1, delay_seconds=8.0, fn=task_scheduler_manager.start)
-            )
+            wave_steps.append(StartupStep(name="task_scheduler", wave=1, delay_seconds=8.0, fn=task_scheduler_manager.start))
+        from app.services import startup_sequencer as _sq
         wave_steps.extend(
             [
-                StartupStep(name="life_115_realtime_daemon", wave=2, delay_seconds=20.0, fn=_start_life_115_daemon),
-                StartupStep(
-                    name="recover_lsdir_scans",
-                    wave=2,
-                    delay_seconds=30.0,
-                    fn=recover_incomplete_drive_account_lsdir_scans,
-                ),
-                StartupStep(
-                    name="recover_static_scans",
-                    wave=2,
-                    delay_seconds=45.0,
-                    fn=recover_incomplete_drive_account_static_scans,
-                ),
+                StartupStep(name="life_115_realtime_daemon", wave=2, delay_seconds=20.0, fn=_start_life_115_daemon, should_run=_sq.should_run_wave2_life_115),
+                StartupStep(name="recover_lsdir_scans", wave=2, delay_seconds=30.0, fn=recover_incomplete_drive_account_lsdir_scans, should_run=_sq.should_run_wave2_recover_lsdir),
+                StartupStep(name="migrate_strm_manifest_to_db", wave=2, delay_seconds=35.0, fn=_sq.run_wave2_strm_manifest_migration_step, should_run=_sq.should_run_wave2_strm_manifest_migration),
+                StartupStep(name="migrate_dl302_db_to_primary", wave=2, delay_seconds=38.0, fn=_sq.run_wave2_dl302_db_migration_step, should_run=_sq.should_run_wave2_dl302_db_migration),
+                StartupStep(name="playback_replica_maintenance", wave=2, delay_seconds=42.0, fn=_core_client.start_playback_replica_maintenance),
+                StartupStep(name="recover_static_scans", wave=2, delay_seconds=45.0, fn=recover_incomplete_drive_account_static_scans, should_run=_sq.should_run_wave2_recover_static_scans),
             ]
         )
         startup_sequencer.start(wave_steps)
@@ -279,13 +213,10 @@ def create_app(app_role: str | None = None) -> FastAPI:
             startup_sequencer.stop(wait_seconds=1.0)
         except Exception as e:
             logger.debug("开机错峰编排器停止异常: %s", e)
-        if not split_playback and local_core_ready:
-            try:
-                from app.services import dl2_reverse_proxy
-
-                dl2_reverse_proxy.stop_reverse_proxy()
-            except Exception as e:
-                logger.debug("可选纯 Python 反代 302 插件关闭异常: %s", e)
+        try:
+            _core_client.stop_playback_replica_maintenance()
+        except Exception as e:
+            logger.debug("副本周期维护停止异常: %s", e)
         try:
             from app.services.lsdir_engine.life_115_daemon import life_115_realtime_daemon
 
@@ -326,18 +257,10 @@ def create_app(app_role: str | None = None) -> FastAPI:
         except Exception as e:
             logger.debug("出网探测调度协调器关闭异常: %s", e)
         try:
-            from app.services.cache_freshness_coordinator import shutdown_coordinator
-
-            shutdown_coordinator()
+            from app.services.cache_freshness_coordinator import shutdown_coordinator; from app.services.notifications.sender import clear_window_aggregated_notifications
+            clear_window_aggregated_notifications(); shutdown_coordinator()
         except Exception as e:
-            logger.debug("缓存新鲜度协调器关闭异常: %s", e)
-        if local_core_ready:
-            try:
-                from app.services.dl2_stream_proxy import shutdown_stream_proxy_client
-
-                await shutdown_stream_proxy_client()
-            except Exception as e:
-                logger.debug("流式代理异步客户端关闭异常: %s", e)
+            logger.debug("缓存/通知聚合定时器关闭异常: %s", e)
         for _shutdown_label, _mod_path, _fn_name in (
             ("library_repair", "app.services.library_repair.service", "shutdown_library_repair_executor"),
             ("dl302_strm", "app.services.dl302_strm", "shutdown_strm_sync_executor"),
@@ -426,39 +349,17 @@ def create_app(app_role: str | None = None) -> FastAPI:
     from app.api.routes.drive_provider_internal import router as drive_provider_internal_router
     from app.api.routes.health import router as health_router
 
-    if role == "playback":
-        # v2.46.1 / v2.61.0: 独立播放数据面仅挂载健康探针、/internal/v1/*、/api/dl2/*、/dl2/*、/dl/* 与 /dav/*
-        app.include_router(health_router, prefix=settings.api_prefix)
-        if local_core_ready:
-            from app.api.routes.core_internal import router as core_internal_router
-            from app.api.routes.dl2 import router as dl2_router, stats_router as dl2_stats_router
-            from app.api.routes.dl2_probe import router as dl2_probe_router
-            from app.api.routes.webdav import router as webdav_router
-
-            app.include_router(core_internal_router, prefix="/internal/v1")
-            app.include_router(dl2_stats_router, prefix=f"{settings.api_prefix}/dl2")
-            app.include_router(dl2_probe_router, prefix=f"{settings.api_prefix}/dl2")
-            app.include_router(dl2_router)
-            app.include_router(webdav_router)
-        else:
-            from app.api.routes.core_absent_fallback import router as core_absent_router
-
-            app.include_router(core_absent_router)
-        return app
-
     app.include_router(api_router, prefix=settings.api_prefix)
     app.include_router(drive_provider_internal_router, prefix="/api/internal/drive-provider/v1")
     if local_core_ready:
-        from app.api.routes.core_internal import router as core_internal_router
         from app.api.routes.dl2 import router as dl2_router, stats_router as dl2_stats_router
         from app.api.routes.dl2_probe import router as dl2_probe_router
-        from app.api.routes.webdav import router as webdav_router
+        from app.api.routes.uds_control import router as uds_control_router
 
         app.include_router(dl2_stats_router, prefix=f"{settings.api_prefix}/dl2", tags=["dl2"])
         app.include_router(dl2_probe_router, prefix=f"{settings.api_prefix}/dl2", tags=["dl2"])
-        app.include_router(core_internal_router, prefix="/internal/v1")
+        app.include_router(uds_control_router, prefix="/uds/v1")
         app.include_router(dl2_router)
-        app.include_router(webdav_router)
     else:
         from app.api.routes.core_absent_fallback import router as core_absent_router
 

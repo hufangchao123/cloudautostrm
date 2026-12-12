@@ -31,12 +31,21 @@ from typing import Any
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.path_utils import escape_like as _escape_like
+
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.monitor_file_record import MonitorFileRecord
 from app.models.strm_scrape import StrmScrapeItem
 from app.services import operation_logs
 from app.services.dl302_strm import load_effective_strm_config
+from app.services.emby_webhook_deep_delete import (
+    handle_deep_delete_event,
+    list_recent_webhook_events,
+    record_webhook_event,
+    try_acquire_delete_debounce,
+    validate_emby_webhook_config_dict,
+)
 from app.services.library_delete import delete_work
 from app.services.media_sync_hooks import prune_dead_strm_scrape_items
 from app.services.system_settings import get_or_create_system_config
@@ -57,20 +66,15 @@ def _defaults() -> dict[str, Any]:
         "token": "",
         "mode": "clean_cache_only",
         "library_ids": [],
+        "path_mappings": [],
         "debounce_seconds": DEFAULT_DEBOUNCE_SECONDS,
-        "dry_run": True,
+        "dry_run": False,
     }
 
 
 def _record_last_event(*, event: str, action: str, detail: str, work_path: str = "") -> None:
     global _LAST_EVENT
-    _LAST_EVENT = {
-        "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "event": str(event or ""),
-        "action": str(action or ""),
-        "detail": str(detail or "")[:300],
-        "work_path": str(work_path or ""),
-    }
+    _LAST_EVENT = record_webhook_event(event=event, action=action, detail=detail, work_path=work_path)
 
 
 def get_emby_webhook_config(db: Session) -> dict[str, Any]:
@@ -86,7 +90,7 @@ def get_emby_webhook_config(db: Session) -> dict[str, Any]:
     cfg = _defaults()
     cfg.update({k: payload.get(k, cfg[k]) for k in cfg})
     cfg["enabled"] = bool(cfg.get("enabled"))
-    cfg["dry_run"] = bool(cfg.get("dry_run", True))
+    cfg["dry_run"] = bool(cfg.get("dry_run", False))
     cfg["token"] = str(cfg.get("token") or "")
     raw_mode = str(payload.get("mode") or "").strip().lower()
     if raw_mode in _VALID_MODES:
@@ -110,19 +114,18 @@ def update_emby_webhook_config(db: Session, payload: dict[str, Any]) -> dict[str
 
     item = get_or_create_system_config(db, config_key=CONFIG_KEY)
     cfg = get_emby_webhook_config(db)
-    for key in ("enabled", "token", "mode", "library_ids", "debounce_seconds", "dry_run"):
-        if key in (payload or {}):
-            cfg[key] = payload[key]
-    cfg["enabled"] = bool(cfg.get("enabled"))
-    cfg["dry_run"] = bool(cfg.get("dry_run"))
+    cfg_strm = load_effective_strm_config(db)
+    override_root = str((payload or {}).get("strm_root_override") or cfg.get("strm_root_override") or "").strip()
+    strm_root = Path(override_root or str(cfg_strm.get("strm_root_dir") or "/strm"))
+    validated = validate_emby_webhook_config_dict(payload or {}, strm_root=strm_root)
+    for key in ("enabled", "token", "mode", "library_ids", "path_mappings", "debounce_seconds", "dry_run"):
+        if key in validated and validated[key] is not None:
+            cfg[key] = validated[key]
     cfg["token"] = str(cfg.get("token") or "").strip()
     mode_val = str(cfg.get("mode") or "clean_cache_only").strip().lower()
     cfg["mode"] = mode_val if mode_val in _VALID_MODES else "clean_cache_only"
     cfg["library_ids"] = [str(x).strip() for x in (cfg.get("library_ids") or []) if str(x or "").strip()]
-    try:
-        cfg["debounce_seconds"] = max(0, int(cfg.get("debounce_seconds") or DEFAULT_DEBOUNCE_SECONDS))
-    except (TypeError, ValueError):
-        cfg["debounce_seconds"] = DEFAULT_DEBOUNCE_SECONDS
+    cfg["path_mappings"] = cfg.get("path_mappings") if isinstance(cfg.get("path_mappings"), list) else []
     item.config_json = json.dumps(cfg, ensure_ascii=False)
     db.add(item)
     db.commit()
@@ -135,6 +138,7 @@ def _masked(cfg: dict[str, Any]) -> dict[str, Any]:
     out["token_configured"] = bool(token)
     out["token"] = ("*" * 8 + token[-4:]) if len(token) > 4 else ("*" * 8 if token else "")
     out["last_event"] = _LAST_EVENT
+    out["recent_events"] = list_recent_webhook_events(10)
     return out
 
 
@@ -271,10 +275,6 @@ def _work_dir_of(root: Path, strm_path: Path) -> Path:
     return strm_path.parent
 
 
-def _escape_like(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
 def _cleanup_matching_monitor_records(
     db: Session,
     *,
@@ -391,24 +391,56 @@ def _resolve_drive_path(db: Session, work_rel_parts: tuple[str, ...]) -> tuple[s
 
 
 def _debounced(key: str, window: int) -> bool:
-    if window <= 0:
-        return False
-    now = time.time()
-    with _DEBOUNCE_LOCK:
-        last = _LAST_SEEN.get(key, 0.0)
-        if now - last < window:
-            return True
-        _LAST_SEEN[key] = now
-        # 简单清理，避免字典无限增长
-        if len(_LAST_SEEN) > 512:
-            for k, ts in list(_LAST_SEEN.items()):
-                if now - ts > max(window, 3600):
-                    _LAST_SEEN.pop(k, None)
-    return False
+    return not try_acquire_delete_debounce(key, window)
 
 
-def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> dict[str, Any]:
-    """处理一条 Emby webhook 事件（返回体永远给 200，避免 Emby 反复重投）。"""
+def _check_library_id_filter(cfg: dict[str, Any], payload: dict[str, Any]) -> bool:
+    allowed = {str(x).strip() for x in (cfg.get("library_ids") or []) if str(x or "").strip()}
+    if not allowed:
+        return True
+    item = (payload or {}).get("Item") or {}
+    event_lib_ids: set[str] = set()
+    for k in ("LibraryId", "ParentId", "CollectionId", "FolderId"):
+        v = item.get(k) or (payload or {}).get(k)
+        if v is not None and str(v).strip():
+            event_lib_ids.add(str(v).strip())
+    for folder in ((payload or {}).get("Folders") or item.get("Folders") or []):
+        if isinstance(folder, dict) and folder.get("Id"):
+            event_lib_ids.add(str(folder["Id"]).strip())
+        elif folder:
+            event_lib_ids.add(str(folder).strip())
+    return bool(event_lib_ids & allowed)
+
+
+def handle_emby_event_scoped(payload: dict[str, Any], *, token: str) -> dict[str, Any]:
+    """零长持 get_db 异步入口（供 /api/inbound/emby/{token} 调用）：读配置后立刻释放连接。"""
+    from app.db.session import session_scope
+
+    with session_scope() as db:
+        cfg = get_emby_webhook_config(db)
+        cfg_strm = load_effective_strm_config(db)
+    if not cfg["enabled"]:
+        return {"ok": True, "action": "ignored", "reason": "功能未启用（设置页 → Emby webhook）"}
+    expected = str(cfg.get("token") or "")
+    if not expected or not hmac.compare_digest(str(token or ""), expected):
+        return {"ok": False, "action": "rejected", "reason": "token 不匹配"}
+    event = str((payload or {}).get("Event") or (payload or {}).get("event") or "").strip().lower()
+    if event == "deep.delete":
+        if not _check_library_id_filter(cfg, payload or {}):
+            return {"ok": True, "action": "ignored", "reason": "事件不属于允许的 library_ids 白名单，已跳过"}
+        root = Path(str(cfg.get("strm_root_override") or cfg_strm.get("strm_root_dir") or "/strm"))
+        strm_mode = str(cfg_strm.get("strm_mode") or "independent")
+        url_token = str(cfg_strm.get("dl2_url_token") or "") or None
+        return handle_deep_delete_event(None, payload or {}, cfg=cfg, strm_root=root, strm_mode=strm_mode, url_token=url_token)
+    with session_scope() as db:
+        return handle_emby_event(db, payload or {}, token=token)
+
+
+def handle_emby_event(db: Session | None = None, payload: dict[str, Any] | None = None, *, token: str = "") -> dict[str, Any]:
+    """处理一条 Emby webhook 事件（兼容既有单测同步签名，同时支持 StrmAssistant `deep.delete`）。"""
+    if db is None:
+        return handle_emby_event_scoped(payload or {}, token=token)
+    payload = payload or {}
     cfg = get_emby_webhook_config(db)
     if not cfg["enabled"]:
         return {"ok": True, "action": "ignored", "reason": "功能未启用（设置页 → Emby webhook）"}
@@ -416,39 +448,26 @@ def handle_emby_event(db: Session, payload: dict[str, Any], *, token: str) -> di
     if not expected or not hmac.compare_digest(str(token or ""), expected):
         return {"ok": False, "action": "rejected", "reason": "token 不匹配"}
 
-    event = str((payload or {}).get("Event") or "").strip()
-    if event not in {"library.deleted", "item.deleted"}:
+    event = str(payload.get("Event") or payload.get("event") or "").strip().lower()
+    if event not in {"library.deleted", "item.deleted", "deep.delete"}:
         return {"ok": True, "action": "ignored", "reason": f"非删除事件：{event or '(空)'}"}
-
-    item = (payload or {}).get("Item") or {}
-    allowed_lib_ids = {str(x).strip() for x in (cfg.get("library_ids") or []) if str(x or "").strip()}
-    if allowed_lib_ids:
-        event_lib_ids: set[str] = set()
-        for k in ("LibraryId", "ParentId", "CollectionId", "FolderId"):
-            v = item.get(k) or (payload or {}).get(k)
-            if v is not None and str(v).strip():
-                event_lib_ids.add(str(v).strip())
-        for folder in ((payload or {}).get("Folders") or item.get("Folders") or []):
-            if isinstance(folder, dict) and folder.get("Id"):
-                event_lib_ids.add(str(folder["Id"]).strip())
-            elif folder:
-                event_lib_ids.add(str(folder).strip())
-        if not (event_lib_ids & allowed_lib_ids):
-            return {
-                "ok": True,
-                "action": "ignored",
-                "reason": "事件不属于允许的 library_ids 白名单，已跳过",
-            }
-    raw_path = str(item.get("Path") or (payload or {}).get("Path") or "").strip()
-    name = str(item.get("FileName") or (raw_path.rsplit("/", 1)[-1] if raw_path else "") or "").strip()
+    if not _check_library_id_filter(cfg, payload):
+        return {"ok": True, "action": "ignored", "reason": "事件不属于允许的 library_ids 白名单，已跳过"}
 
     cfg_strm = load_effective_strm_config(db)
     root = Path(str(cfg.get("strm_root_override") or cfg_strm.get("strm_root_dir") or "/strm"))
+    if event == "deep.delete":
+        return handle_deep_delete_event(
+            db, payload, cfg=cfg, strm_root=root,
+            strm_mode=str(cfg_strm.get("strm_mode") or "independent"),
+            url_token=str(cfg_strm.get("dl2_url_token") or "") or None,
+        )
 
+    item = payload.get("Item") or {}
+    raw_path = str(item.get("Path") or payload.get("Path") or "").strip()
+    name = str(item.get("FileName") or (raw_path.rsplit("/", 1)[-1] if raw_path else "") or "").strip()
     strm_path, strm_ambig_reason = _find_strm_for_event(
-        root,
-        raw_path=raw_path,
-        name=name,
+        root, raw_path=raw_path, name=name,
         path_mappings=cfg.get("path_mappings") if isinstance(cfg.get("path_mappings"), list) else None,
     )
     mode = str(cfg.get("mode") or "clean_cache_only").strip().lower()
@@ -623,5 +642,6 @@ __all__ = [
     "get_emby_webhook_config",
     "update_emby_webhook_config",
     "handle_emby_event",
+    "handle_emby_event_scoped",
     "masked_config",
 ]

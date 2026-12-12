@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ipaddress
 import logging
 import os
@@ -198,6 +199,17 @@ def mask_url_credentials(text: Any) -> str:
         return raw
     masked = _URL_USER_PASS_RE.sub(r"\1***:***@", raw)
     return _URL_USER_ONLY_RE.sub(r"\1***@", masked)
+
+
+_INBOUND_EMBY_TOKEN_PATH_RE = re.compile(r"^(/api/inbound/emby/+)[^/]+", re.IGNORECASE)
+
+
+def redact_access_path(path: str | None) -> str:
+    """脱敏访问日志与异常日志中的路径型入站令牌（如 `/api/inbound/emby/<TOKEN>`，兼容多斜杠与大小写）。"""
+    raw = str(path or "")
+    if not raw:
+        return ""
+    return _INBOUND_EMBY_TOKEN_PATH_RE.sub(r"\1<REDACTED>", raw)
 
 
 def scrub_sensitive_text(text: str | None, *, max_len: int = 240) -> str:
@@ -882,11 +894,35 @@ def resolve_client_ip(peer_ip: str | None, x_forwarded_for: str | None, x_real_i
     return peer
 
 
+def is_verified_local_uds_scope(scope: Any) -> bool:
+    """判断 ASGI scope 是否来自本机 Unix Domain Socket（兼容 Linux uvicorn --uds 下 client/server 双为 None）。"""
+    if not isinstance(scope, Mapping):
+        return False
+    client = scope.get("client")
+    if client is not None:
+        if isinstance(client, (list, tuple)) and len(client) > 0 and str(client[0] or "").strip():
+            return False
+        if isinstance(client, str) and client.strip():
+            return False
+    server = scope.get("server")
+    if isinstance(server, str) and server.strip().startswith("/"):
+        return True
+    if isinstance(server, (list, tuple)) and len(server) > 0 and str(server[0] or "").strip().startswith("/"):
+        return True
+    if server is None:
+        uds_addr = str(os.getenv("CONTROL_UDS_ADDR", "") or "").strip()
+        if uds_addr.startswith("unix://") or uds_addr.startswith("/"):
+            return True
+    return False
+
+
 def get_client_ip(request: Any) -> str | None:
     """供 FastAPI 路由与审计日志统一获取真实客户端 IP。"""
     if request is None:
         return None
     peer = request.client.host if getattr(request, "client", None) else ""
+    if not str(peer or "").strip() and is_verified_local_uds_scope(getattr(request, "scope", None)):
+        peer = "127.0.0.1"
     headers = getattr(request, "headers", None) or {}
     xff = headers.get("x-forwarded-for")
     xri = headers.get("x-real-ip")
@@ -1101,3 +1137,66 @@ def safe_http_request(
                 logger.debug("safe_http_request close resp err=%s", close_exc)
 
     raise ValueError(f"目标重定向次数超过 {eff_max_redirects} 次上限")
+
+
+# ---------------------------------------------------------------- 6. 115 Web Cookie 真实性识别
+
+_REAL_115_WEB_COOKIE_KEYS: frozenset[str] = frozenset({"UID", "CID", "SEID", "KID"})
+_NON_115_WEB_COOKIE_KEYS: frozenset[str] = frozenset(
+    {
+        "open_access_token",
+        "open_refresh_token",
+        "open_token_expires_at",
+        "life_delta_enabled",
+        "life_delta_interval_sec",
+        "life_realtime_enabled",
+        "life_realtime_interval_sec",
+        "life_prefer_channel",
+        "fast_flat_scan_enabled",
+        "strm_scan_path",
+        "lsdir_cache_path",
+        "static_lsdir_cache_path",
+        "default_transfer_dir",
+        "default_media_root_dir",
+        "strm_output_subdir",
+        "proxy_url",
+        "dl2_weight",
+        "dl2_max_qps",
+        "dl2_daily_redirect_limit",
+        "account_group",
+    }
+)
+
+
+def extract_real_115_web_cookie(cfg_cookie: str, *, fallback_cookie: str = "") -> str:
+    """提取真实 115 Web Cookie（含 UID/CID/SEID/KID，过滤 open_* 伪 Cookie）。"""
+    for raw in (cfg_cookie, fallback_cookie):
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        pairs: list[tuple[str, str]] = []
+        has_real_key = False
+        for kv in text.split(";"):
+            kv = kv.strip()
+            if "=" not in kv:
+                continue
+            k, v = kv.split("=", 1)
+            k_clean = k.strip()
+            v_clean = v.strip()
+            if not k_clean or not v_clean:
+                continue
+            if k_clean in _NON_115_WEB_COOKIE_KEYS:
+                continue
+            if k_clean.upper() in _REAL_115_WEB_COOKIE_KEYS:
+                has_real_key = True
+            pairs.append((k_clean, v_clean))
+        if has_real_key and pairs:
+            return "; ".join(f"{k}={v}" for k, v in pairs)
+    return ""
+
+
+def has_real_115_web_cookie(cfg: dict[str, Any] | None, raw_cookie: str | None = None) -> bool:
+    """统一检测真实 115 Web Cookie，拒绝将纯 OpenAPI open_access_token 误判为网页 Cookie。"""
+    cfg_cookie = str((cfg or {}).get("cookie") or "").strip() if isinstance(cfg, dict) else ""
+    fb_cookie = str(raw_cookie or "").strip()
+    return bool(extract_real_115_web_cookie(cfg_cookie, fallback_cookie=fb_cookie))

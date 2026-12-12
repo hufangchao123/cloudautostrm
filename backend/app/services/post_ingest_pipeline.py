@@ -532,7 +532,7 @@ class PostIngestPipeline:
                                 for rdir in pre_dirs[:6]:
                                     refresh_drive_account_lsdir_paths(
                                         int(batch.account_id),
-                                        savepath=rdir,
+                                        savepath=rdir, relative_dir_paths=None,
                                         source=f"{primary_trigger}.pre_strm_refresh",
                                         recursive_savepath=False,
                                         allow_static_path_rescan=True,

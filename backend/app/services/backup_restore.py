@@ -49,7 +49,7 @@ _BACKUP_FILENAME_RE = re.compile(r"^cloudautostrm-backup-[0-9]{8}-[0-9]{6}(?:-[A
 
 _DECLARATIVE_CONFIG_SECTIONS: tuple[str, ...] = (
     "system_configs",
-    "dl302_settings",
+    "dl302_settings", "openlist_settings",
     "quota_scheduler",
     "monitor_sources",
     "monitor_organize_tasks",
@@ -90,8 +90,8 @@ _DECLARATIVE_DL302_KEYS: tuple[str, ...] = (
     "quark_wan_streaming_enabled",
     "quark_lan_default_quality",
     "quark_wan_default_quality",
-    "quark_streaming_fallback",
-    "dl2_url_token",
+    "quark_streaming_fallback", "quark_m3u8_policy",
+    "dl2_url_token", "dl2_default_master_policy", "dl2_sticky_scope", "dl2_jit_timeout_sec",
     "proxy_targets",
 )
 
@@ -136,6 +136,7 @@ _DECLARATIVE_ALLOWED_SYSTEM_CONFIG_KEYS: frozenset[str] = frozenset(
         "ai_provider",
         "emby_webhook",
         "outbound_proxy",
+        "drive_protocol_overrides", "openlist.fallback_mappings", "drama_source_reputation",
     }
 )
 
@@ -263,27 +264,26 @@ def _assert_no_inherited_secrets_recursive(
 
 
 def _validate_declarative_system_config_node(
-    config_key: str,
-    incoming_node: Any,
-    old_node: Any,
+    config_key: str, incoming_node: Any, old_node: Any, *, db: Session | None = None, _is_root: bool = True
 ) -> None:
     """P0-R6: 递归校验 system_configs 中的内嵌 URL（SSRF + 跨源禁继承旧密钥）与本地路径。"""
     if isinstance(incoming_node, list):
         old_list = old_node if isinstance(old_node, list) else []
         for idx, item in enumerate(incoming_node):
-            prev_item = old_list[idx] if idx < len(old_list) else None
-            _validate_declarative_system_config_node(config_key, item, prev_item)
+            _validate_declarative_system_config_node(config_key, item, old_list[idx] if idx < len(old_list) else None, _is_root=False)
         return
     if not isinstance(incoming_node, dict):
         return
-
+    if _is_root and config_key == "emby_webhook":
+        from app.services.emby_webhook_deep_delete import resolve_emby_webhook_strm_root, validate_emby_webhook_config_dict
+        validate_emby_webhook_config_dict(incoming_node, strm_root=resolve_emby_webhook_strm_root(db))
     old_dict = old_node if isinstance(old_node, dict) else {}
     origin_changed = False
 
     for k, v in incoming_node.items():
         kl = str(k or "").strip().lower()
         if isinstance(v, dict):
-            _validate_declarative_system_config_node(config_key, v, old_dict.get(k))
+            _validate_declarative_system_config_node(config_key, v, old_dict.get(k), _is_root=False)
             continue
         if isinstance(v, list):
             if kl in _DECLARATIVE_LOCAL_PATH_KEYS and config_key != "save_rules":
@@ -300,7 +300,7 @@ def _validate_declarative_system_config_node(
                         if isinstance(elem, str) and elem.strip():
                             validate_local_organize_path(elem.strip(), field_name=f"{config_key}.{k}")
             else:
-                _validate_declarative_system_config_node(config_key, v, old_dict.get(k))
+                _validate_declarative_system_config_node(config_key, v, old_dict.get(k), _is_root=False)
             continue
         if not isinstance(v, str):
             continue
@@ -503,6 +503,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
     from app.core.net_safety import mask_url_credentials
     from app.services import system_settings as sys_settings
     from app.services.dl302_settings import get_or_create_dl302_setting, load_dl302_config
+    from app.services.openlist_settings import export_openlist_declarative_section
 
     dl302_raw = load_dl302_config(get_or_create_dl302_setting(db))
     dl302_export: dict[str, Any] = {}
@@ -535,7 +536,7 @@ def export_declarative_config(db: Session, *, include_secrets: bool = False) -> 
         "version": APP_VERSION,
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "include_secrets": bool(include_secrets),
-        "system_configs": sys_cfgs,
+        "system_configs": sys_cfgs, "openlist_settings": export_openlist_declarative_section(db, include_secrets=include_secrets),
         "dl302_settings": dl302_export,
         "quota_scheduler": quota_scheduler.load_quota_config(db),
         "monitor_sources": [
@@ -667,6 +668,24 @@ def _validate_declarative_redundant_config(
     return json.dumps(cleaned, ensure_ascii=False) if cleaned else None
 
 
+def _normalize_special_system_config(key: str, incoming_obj: dict[str, Any]) -> dict[str, Any]:
+    from app.core.playback_contract import normalize_accel_config, normalize_playback_first_play_config
+    from app.services.drama_quality_policy import normalize_drama_quality_policy
+    from app.services.drama_source_reputation import sanitize_reputation_payload
+    from app.services.lsdir_engine.profiles import normalize_drive_protocol_overrides
+
+    if key == "drama_source_reputation":
+        return sanitize_reputation_payload(incoming_obj)
+    normalizers = {
+        "drama_quality_policy": normalize_drama_quality_policy,
+        "playback_first_play_config": normalize_playback_first_play_config,
+        "playback_accel_config": normalize_accel_config,
+        "drive_protocol_overrides": normalize_drive_protocol_overrides,
+    }
+    fn = normalizers.get(key)
+    return fn(incoming_obj, strict=True) if fn is not None else incoming_obj
+
+
 def import_declarative_config(
     db: Session,
     config: dict[str, Any],
@@ -706,40 +725,21 @@ def import_declarative_config(
                 incoming_obj = json.loads(val_str)
             except (TypeError, ValueError):
                 incoming_obj = None
-            if key == "drama_quality_policy":
-                from app.services.drama_quality_policy import normalize_drama_quality_policy
-
+            if key in ("drama_quality_policy", "playback_first_play_config", "playback_accel_config", "drive_protocol_overrides", "drama_source_reputation"):
                 if not isinstance(incoming_obj, dict):
-                    raise ValueError("system_configs.drama_quality_policy 必须为 JSON 对象")
-                incoming_obj = normalize_drama_quality_policy(incoming_obj, strict=True)
-                val_str = json.dumps(incoming_obj, ensure_ascii=False)
-            elif key == "playback_first_play_config":
-                from app.core.playback_contract import normalize_playback_first_play_config
-
-                if not isinstance(incoming_obj, dict):
-                    raise ValueError("system_configs.playback_first_play_config 必须为 JSON 对象")
-                incoming_obj = normalize_playback_first_play_config(incoming_obj, strict=True)
-                val_str = json.dumps(incoming_obj, ensure_ascii=False)
-            elif key == "playback_accel_config":
-                from app.core.playback_contract import normalize_accel_config
-
-                if not isinstance(incoming_obj, dict):
-                    raise ValueError("system_configs.playback_accel_config 必须为 JSON 对象")
-                incoming_obj = normalize_accel_config(incoming_obj, strict=True)
+                    raise ValueError(f"system_configs.{key} 必须为 JSON 对象")
+                incoming_obj = _normalize_special_system_config(key, incoming_obj)
                 val_str = json.dumps(incoming_obj, ensure_ascii=False)
             elif key == "monitor_organize.redundant_account_dirs":
                 from app.services.monitor_organize.redundant import validate_account_redundant_settings
-
                 if not isinstance(incoming_obj, dict):
                     raise ValueError("system_configs.monitor_organize.redundant_account_dirs 必须为 JSON 对象")
                 raw_custom_enabled = incoming_obj.get("custom_enabled", False)
                 if not isinstance(raw_custom_enabled, bool):
                     raise ValueError("system_configs.monitor_organize.redundant_account_dirs.custom_enabled 必须为布尔值")
                 incoming_obj = validate_account_redundant_settings(
-                    db,
-                    custom_enabled=raw_custom_enabled,
-                    accounts=incoming_obj.get("accounts") if "accounts" in incoming_obj else {},
-                    check_conflicts=True,
+                    db, custom_enabled=raw_custom_enabled,
+                    accounts=incoming_obj.get("accounts") if "accounts" in incoming_obj else {}, check_conflicts=True,
                 )
                 val_str = json.dumps(incoming_obj, ensure_ascii=False)
             if key in existing_sc:
@@ -752,7 +752,7 @@ def import_declarative_config(
                         old_obj = json.loads(old_plain) if old_plain else ({} if isinstance(incoming_obj, dict) else [])
                     except (TypeError, ValueError):
                         old_obj = {} if isinstance(incoming_obj, dict) else []
-                    _validate_declarative_system_config_node(key, incoming_obj, old_obj)
+                    _validate_declarative_system_config_node(key, incoming_obj, old_obj, db=db)
                     if isinstance(incoming_obj, dict) and isinstance(old_obj, dict):
                         merged_obj = merge_preserved_secrets(incoming_obj, old_obj)
                         merged_json = json.dumps(merged_obj, ensure_ascii=False)
@@ -773,7 +773,7 @@ def import_declarative_config(
                     diff["system_configs"]["unchanged"] += 1
             else:
                 if isinstance(incoming_obj, (dict, list)):
-                    _validate_declarative_system_config_node(key, incoming_obj, None)
+                    _validate_declarative_system_config_node(key, incoming_obj, None, db=db)
                 elif val_str.strip().lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
                     _validate_declarative_url_value(val_str, field_label=f"system_configs.{key}")
                 diff["system_configs"]["create"] += 1
@@ -781,18 +781,17 @@ def import_declarative_config(
                     accel_config_changed = True
                 if not dry_run:
                     db.add(SystemConfig(config_key=key, config_json=val_str))
+            if not dry_run and key == "drive_protocol_overrides" and isinstance(incoming_obj, dict):
+                from app.services.lsdir_engine.profiles import set_runtime_drive_protocol_overrides
+                set_runtime_drive_protocol_overrides(incoming_obj)
 
-    # 0.5 v2.50.0 (M-19) / v2.60.3 (C-M3): DL302 / STRM / proxy_targets 全局配置（白名单导入 + 严格布尔/目标校验 + 保留脱敏密钥）
-    dl302_changed = False
-    dl302_proxy_changed = False
+    # 0.5 v2.50.0 (M-19) / v2.60.3 / v3.2.0: OpenList + DL302 / STRM / proxy_targets 全局配置
+    if isinstance(config.get("openlist_settings"), dict):
+        from app.services.openlist_settings import import_openlist_declarative_section
+        import_openlist_declarative_section(db, config["openlist_settings"], dry_run=dry_run, diff_entry=diff["openlist_settings"])
+    dl302_changed, dl302_proxy_changed = False, False
     if isinstance(config.get("dl302_settings"), dict):
-        from app.services.dl302_settings import (
-            PAN123_TRANSPORTS,
-            get_or_create_dl302_setting,
-            load_dl302_config,
-            update_dl302_setting,
-            validate_proxy_targets,
-        )
+        from app.services.dl302_settings import PAN123_TRANSPORTS, get_or_create_dl302_setting, load_dl302_config, update_dl302_setting, validate_proxy_targets
 
         cur_dl = load_dl302_config(get_or_create_dl302_setting(db))
         incoming_dl: dict[str, object] = {}
@@ -1346,6 +1345,14 @@ def import_declarative_config(
                 notify_playback_sync(reload_reverse_proxy=dl302_proxy_changed, clear_dl2_cache=True)
             except Exception as exc:
                 logger.debug("config_import post-hook playback sync skipped err=%s", exc)
+        try:
+            from app.services import offline_downloads
+            from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
+
+            offline_downloads.mark_pending_offline_tasks_dirty()
+            invalidate_strm_prefix_audit_cache()
+        except Exception as exc:
+            logger.debug("config_import post-hook state invalidation skipped err=%s", exc)
     return {
         "ok": True,
         "dry_run": bool(dry_run),
@@ -1544,7 +1551,6 @@ def create_backup_snapshot(db: Session, *, tag: str | None = None, include_secre
     included_files: list[str] = ["config_export.json"]
 
     sqlite_path = _resolve_sqlite_path()
-    dl302_path = _resolve_dl302_db_path()
     cas_store_dir = _target_cas_store_dir()
     secrets_path = Path(settings.resolved_app_data_dir) / "secrets.json"
 
@@ -1568,20 +1574,6 @@ def create_backup_snapshot(db: Session, *, tag: str | None = None, include_secre
                 zf.writestr("database.sqlite3", db_bytes)
                 checksums["database.sqlite3"] = _sha256_bytes(db_bytes)
                 included_files.append("database.sqlite3")
-
-            if dl302_path is not None and dl302_path.exists():
-                snap_dl302 = Path(tmpdir) / "dl302.sqlite3"
-                src_dl_conn = sqlite3.connect(str(dl302_path))
-                dst_dl_conn = sqlite3.connect(str(snap_dl302))
-                try:
-                    src_dl_conn.backup(dst_dl_conn)
-                finally:
-                    dst_dl_conn.close()
-                    src_dl_conn.close()
-                dl302_bytes = snap_dl302.read_bytes()
-                zf.writestr("dl302.sqlite3", dl302_bytes)
-                checksums["dl302.sqlite3"] = _sha256_bytes(dl302_bytes)
-                included_files.append("dl302.sqlite3")
 
             if cas_store_dir.exists() and cas_store_dir.is_dir() and not cas_store_dir.is_symlink():
                 cas_root_resolved = cas_store_dir.resolve()
@@ -1660,7 +1652,8 @@ def list_backup_snapshots() -> list[dict[str, Any]]:
             with zipfile.ZipFile(p, "r") as zf:
                 archive_names = list(zf.namelist())
                 if "manifest.json" in archive_names:
-                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                    from app.services.backup_upload import read_bounded_zip_manifest
+                    manifest = read_bounded_zip_manifest(zf)
         except Exception:
             manifest = {}
         listed_files = list(manifest.get("files") or [])
@@ -1965,55 +1958,9 @@ def restore_backup_snapshot(
                 secrets_path = Path(settings.resolved_app_data_dir) / "secrets.json"
                 secrets_path.write_bytes(secrets_bytes)
                 restored_items.append("secrets.json")
-
-        if has_dl302_snapshot and dl302_bytes is not None:
-            dl302_target = _target_dl302_db_path()
-            dl302_target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory() as tmpdir:
-                src_dl302 = Path(tmpdir) / "restore_dl302.sqlite3"
-                src_dl302.write_bytes(dl302_bytes)
-                fd_tmp, tmp_name = tempfile.mkstemp(
-                    prefix=".dl302_restore_",
-                    suffix=".tmp",
-                    dir=str(dl302_target.parent),
-                )
-                os.close(fd_tmp)
-                staging_dl302 = Path(tmp_name)
-                try:
-                    src_dl_conn = sqlite3.connect(str(src_dl302))
-                    dst_dl_conn = sqlite3.connect(str(staging_dl302))
-                    try:
-                        src_dl_conn.backup(dst_dl_conn)
-                        dst_dl_conn.execute("PRAGMA journal_mode=WAL")
-                        dst_dl_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                        dst_dl_conn.commit()
-                    finally:
-                        dst_dl_conn.close()
-                        src_dl_conn.close()
-                    for stg_sidecar in ("-wal", "-shm", "-journal"):
-                        sp = Path(f"{staging_dl302}{stg_sidecar}")
-                        if sp.exists() or sp.is_symlink():
-                            sp.unlink()
-                    os.replace(staging_dl302, dl302_target)
-                    for sidecar_suffix in ("-wal", "-shm", "-journal"):
-                        sidecar = Path(f"{dl302_target}{sidecar_suffix}")
-                        if sidecar.exists() or sidecar.is_symlink():
-                            try:
-                                sidecar.unlink()
-                            except OSError as sc_exc:
-                                logger.debug("cleanup old dl302 sidecar skipped path=%s err=%s", sidecar, sc_exc)
-                except Exception:
-                    if staging_dl302.exists():
-                        staging_dl302.unlink()
-                    for stg_sidecar in ("-wal", "-shm", "-journal"):
-                        sp = Path(f"{staging_dl302}{stg_sidecar}")
-                        if sp.exists() or sp.is_symlink():
-                            try:
-                                sp.unlink()
-                            except OSError as sc_exc:
-                                logger.debug("cleanup staging dl302 sidecar skipped path=%s err=%s", sp, sc_exc)
-                    raise
-            restored_items.append("dl302.db")
+        from app.services.cas_db_migration import restore_or_cleanup_legacy_dl302_db
+        if restore_or_cleanup_legacy_dl302_db(has_dl302_snapshot=has_dl302_snapshot, dl302_bytes=dl302_bytes, sqlite_target=sqlite_target):
+            restored_items.append("dl302.sqlite3")
 
         if has_cas_store_snapshot:
             cas_target = _target_cas_store_dir()
@@ -2075,6 +2022,14 @@ def restore_backup_snapshot(
             )
         except Exception as sync_exc:
             logger.debug("full_database restore post-hook playback sync skipped err=%s", sync_exc)
+        try:
+            from app.services import offline_downloads
+            from app.services.dl302_strm_parts.audit import invalidate_strm_prefix_audit_cache
+
+            offline_downloads.mark_pending_offline_tasks_dirty()
+            invalidate_strm_prefix_audit_cache()
+        except Exception as state_exc:
+            logger.debug("full_database restore post-hook state invalidation skipped err=%s", state_exc)
 
         operation_logs.write_operation_log(
             None if main_sqlite_restored else db,

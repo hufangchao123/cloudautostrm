@@ -917,3 +917,110 @@ def run_due_tmdb_subscriptions(db: Session) -> dict[str, Any]:
         else:
             failed_cnt += 1
     return {"checked": checked, "ok": ok_cnt, "failed": failed_cnt}
+
+
+def create_task_for_extended_sub_item(
+    db: Session,
+    *,
+    source: str,
+    subscription_id: int,
+    title: str,
+    media_type: str = "tv",
+    tmdb_id: int | None = None,
+    shareurl: str | None = None,
+    rss_item_id: int | None = None,
+    match_index: int | None = None,
+) -> dict[str, Any]:
+    """将关键词 / RSS / TMDB 订阅预览中未建任务的条目一键转为追剧任务。"""
+    src = str(source or "").strip().lower()
+    clean_title = str(title or "").strip()
+    if not clean_title:
+        raise bad_request("SUB_ITEM_TITLE_REQUIRED", "条目名称不能为空")
+
+    defaults: dict[str, Any] = {}
+    kw_row: KeywordSubscription | None = None
+    rss_row: RssSubscription | None = None
+    rss_item: RssItem | None = None
+    tmdb_row: TmdbSubscription | None = None
+
+    if src == "keyword":
+        kw_row = db.get(KeywordSubscription, int(subscription_id))
+        if kw_row is None:
+            raise not_found("KEYWORD_SUB_NOT_FOUND", "关键词订阅不存在")
+        defaults = _loads_json(kw_row.task_defaults_json, {})
+    elif src == "rss":
+        rss_row = db.get(RssSubscription, int(subscription_id))
+        if rss_row is None:
+            raise not_found("RSS_SUB_NOT_FOUND", "RSS 订阅不存在")
+        defaults = _loads_json(rss_row.task_defaults_json, {})
+        if rss_item_id is not None:
+            rss_item = db.get(RssItem, int(rss_item_id))
+            if rss_item is not None and int(rss_item.subscription_id) != int(rss_row.id):
+                rss_item = None
+    elif src == "tmdb":
+        tmdb_row = db.get(TmdbSubscription, int(subscription_id))
+        if tmdb_row is None:
+            raise not_found("TMDB_SUB_NOT_FOUND", "TMDB 订阅不存在")
+        defaults = _loads_json(tmdb_row.task_defaults_json, {})
+    else:
+        raise bad_request("SUB_SOURCE_INVALID", "仅支持 keyword / rss / tmdb 订阅条目转追剧任务")
+
+    mt = str(media_type or "tv").strip().lower()
+    if mt not in ("tv", "movie"):
+        mt = "tv"
+    clean_share = str(shareurl or "").strip() or None
+    task, action = subscription_task_linker.ensure_drama_task_for_media(
+        db,
+        title=clean_title,
+        media_type=mt,
+        tmdb_id=int(tmdb_id) if tmdb_id else None,
+        shareurl=clean_share,
+        savepath=defaults.get("savepath"),
+        account_name=defaults.get("account_name"),
+        auto_search_share=clean_share is None,
+    )
+    if task is None:
+        return {"ok": False, "task_id": None, "action": action, "message": f"未能创建追剧任务（{action}）"}
+
+    tid = int(task.id)
+    if rss_item is not None:
+        rss_item.task_id = tid
+        rss_item.status = "linked"
+    if kw_row is not None:
+        matches = _loads_json(kw_row.last_matches_json, [])
+        if isinstance(matches, list):
+            updated = False
+            if match_index is not None and 0 <= int(match_index) < len(matches) and isinstance(matches[int(match_index)], dict):
+                matches[int(match_index)]["task_id"] = tid
+                updated = True
+            elif clean_share:
+                for it in matches:
+                    if isinstance(it, dict) and str(it.get("shareurl") or "").strip() == clean_share:
+                        it["task_id"] = tid
+                        updated = True
+                        break
+            if updated:
+                kw_row.last_matches_json = _dumps_json(matches)
+    if tmdb_row is not None:
+        items = _loads_json(tmdb_row.last_items_json, [])
+        if isinstance(items, list):
+            updated = False
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                if tmdb_id and int(it.get("tmdb_id") or 0) == int(tmdb_id):
+                    it["task_id"] = tid
+                    it["task_action"] = action
+                    updated = True
+                    break
+                if str(it.get("title") or "").strip() == clean_title:
+                    it["task_id"] = tid
+                    it["task_action"] = action
+                    updated = True
+                    break
+            if updated:
+                tmdb_row.last_items_json = _dumps_json(items)
+
+    db.flush()
+    msg = f"已关联已有追剧任务 #{tid}" if action == "existing" else f"已创建追剧任务 #{tid}"
+    return {"ok": True, "task_id": tid, "action": action, "message": msg}

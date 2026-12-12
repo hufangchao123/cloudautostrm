@@ -23,7 +23,8 @@ from app.models.monitor_source import MonitorSource
 from app.models.subscriptions import DoubanSubscription, MoviePilotSubscription
 from app.models.task import Task
 from app.services.drive_account_auth_sessions import create_auth_session
-from app.thirdparty.dl302_grpc_client import list_cloud189_families as list_cloud189_families_via_dl302
+from app.services.drive_account_roles import prepare_atomic_master_promotion
+from app.services.playback_sync import clear_account_error_cooldown_on_probe_ok
 
 logger = logging.getLogger(__name__)
 
@@ -89,12 +90,10 @@ def count_account_references(db: Session, name: str, *, account_id: int | None =
         from sqlalchemy import or_
         from app.models.sync_task import SyncTask
 
-        st_cnt = db.execute(
-            select(func.count())
-            .select_from(SyncTask)
-            .where(or_(SyncTask.source_account_id == int(account_id), SyncTask.target_account_id == int(account_id)))
-        ).scalar()
+        st_cnt = db.execute(select(func.count()).select_from(SyncTask).where(or_(SyncTask.source_account_id == int(account_id), SyncTask.target_account_id == int(account_id)))).scalar()
         counts["云盘同步任务"] = int(st_cnt or 0)
+        from app.services.drive_account_roles import list_bound_sub_players
+        counts["绑定播放子号"] = len(list_bound_sub_players(db, int(account_id)))
     return counts
 
 
@@ -147,8 +146,11 @@ def resolve_account_for_drive_type(db: Session, drive_type: str) -> DriveAccount
         .scalars()
         .all()
     )
-    active_rows = [r for r in rows if str(r.runtime_status or "").strip().lower() in ("", "active")]
-    return active_rows[0] if active_rows else (rows[0] if rows else None)
+    from app.services.drive_account_roles import get_account_role
+    non_sub = [r for r in rows if get_account_role(r) != "sub_player"]
+    pool = non_sub or rows
+    active_rows = [r for r in pool if str(r.runtime_status or "").strip().lower() in ("", "active")]
+    return active_rows[0] if active_rows else (pool[0] if pool else None)
 
 BEIJING_TZ = ZoneInfo('Asia/Shanghai')
 
@@ -310,32 +312,29 @@ def create_drive_account(db: Session, **payload) -> DriveAccount:
     if exists:
         raise bad_request('DRIVE_ACCOUNT_EXISTS', '驱动账号名称已存在')
     priority = _validate_priority(payload.get('priority'), default=100)
-    config, cookie = _normalize_account_payload(
-        payload['drive_type'],
-        payload.get('config'),
-        payload.get('cookie'),
-    )
-    account = DriveAccount(
-        name=payload['name'],
-        drive_type=payload['drive_type'],
-        cookie=cookie,
-        enabled=payload.get('enabled', True),
-        is_default=payload.get('is_default', False),
-        priority=priority,
-        capacity_warning_threshold=payload.get('capacity_warning_threshold', 85),
-    )
-    account.config_json = json.dumps(config, ensure_ascii=False)
-    db.add(account)
-    db.flush()
+    promoted: DriveAccount | None = None
+    try:
+        with db.begin_nested():
+            raw_cfg, promoted = prepare_atomic_master_promotion(
+                db, promote_master_account_id=payload.get('promote_master_account_id'),
+                drive_type=payload['drive_type'], config=payload.get('config'),
+            )
+            config, cookie = _normalize_account_payload(payload['drive_type'], raw_cfg, payload.get('cookie'), db=db)
+            account = DriveAccount(
+                name=payload['name'], drive_type=payload['drive_type'], cookie=cookie,
+                enabled=payload.get('enabled', True), is_default=payload.get('is_default', False),
+                priority=priority, capacity_warning_threshold=payload.get('capacity_warning_threshold', 85),
+            )
+            account.config_json = json.dumps(config, ensure_ascii=False)
+            db.add(account)
+            db.flush()
+    except BaseException:
+        if promoted is not None:
+            db.expire(promoted)
+        raise
     _write_drive_account_oplog(
-        db,
-        action="create",
-        status="success",
-        account_id=int(account.id),
-        account_name=account.name,
-        drive_type=account.drive_type,
-        stage="create",
-        config=config,
+        db, action="create", status="success", account_id=int(account.id), account_name=account.name,
+        drive_type=account.drive_type, stage="create", config=config,
         extra={"enabled": bool(account.enabled), "is_default": bool(account.is_default), "priority": priority},
     )
     if account.is_default:
@@ -361,13 +360,7 @@ def update_drive_account(db: Session, account_id: int, **payload) -> DriveAccoun
         if value is not None:
             setattr(account, key, value)
     if 'config' in payload or 'cookie' in payload:
-        config, cookie = _normalize_account_payload(
-            account.drive_type,
-            payload.get('config'),
-            payload.get('cookie'),
-            current_config_json=account.config_json,
-            current_cookie=account.cookie,
-        )
+        config, cookie = _normalize_account_payload(account.drive_type, payload.get('config'), payload.get('cookie'), current_config_json=account.config_json, current_cookie=account.cookie, db=db, account_id=int(account.id))
         account.config_json = json.dumps(config, ensure_ascii=False)
         account.cookie = cookie
     refs_updated: dict[str, int] = {}
@@ -440,24 +433,23 @@ def set_default_drive_account(db: Session, account_id: int) -> DriveAccount:
     return account
 
 
-def delete_drive_account(db: Session, account_id: int, *, force: bool = False) -> dict[str, Any]:
-    """R2-49 / v2.42.0: 删除账号前检查全表引用；force=True 时级联停用关联任务并清理孤儿状态表。"""
+def delete_drive_account(db: Session, account_id: int, *, force: bool = False, demote_sub_players: bool = False) -> dict[str, Any]:
+    """R2-49 / v2.42.0 / v3.1.0: 删除账号前检查全表引用与绑定子号；force=True 时级联停用关联任务并降级子号。"""
     from sqlalchemy import or_
     from app.models.drive_account_token_lock import DriveAccountTokenLock
     from app.models.monitor_organize_task import MonitorOrganizeTask
     from app.models.strm_sync_state import StrmSyncState
     from app.models.sync_task import SyncTask
+    from app.services.drive_account_roles import guard_delete_master_account
 
     account = get_drive_account(db, account_id)
+    demoted_sub_players = guard_delete_master_account(db, account, force=force, demote_sub_players=demote_sub_players)
     refs = count_account_references(db, account.name, account_id=int(account.id))
-    total_refs = sum(refs.values())
+    non_sub_refs = {k: v for k, v in refs.items() if k != "绑定播放子号"}
+    total_refs = sum(non_sub_refs.values())
     if total_refs > 0 and not force:
-        non_zero = {k: v for k, v in refs.items() if v > 0}
-        raise conflict(
-            "DRIVE_ACCOUNT_IN_USE",
-            f"账号「{account.name}」仍被 {total_refs} 处配置引用，请先解除引用或勾选强制停用后删除",
-            detail=json.dumps(non_zero, ensure_ascii=False),
-        )
+        non_zero = {k: v for k, v in non_sub_refs.items() if v > 0}
+        raise conflict("DRIVE_ACCOUNT_IN_USE", f"账号「{account.name}」仍被 {total_refs} 处配置引用，请先解除引用或勾选强制停用后删除", detail=json.dumps(non_zero, ensure_ascii=False))
     disabled: dict[str, int] = {}
     if force and total_refs > 0:
         for model, col, label in ACCOUNT_NAME_REFS:
@@ -537,7 +529,7 @@ def delete_drive_account(db: Session, account_id: int, *, force: bool = False) -
             drive_type=adrive,
         ),
     )
-    return {"ok": True, "refs": refs, "disabled": disabled}
+    return {"ok": True, "refs": refs, "disabled": disabled, "demoted_sub_players": demoted_sub_players}
 
 
 def probe_drive_account(db: Session, account_id: int) -> DriveAccount:
@@ -551,36 +543,23 @@ def probe_drive_account(db: Session, account_id: int) -> DriveAccount:
         was_enabled = bool(account.enabled)
         _apply_probe_outcome(account, outcome)
         _write_drive_account_oplog(
-            wdb,
-            action="probe",
-            status="success" if outcome.runtime_status == "active" else "failed",
-            account_id=snapshot.id,
-            account_name=snapshot.name,
-            drive_type=snapshot.drive_type,
-            stage="probe",
-            trigger="api",
-            error_class="ProbeFailed" if outcome.runtime_status != "active" else "",
-            error_message=outcome.last_error,
-            config=runtime_config,
+            wdb, action="probe", status="success" if outcome.runtime_status == "active" else "failed",
+            account_id=snapshot.id, account_name=snapshot.name, drive_type=snapshot.drive_type, stage="probe",
+            trigger="api", error_class="ProbeFailed" if outcome.runtime_status != "active" else "",
+            error_message=outcome.last_error, config=runtime_config,
             extra={"runtime_status": outcome.runtime_status, "probe_fail_count": outcome.probe_fail_count},
         )
         # U.4: 连续探测失败触发自动禁用时，落一条明确的 auto_disable 运行日志
         if was_enabled and not bool(outcome.enabled):
             _write_drive_account_oplog(
-                wdb,
-                action="auto_disable",
-                status="failed",
-                account_id=snapshot.id,
-                account_name=snapshot.name,
-                drive_type=snapshot.drive_type,
-                stage="probe",
-                trigger="auto",
-                error_class="AutoDisabled",
+                wdb, action="auto_disable", status="failed", account_id=snapshot.id, account_name=snapshot.name,
+                drive_type=snapshot.drive_type, stage="probe", trigger="auto", error_class="AutoDisabled",
                 error_message=f"连续探测失败 {outcome.probe_fail_count} 次，账号已自动禁用：{outcome.last_error or '驱动初始化失败'}",
-                config=runtime_config,
-                extra={"probe_fail_count": outcome.probe_fail_count},
+                config=runtime_config, extra={"probe_fail_count": outcome.probe_fail_count},
             )
         wdb.commit()
+    if outcome.runtime_status == "active":
+        clear_account_error_cooldown_on_probe_ok(account_id=snapshot.id, drive_type=snapshot.drive_type, account_name=snapshot.name)
     db.expire_all()
     return get_drive_account(db, account_id)
 
@@ -663,26 +642,21 @@ def sign_in_drive_account(db: Session, account_id: int, *, trigger: str = "api")
 
 
 def list_cloud189_families(db: Session, account_id: int) -> list[dict[str, Any]]:
-    """v2.31.0: 优先使用 Python 原生 Cloud189Adapter.list_families() 获取家庭云列表，失败时兜底回退 dl302 gRPC。"""
+    """使用 Python 原生 Cloud189Adapter.list_families() 获取天翼云盘家庭云列表。"""
     account = get_drive_account(db, account_id)
     if str(getattr(account, "drive_type", "") or "").strip().lower() != "cloud189":
         raise bad_request("DRIVE_TYPE_INVALID", "仅天翼云盘账号支持获取家庭云列表")
-    native_err: Exception | None = None
     try:
         cfg = resolve_drive_account_config(account)
         cookie_str = AdapterRegistry.serialize_config(account.drive_type, cfg)
         adapter = AdapterFactory.create_adapter("cloud189", cookie=cookie_str, config=cfg, account_name=account.name)
         if adapter is not None and hasattr(adapter, "list_families"):
             return adapter.list_families()
-    except Exception as exc:
-        native_err = exc
-        logger.debug("cloud189 原生获取家庭云列表失败，回退 dl302 gRPC account_id=%s err=%s", account_id, exc)
-    try:
-        return list_cloud189_families_via_dl302(account=str(account.name or ""))
+        raise RuntimeError("cloud189 adapter missing list_families")
     except ApiError:
         raise
     except Exception as exc:
-        raise bad_request("CLOUD189_FAMILY_LIST_FAILED", f"获取家庭云列表失败: {native_err or exc}")
+        raise bad_request("CLOUD189_FAMILY_LIST_FAILED", f"获取家庭云列表失败: {exc}")
 
 
 def _rollback_clean_session_transaction(db: Session) -> None:
@@ -925,7 +899,8 @@ def serialize_drive_account(account: DriveAccount) -> dict[str, Any]:
     account_group = str((raw_config.get("account_group") if isinstance(raw_config, dict) else "") or "").strip()[:48]
     raw_proxy = normalize_account_proxy_url(raw_config.get("proxy_url") if isinstance(raw_config, dict) else None)
     dl2_rt = get_playback_account_runtime_overlay(int(account.id))
-
+    from app.services.drive_account_roles import extract_account_role_fields
+    role_fields = extract_account_role_fields(raw_config)
     return {
         'id': account.id,
         'name': account.name,
@@ -938,30 +913,18 @@ def serialize_drive_account(account: DriveAccount) -> dict[str, Any]:
         'priority': int(getattr(account, 'priority', 100) or 100),
         'capacity_warning_threshold': account.capacity_warning_threshold,
         'refs_updated': getattr(account, '_refs_updated', None) or None,
-        'used_space': used_space,
-        'total_space': total_space,
-        'usage_ratio': usage_ratio,
-        'free_ratio': free_ratio,
-        'inflight': int(rt_state.get('inflight') or 0),
-        'cooldown_until': rt_state.get('cooldown_until'),
+        'used_space': used_space, 'total_space': total_space, 'usage_ratio': usage_ratio, 'free_ratio': free_ratio,
+        'inflight': int(rt_state.get('inflight') or 0), 'cooldown_until': rt_state.get('cooldown_until'),
         'consecutive_failures': int(rt_state.get('consecutive_failures') or 0),
-        'runtime_status': account.runtime_status,
-        'probe_fail_count': int(getattr(account, "probe_fail_count", 0) or 0),
-        'last_checked_at': normalize_api_datetime(account.last_checked_at),
-        'profile_updated_at': normalize_api_datetime(account.last_checked_at),
-        'last_error': account.last_error,
-        'account_group': account_group,
-        'dl2_weight': dl2_weight,
-        'dl2_max_qps': dl2_max_qps,
-        'dl2_daily_redirect_limit': dl2_daily_limit,
-        'has_proxy': bool(raw_proxy),
-        'proxy_url_masked': mask_proxy_url(raw_proxy) if raw_proxy else "",
-        'dl2_in_cooldown': bool(dl2_rt.get("in_cooldown")),
-        'dl2_cooldown_remaining_s': int(dl2_rt.get("cooldown_remaining_s") or 0),
-        'dl2_daily_redirects': int(dl2_rt.get("daily_redirects") or 0),
-        'dl2_quota_exhausted': bool(dl2_rt.get("quota_exhausted")),
-        'created_at': normalize_api_datetime(account.created_at),
-        'updated_at': normalize_api_datetime(account.updated_at),
+        'runtime_status': account.runtime_status, 'probe_fail_count': int(getattr(account, "probe_fail_count", 0) or 0),
+        'last_checked_at': normalize_api_datetime(account.last_checked_at), 'profile_updated_at': normalize_api_datetime(account.last_checked_at),
+        'last_error': account.last_error, 'account_group': account_group, 'dl2_weight': dl2_weight,
+        'dl2_max_qps': dl2_max_qps, 'dl2_daily_redirect_limit': dl2_daily_limit,
+        'has_proxy': bool(raw_proxy), 'proxy_url_masked': mask_proxy_url(raw_proxy) if raw_proxy else "",
+        'dl2_in_cooldown': bool(dl2_rt.get("in_cooldown")), 'dl2_cooldown_remaining_s': int(dl2_rt.get("cooldown_remaining_s") or 0),
+        'dl2_daily_redirects': int(dl2_rt.get("daily_redirects") or 0), 'dl2_quota_exhausted': bool(dl2_rt.get("quota_exhausted")),
+        **role_fields,
+        'created_at': normalize_api_datetime(account.created_at), 'updated_at': normalize_api_datetime(account.updated_at),
     }
 
 
@@ -1132,18 +1095,11 @@ def submit_bulk_drive_probe_job(account_ids: list[int] | None = None) -> dict[st
 
 
 def batch_update_drive_accounts(
-    db: Session,
-    *,
-    account_ids: list[int],
-    action: str,
-    priority: int | None = None,
-    dl2_weight: int | None = None,
-    dl2_max_qps: float | None = None,
-    dl2_daily_redirect_limit: int | None = None,
-    account_group: str | None = None,
-    proxy_url: str | None = None,
-    clear_proxy: bool = False,
-    force_delete: bool = False,
+    db: Session, *, account_ids: list[int], action: str, priority: int | None = None,
+    dl2_weight: int | None = None, dl2_max_qps: float | None = None, dl2_daily_redirect_limit: int | None = None,
+    account_group: str | None = None, proxy_url: str | None = None, clear_proxy: bool = False, force_delete: bool = False,
+    account_role: str | None = None, master_account_id: int | None = None, master_playback_policy: str | None = None,
+    offload_mode: str | None = None, replica_cache_dir: str | None = None, replica_quota_gb: int | None = None, storage_space: str | None = None,
 ) -> dict[str, Any]:
     """v2.54.0: 数十个网盘账号批量运维（批量启停 / 批量调权重限额分组与代理 / 批量删除）。"""
     from app.core.net_safety import validate_account_proxy_url
@@ -1156,6 +1112,8 @@ def batch_update_drive_accounts(
     updated_ids: list[int] = []
     skipped: list[dict[str, Any]] = []
     touched_accounts: list[tuple[int, str, str]] = []
+    evict_accounts: list[dict[str, Any]] = []
+    from app.services.drive_account_roles import apply_batch_role_updates, extract_account_role_fields
 
     norm_p = ""
     if act == "update_routing" and proxy_url is not None and str(proxy_url).strip():
@@ -1177,6 +1135,7 @@ def batch_update_drive_accounts(
             touched_accounts.append((aid, dt, aname))
         elif act == "update_routing":
             cfg = resolve_drive_account_config(acc)
+            old_mid = extract_account_role_fields(cfg).get("master_account_id")
             if priority is not None:
                 acc.priority = _validate_priority(priority, default=int(acc.priority or 100))
             if dl2_weight is not None:
@@ -1191,15 +1150,26 @@ def batch_update_drive_accounts(
                 cfg.pop("proxy_url", None)
             elif proxy_url is not None and norm_p:
                 cfg["proxy_url"] = norm_p
+            apply_batch_role_updates(db, acc, cfg, account_role=account_role, master_account_id=master_account_id, master_playback_policy=master_playback_policy, offload_mode=offload_mode, replica_cache_dir=replica_cache_dir, replica_quota_gb=replica_quota_gb, storage_space=storage_space)
+            new_mid = extract_account_role_fields(cfg).get("master_account_id")
+            for mid in (old_mid, new_mid):
+                if mid and int(mid) > 0:
+                    evict_accounts.append({"account_id": int(mid), "drive_type": dt})
             acc.config_json = json.dumps(cfg, ensure_ascii=False)
             updated_ids.append(aid)
             touched_accounts.append((aid, dt, aname))
         elif act == "delete":
             from app.core.net_safety import mask_secrets, scrub_sensitive_text
 
+            old_mid = extract_account_role_fields(resolve_drive_account_config(acc)).get("master_account_id")
             try:
                 with db.begin_nested():
-                    delete_drive_account(db, aid, force=force_delete)
+                    del_res = delete_drive_account(db, aid, force=force_delete)
+                if old_mid and int(old_mid) > 0:
+                    evict_accounts.append({"account_id": int(old_mid), "drive_type": dt})
+                for dem in (del_res.get("demoted_sub_players") or []) if isinstance(del_res, dict) else []:
+                    if isinstance(dem, dict) and int(dem.get("account_id") or 0) > 0:
+                        evict_accounts.append({"account_id": int(dem["account_id"]), "drive_type": str(dem.get("drive_type") or dt), "account_name": str(dem.get("account_name") or "")})
                 updated_ids.append(aid)
                 touched_accounts.append((aid, dt, aname))
             except Exception as del_exc:
@@ -1213,6 +1183,7 @@ def batch_update_drive_accounts(
         "updated_ids": updated_ids,
         "skipped": skipped,
         "touched_accounts": touched_accounts,
+        "evict_accounts": evict_accounts,
     }
 
 
@@ -1380,16 +1351,24 @@ def _load_drive_account_snapshot(db: Session, account_id: int) -> DriveAccountSn
 
 
 def _probe_drive_account_snapshot(snapshot: DriveAccountSnapshot) -> DriveAccountProbeOutcome:
-    runtime_config = AdapterRegistry.parse_config_json(snapshot.drive_type, snapshot.config_json, snapshot.cookie)
-    runtime_cookie = AdapterRegistry.serialize_config(snapshot.drive_type, runtime_config)
-    cookie_value = runtime_cookie if runtime_cookie else snapshot.cookie
-    last_checked_at = utc_naive_now()
-    adapter = AdapterFactory.create_adapter(
-        snapshot.drive_type,
-        runtime_cookie,
-        config=runtime_config,
-        account_name=snapshot.name,
+    from app.services.drive_account_runtime_context import (
+        build_account_runtime_context,
+        has_unsaved_credential_override,
+        open_account_runtime_adapter,
     )
+
+    ctx = build_account_runtime_context(
+        snapshot.drive_type,
+        account_id=snapshot.id,
+        account_name=snapshot.name,
+        existing_config_json=snapshot.config_json,
+        existing_cookie=snapshot.cookie,
+        is_ephemeral_draft=False,
+    )
+    runtime_config = ctx.runtime_config
+    cookie_value = ctx.runtime_cookie if ctx.runtime_cookie else snapshot.cookie
+    last_checked_at = utc_naive_now()
+    adapter: Any = None
     ok = False
     runtime_status = "error"
     last_error: str | None = "驱动实例创建失败"
@@ -1398,67 +1377,68 @@ def _probe_drive_account_snapshot(snapshot: DriveAccountSnapshot) -> DriveAccoun
     profile_json_value: str | None = None
     transient_failure = False
 
-    if adapter is not None:
-        try:
-            ok = adapter.init()
-            runtime_status = "active" if ok else "inactive"
-            adapter_err = str(getattr(adapter, "last_init_error", "") or "").strip()
-            if adapter_err:
-                from app.core.net_safety import scrub_sensitive_text
+    with open_account_runtime_adapter(ctx, use_factory=True, close_on_exit=False) as adapter:
+        if adapter is not None:
+            try:
+                ok = adapter.init()
+                runtime_status = "active" if ok else "inactive"
+                adapter_err = str(getattr(adapter, "last_init_error", "") or "").strip()
+                if adapter_err:
+                    from app.core.net_safety import scrub_sensitive_text
 
-                adapter_err = scrub_sensitive_text(adapter_err, max_len=240)
-            last_error = None if ok else (adapter_err or "驱动初始化失败")
-            if ok:
-                config_snapshot = merge_runtime_account_config_values(
-                    snapshot.drive_type,
-                    snapshot.config_json,
-                    snapshot.cookie,
-                    adapter.export_runtime_config(),
+                    adapter_err = scrub_sensitive_text(adapter_err, max_len=240)
+                last_error = None if ok else (adapter_err or "驱动初始化失败")
+                if ok:
+                    config_snapshot = merge_runtime_account_config_values(
+                        snapshot.drive_type,
+                        snapshot.config_json,
+                        snapshot.cookie,
+                        adapter.export_runtime_config(),
+                    )
+                    if snapshot.drive_type == "cloud189":
+                        refresh_token = str(config_snapshot.get("refresh_token") or config_snapshot.get("refreshToken") or "").strip()
+                        if not refresh_token:
+                            last_error = "dl302: 缺少 access_token/refresh_token，302/CAS 播放不可用，请重新登录"
+                    config_snapshot, _ = sanitize_drive_config_legacy_secrets(
+                        config_snapshot,
+                        strip_password_when_token_present=True,
+                    )
+                    config_json_value = json.dumps(config_snapshot, ensure_ascii=False)
+                    cookie_value = AdapterRegistry.serialize_config(snapshot.drive_type, config_snapshot)
+                    profile = _build_account_profile(adapter, snapshot)
+                    if profile is not None:
+                        profile_json_value = json.dumps(profile, ensure_ascii=False)
+            except DriveAuthRequired as exc:
+                session = create_auth_session(
+                    account_id=snapshot.id,
+                    drive_type=snapshot.drive_type,
+                    method=exc.method,
+                    adapter=exc.adapter or adapter,
+                    payload=exc.payload,
                 )
-                if snapshot.drive_type == "cloud189":
-                    refresh_token = str(config_snapshot.get("refresh_token") or config_snapshot.get("refreshToken") or "").strip()
-                    if not refresh_token:
-                        last_error = "dl302: 缺少 access_token/refresh_token，302/CAS 播放不可用，请重新登录"
-                config_snapshot, _ = sanitize_drive_config_legacy_secrets(
-                    config_snapshot,
-                    strip_password_when_token_present=True,
+                raise ApiError(
+                    code="DRIVE_ACCOUNT_AUTH_REQUIRED",
+                    message=exc.message or "需要二次认证",
+                    http_status=409,
+                    detail=json.dumps(
+                        {
+                            "account_id": snapshot.id,
+                            "drive_type": snapshot.drive_type,
+                            "method": exc.method,
+                            "session_id": session.session_id,
+                            "payload": exc.payload,
+                        },
+                        ensure_ascii=False,
+                    ),
                 )
-                config_json_value = json.dumps(config_snapshot, ensure_ascii=False)
-                cookie_value = AdapterRegistry.serialize_config(snapshot.drive_type, config_snapshot)
-                profile = _build_account_profile(adapter, snapshot)
-                if profile is not None:
-                    profile_json_value = json.dumps(profile, ensure_ascii=False)
-        except DriveAuthRequired as exc:
-            session = create_auth_session(
-                account_id=snapshot.id,
-                drive_type=snapshot.drive_type,
-                method=exc.method,
-                adapter=exc.adapter or adapter,
-                payload=exc.payload,
-            )
-            raise ApiError(
-                code="DRIVE_ACCOUNT_AUTH_REQUIRED",
-                message=exc.message or "需要二次认证",
-                http_status=409,
-                detail=json.dumps(
-                    {
-                        "account_id": snapshot.id,
-                        "drive_type": snapshot.drive_type,
-                        "method": exc.method,
-                        "session_id": session.session_id,
-                        "payload": exc.payload,
-                    },
-                    ensure_ascii=False,
-                ),
-            )
-        except Exception as exc:
-            from app.core.net_safety import humanize_adapter_error
+            except Exception as exc:
+                from app.core.net_safety import humanize_adapter_error
 
-            raw_exc = exc
-            ok = False
-            runtime_status = "error"
-            last_error = humanize_adapter_error(exc)
-            transient_failure = is_transient_probe_error(exc)
+                raw_exc = exc
+                ok = False
+                runtime_status = "error"
+                last_error = humanize_adapter_error(exc)
+                transient_failure = is_transient_probe_error(exc)
 
     if ok:
         probe_fail_count = 0
@@ -1570,12 +1550,9 @@ def sanitize_drive_config_legacy_secrets(
 
 
 def _normalize_account_payload(
-    drive_type: str,
-    config: dict | None,
-    cookie: str | None,
-    *,
-    current_config_json: str | None = None,
-    current_cookie: str | None = None,
+    drive_type: str, config: dict | None, cookie: str | None, *,
+    current_config_json: str | None = None, current_cookie: str | None = None,
+    db: Session | None = None, account_id: int | None = None,
 ) -> tuple[dict, str]:
     from app.core.net_safety import is_masked_secret_placeholder, merge_preserved_secrets
 
@@ -1662,23 +1639,17 @@ def _normalize_account_payload(
         from app.services.dl302_settings import validate_strm_output_subdir
 
         try:
-            normalized_config["strm_output_subdir"] = validate_strm_output_subdir(
-                normalized_config.get("strm_output_subdir")
-            )
+            normalized_config["strm_output_subdir"] = validate_strm_output_subdir(normalized_config.get("strm_output_subdir"))
         except ValueError as exc:
             raise bad_request("VALIDATION_ERROR", str(exc)) from exc
+    from app.services.drive_account_roles import normalize_and_validate_role_config
+    normalize_and_validate_role_config(db, drive_type=drive_type, config=normalized_config, account_id=account_id)
     return normalized_config, runtime_cookie
 
 
-_PREVIEW_BROWSE_STRIP_PATH_KEYS = {
-    "default_transfer_dir",
-    "default_library_root",
-    "lsdir_cache_path",
-    "strm_scan_path",
-    "static_lsdir_cache_path",
-    "strm_output_subdir",
-    "302_path",
-}
+from app.services.drive_account_runtime_context import PREVIEW_STRIP_PATH_KEYS as _RUNTIME_STRIP_PATH_KEYS
+
+_PREVIEW_BROWSE_STRIP_PATH_KEYS = set(_RUNTIME_STRIP_PATH_KEYS)
 _PREVIEW_BROWSE_MAX_ITEMS = 500
 _PREVIEW_BROWSE_ACCOUNT_SENTINEL = "__preview_browse_ephemeral__"
 
@@ -1759,7 +1730,18 @@ def preview_browse_drive_account_dirs(
     account_id: int | None = None,
     path: str = "/",
 ) -> dict[str, Any]:
-    """新建/编辑账号保存前，用表单内实时凭据在内存中列一级云盘目录（不落库、不污染全局适配器缓存、零长 DB 会话）。"""
+    """新建/编辑账号保存前，通过统一运行时上下文列一级云盘目录（草稿隔离凭据守卫，实号绝不阻断令牌旋转落库）。"""
+    from app.core.net_safety import humanize_adapter_error, scrub_sensitive_text
+    from app.extensions.runtime.drive_op import PRIORITY_INTERACTIVE, drive_op_priority
+    from app.services.drive_account_runtime_context import (
+        build_account_runtime_context,
+        has_unsaved_credential_override,
+        open_account_runtime_adapter,
+    )
+    from app.services.drive_browse import _bool_is_dir, _pick_fid, _pick_name
+    from app.services.lsdir_engine.profiles import get_drive_scan_profile
+    from app.services.monitor_organize import applier
+
     dt = str(drive_type or "").strip()
     if dt not in AdapterFactory.get_supported_types():
         raise bad_request("DRIVE_TYPE_INVALID", "不支持的驱动类型")
@@ -1768,6 +1750,7 @@ def preview_browse_drive_account_dirs(
 
     existing_config_json: str | None = None
     existing_cookie: str | None = None
+    existing_account_name: str | None = None
     if account_id is not None:
         with session_scope() as rdb:
             acc = rdb.get(DriveAccount, int(account_id))
@@ -1777,160 +1760,101 @@ def preview_browse_drive_account_dirs(
                 raise bad_request("DRIVE_TYPE_INVALID", "账号网盘类型与预览参数不一致")
             existing_config_json = _strip_path_keys_from_config_json(acc.config_json)
             existing_cookie = acc.cookie
+            existing_account_name = str(acc.name or "").strip() or None
 
-    # 仅取认证/代理/家庭云等连接参数，显式清空业务路径键（避免表单或 DB 存量错填/重叠路径反而阻断选目录修正）
-    clean_config: dict[str, Any] | None = None
-    if isinstance(config, dict):
-        clean_config = {k: v for k, v in config.items() if str(k) not in _PREVIEW_BROWSE_STRIP_PATH_KEYS}
-        for strip_k in _PREVIEW_BROWSE_STRIP_PATH_KEYS:
-            clean_config[strip_k] = ""
-    elif cookie is None and (existing_config_json is not None or existing_cookie is not None):
-        clean_config = {strip_k: "" for strip_k in _PREVIEW_BROWSE_STRIP_PATH_KEYS}
+    # INV-41 & PB-B01: 未落库新建（account_id is None）或编辑态试填了未保存新凭据草稿 -> 视为草稿预览开守卫（绝不覆写 DB）；
+    # 编辑态无未保存凭据覆写（使用 DB 真实凭据）-> 视为实号运行关守卫，保证旋转 refresh_token/__puus/SSON 100% 落库。
+    is_draft_preview = (account_id is None) or has_unsaved_credential_override(
+        dt, config=config, cookie=cookie, existing_config_json=existing_config_json, existing_cookie=existing_cookie,
+    )
+    ctx = build_account_runtime_context(
+        dt,
+        config=config,
+        cookie=cookie,
+        account_id=(None if is_draft_preview else account_id),
+        account_name=(None if is_draft_preview else existing_account_name),
+        existing_config_json=existing_config_json,
+        existing_cookie=existing_cookie,
+        strip_path_keys=True,
+        require_web_cookie_for_quark_uc=True,
+        is_ephemeral_draft=is_draft_preview,
+        normalize_payload_fn=_normalize_account_payload,
+    )
 
-    try:
-        runtime_config, runtime_cookie = _normalize_account_payload(
-            dt,
-            clean_config,
-            cookie,
-            current_config_json=existing_config_json,
-            current_cookie=existing_cookie,
-        )
-    except ApiError as exc:
-        if (
-            exc.code == "DRIVE_ACCOUNT_CONFIG_REQUIRED"
-            and dt.lower() in {"quark", "uc"}
-            and isinstance(clean_config, dict)
-            and not str(clean_config.get("cookie") or "").strip()
-            and any(
-                str(clean_config.get(k) or "").strip()
-                for k in ("refresh_token", "access_token", "query_token", "tv_refresh_token", "tv_access_token")
-            )
-        ):
-            raise bad_request(
-                "DRIVE_ACCOUNT_COOKIE_MISSING",
-                "夸克 / UC 浏览目录需要网页 Cookie（仅 TV 扫码凭据无法列目录），请先完成网页扫码或填写 Cookie 后再选目录",
-            ) from exc
-        raise
-
-    if dt.lower() in {"quark", "uc"} and not str(runtime_config.get("cookie") or "").strip():
-        raise bad_request(
-            "DRIVE_ACCOUNT_COOKIE_MISSING",
-            "夸克 / UC 浏览目录需要网页 Cookie（仅 TV 扫码凭据无法列目录），请先完成网页扫码或填写 Cookie 后再选目录",
-        )
-
-    adapter_class = AdapterFactory.ADAPTER_MAP.get(dt)
-    if adapter_class is None:
-        raise bad_request("DRIVE_TYPE_INVALID", "不支持的驱动类型")
-
-    from app.core.net_safety import humanize_adapter_error, normalize_account_proxy_url, scrub_sensitive_text
-    from app.extensions.adapters.adapter_factory import iter_adapter_sessions
-    from app.extensions.runtime.adapter_credential_store import ephemeral_preview_credential_guard
-    from app.extensions.runtime.drive_op import PRIORITY_INTERACTIVE, configure_session_pool, drive_op_priority
-    from app.services.drive_browse import _bool_is_dir, _pick_fid, _pick_name
-    from app.services.lsdir_engine.profiles import get_drive_scan_profile
-    from app.services.monitor_organize import applier
-
-    resolved_cfg = adapter_class.resolve_runtime_config(config=runtime_config, cookie=runtime_cookie)
-    raw_proxy = str((resolved_cfg or {}).get("proxy_url") or "").strip()
-    norm_proxy = normalize_account_proxy_url(raw_proxy) if raw_proxy else ""
-
-    adapter: Any = None
-    with ephemeral_preview_credential_guard():
+    with open_account_runtime_adapter(ctx, use_factory=False, close_on_exit=True) as adapter:
         try:
-            adapter = adapter_class(
-                cookie=runtime_cookie,
-                index=0,
-                config=resolved_cfg,
-                account_name=_PREVIEW_BROWSE_ACCOUNT_SENTINEL,
-                no_login=False,
+            ok = adapter.init()
+        except DriveAuthRequired as exc:
+            safe_auth_msg = scrub_sensitive_text(
+                exc.message or "当前登录凭据需要二次认证，完成后才可浏览目录",
+                max_len=160,
             )
-            setattr(adapter, "account_name", _PREVIEW_BROWSE_ACCOUNT_SENTINEL)
-            if hasattr(adapter, "_account_name"):
-                setattr(adapter, "_account_name", _PREVIEW_BROWSE_ACCOUNT_SENTINEL)
+            raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", safe_auth_msg) from exc
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", f"网盘登录校验失败：{humanize_adapter_error(exc)}") from exc
+        if not ok:
+            raw_err_msg = str(getattr(adapter, "last_init_error", "") or "").strip() or "网盘登录校验失败，请检查 Cookie/凭据是否有效"
+            raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", scrub_sensitive_text(raw_err_msg, max_len=160))
 
-            for sess_obj in iter_adapter_sessions(adapter):
-                if hasattr(sess_obj, "mount"):
-                    configure_session_pool(sess_obj, pool_connections=4, pool_maxsize=8)
-                    if norm_proxy:
-                        sess_obj.trust_env = False
-                        sess_obj.proxies = {"http": norm_proxy, "https": norm_proxy}
-
-            try:
-                ok = adapter.init()
-            except DriveAuthRequired as exc:
-                safe_auth_msg = scrub_sensitive_text(
-                    exc.message or "当前登录凭据需要二次认证，完成后才可浏览目录",
-                    max_len=160,
-                )
-                raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", safe_auth_msg) from exc
-            except ApiError:
-                raise
-            except Exception as exc:
-                raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", f"网盘登录校验失败：{humanize_adapter_error(exc)}") from exc
-            if not ok:
-                raw_err_msg = str(getattr(adapter, "last_init_error", "") or "").strip() or "网盘登录校验失败，请检查 Cookie/凭据是否有效"
-                raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", scrub_sensitive_text(raw_err_msg, max_len=160))
-
-            prof = get_drive_scan_profile(dt)
-            try:
-                with drive_op_priority(PRIORITY_INTERACTIVE):
-                    if norm_path == "/":
-                        dir_fid = "0"
-                    elif prof.dir_id_mode == "path":
-                        dir_fid = norm_path
-                    else:
-                        dir_fid = applier.resolve_fid_with_fallback(adapter, norm_path)
-                    if not dir_fid:
-                        raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云盘目录不存在：{norm_path}")
-                    raw_resp = adapter.ls_dir(dir_fid, max_items=_PREVIEW_BROWSE_MAX_ITEMS) or {}
-            except ApiError:
-                raise
-            except Exception as exc:
-                raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", f"读取云盘目录失败：{humanize_adapter_error(exc)}") from exc
-
-            err_text = _extract_preview_lsdir_error(raw_resp)
-            if err_text:
-                if norm_path != "/" and (
-                    "code=-9" in err_text
-                    or "不存在" in err_text
-                    or "not found" in err_text.lower()
-                    or "not exist" in err_text.lower()
-                ):
+        prof = get_drive_scan_profile(dt)
+        try:
+            with drive_op_priority(PRIORITY_INTERACTIVE):
+                if norm_path == "/":
+                    dir_fid = "0"
+                elif prof.dir_id_mode == "path":
+                    dir_fid = norm_path
+                else:
+                    dir_fid = applier.resolve_fid_with_fallback(adapter, norm_path)
+                if not dir_fid:
                     raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云盘目录不存在：{norm_path}")
-                raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", f"读取云盘目录失败：{scrub_sensitive_text(err_text, max_len=160)}")
+                raw_resp = adapter.ls_dir(dir_fid, max_items=_PREVIEW_BROWSE_MAX_ITEMS) or {}
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", f"读取云盘目录失败：{humanize_adapter_error(exc)}") from exc
 
-            raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
-            truncated = len(raw_list) >= _PREVIEW_BROWSE_MAX_ITEMS
-            items: list[dict[str, Any]] = []
-            seen_paths: set[str] = set()
-            for entry in raw_list:
-                if not isinstance(entry, dict) or not _bool_is_dir(entry):
-                    continue
-                name = _pick_name(entry).strip().strip("/")
-                if not name or name in (".", ".."):
-                    continue
-                child_path = f"/{name}" if norm_path == "/" else f"{norm_path}/{name}"
-                if child_path in seen_paths:
-                    continue
-                seen_paths.add(child_path)
-                items.append(
-                    {
-                        "fid": _pick_fid(entry),
-                        "name": name,
-                        "path": child_path,
-                        "is_dir": True,
-                    }
-                )
-            items.sort(key=lambda x: x["name"].lower())
-            return {
-                "path": norm_path,
-                "breadcrumbs": _build_preview_breadcrumbs(norm_path),
-                "items": items,
-                "truncated": truncated,
-            }
-        finally:
-            if adapter is not None:
-                _close_ephemeral_adapter_sessions(adapter)
+        err_text = _extract_preview_lsdir_error(raw_resp)
+        if err_text:
+            if norm_path != "/" and (
+                "code=-9" in err_text
+                or "不存在" in err_text
+                or "not found" in err_text.lower()
+                or "not exist" in err_text.lower()
+            ):
+                raise not_found("FILE_MANAGER_PATH_NOT_FOUND", f"云盘目录不存在：{norm_path}")
+            raise bad_request("DRIVE_ACCOUNT_PROBE_FAILED", f"读取云盘目录失败：{scrub_sensitive_text(err_text, max_len=160)}")
+
+        raw_list = ((raw_resp.get("data") or {}).get("list") or []) if isinstance(raw_resp, dict) else []
+        truncated = len(raw_list) >= _PREVIEW_BROWSE_MAX_ITEMS
+        items: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
+        for entry in raw_list:
+            if not isinstance(entry, dict) or not _bool_is_dir(entry):
+                continue
+            name = _pick_name(entry).strip().strip("/")
+            if not name or name in (".", ".."):
+                continue
+            child_path = f"/{name}" if norm_path == "/" else f"{norm_path}/{name}"
+            if child_path in seen_paths:
+                continue
+            seen_paths.add(child_path)
+            items.append(
+                {
+                    "fid": _pick_fid(entry),
+                    "name": name,
+                    "path": child_path,
+                    "is_dir": True,
+                }
+            )
+        items.sort(key=lambda x: x["name"].lower())
+        return {
+            "path": norm_path,
+            "breadcrumbs": _build_preview_breadcrumbs(norm_path),
+            "items": items,
+            "truncated": truncated,
+        }
 
 
 def log_drive_cache_refresh_result(

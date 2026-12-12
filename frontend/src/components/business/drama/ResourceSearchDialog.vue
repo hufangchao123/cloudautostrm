@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, reactive, computed, watch, nextTick } from 'vue'
+import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -43,6 +45,10 @@ interface Props {
   actions?: ResourceSearchAction[] | null
   /** 逐条只读预览的重命名上下文（pattern/replace 等） */
   previewContext?: SharePreviewContext | null
+  /** 可选 TMDB 上下文：用于聚影本地提权、RE0 精准透传与季感知打分 */
+  tmdbId?: number | null
+  mediaType?: string | null
+  season?: number | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -52,6 +58,9 @@ const props = withDefaults(defineProps<Props>(), {
   multiSelect: false,
   actions: null,
   previewContext: null,
+  tmdbId: null,
+  mediaType: null,
+  season: null,
 })
 
 const emit = defineEmits<{
@@ -60,9 +69,12 @@ const emit = defineEmits<{
   action: [key: string, items: TaskSuggestionItem[]]
 }>()
 
+const router = useRouter()
+
 // ===== State =====
 const HISTORY_KEY = 'resource_search_history'
 const PAGE_SIZE = 30
+const PREVERIFY_TOP_N = 8
 
 const query = ref('')
 const inputRef = ref<InstanceType<typeof Input> | null>(null)
@@ -278,9 +290,9 @@ const displayItems = computed(() => filteredItems.value.slice(0, visibleCount.va
 // 搜索范围提示：优先展示已确定的单一网盘类型，否则展示已有账号类型集合
 const scopeHint = computed(() => {
   const dt = String(props.driveType || '').trim()
-  if (dt) return `已限定 ${dt}`
+  if (dt) return `已限定 ${getDriveTypeLabel(dt)}`
   const list = (props.driveTypes || []).map((x) => String(x || '').trim()).filter(Boolean)
-  if (list.length) return `已有账号：${list.join(' / ')}`
+  if (list.length) return `已有账号：${list.map((x) => getDriveTypeLabel(x)).join(' / ')}`
   return ''
 })
 
@@ -290,6 +302,8 @@ const stats = computed(() => {
     total: list.length,
     valid: list.filter((x) => x.verify === true).length,
     invalid: list.filter((x) => x.verify === false).length,
+    verifying: list.filter((x) => x.verifyStatus === 'verifying').length,
+    unverified: list.filter((x) => (x.verify === null || x.verify === undefined) && x.verifyStatus !== 'verifying').length,
     pending: list.filter((x) => x.verify === null || x.verify === undefined).length,
   }
 })
@@ -327,12 +341,18 @@ async function doSearch(deep: 0 | 1, force = false) {
   const runId = search.runId
   pushHistory(q)
   try {
-    const res = await fetchTaskSuggestions(q, deep, props.driveType, null, props.driveTypes, force)
+    const res = await fetchTaskSuggestions(q, deep, props.driveType, null, props.driveTypes, force, {
+      tmdb_id: props.tmdbId,
+      media_type: props.mediaType,
+      season: props.season,
+    })
     if (runId !== search.runId) return
     search.message = String(res?.message || '').trim()
-    search.items = (res?.data || []).filter((x) => x && x.shareurl).map((x) => ({ ...x, verify: null }))
+    search.items = (res?.data || [])
+      .filter((x) => x && x.shareurl)
+      .map((x) => ({ ...x, verify: null, verifyStatus: 'unverified' as const }))
     if (search.items.length) {
-      verifyItems(runId, search.items)
+      void verifyItems(runId, search.items.slice(0, PREVERIFY_TOP_N))
     }
   } catch {
     if (runId === search.runId) search.message = '搜索失败，请稍后重试'
@@ -341,11 +361,24 @@ async function doSearch(deep: 0 | 1, force = false) {
   }
 }
 
-// ===== Verify（按网盘类型分组逐组验证，组间随机延迟防限流）=====
-async function verifyItems(runId: number, items: TaskSuggestionItem[]) {
+// ===== Verify（首轮轻量预验 Top 8；点击“验证剩余”仅验当前筛选结果未验证项）=====
+async function verifyRemainingFiltered() {
+  if (search.verifying) return
+  const targets = filteredItems.value.filter(
+    (x) => (x.verify === null || x.verify === undefined) && x.verifyStatus !== 'verifying',
+  )
+  if (!targets.length) return
+  await verifyItems(search.runId, targets)
+}
+
+async function verifyItems(runId: number, targetItems: TaskSuggestionItem[]) {
+  const pendingItems = targetItems.filter((x) => x.shareurl && (x.verify === null || x.verify === undefined))
+  if (!pendingItems.length) return
   search.verifying = true
-  const pending = items.filter((x) => x.shareurl && (x.verify === null || x.verify === undefined)).map((x) => x.shareurl)
-  const dedup = Array.from(new Set(pending))
+  for (const it of pendingItems) {
+    it.verifyStatus = 'verifying'
+  }
+  const dedup = Array.from(new Set(pendingItems.map((x) => x.shareurl)))
 
   const byDrive = new Map<string, string[]>()
   const unknown: string[] = []
@@ -365,21 +398,30 @@ async function verifyItems(runId: number, items: TaskSuggestionItem[]) {
 
   for (const { shareurls } of driveGroups) {
     if (runId !== search.runId || !props.visible) return
+    const urlSet = new Set(shareurls)
     try {
       const res = await verifyTaskSuggestions(shareurls)
       if (runId !== search.runId) return
       const mapping = new Map((res.items || []).map((it) => [it.shareurl, it]))
-      for (const it of items) {
-        if (!it.shareurl) continue
+      for (const it of search.items) {
+        if (!it.shareurl || !urlSet.has(it.shareurl)) continue
         const row = mapping.get(it.shareurl)
-        if (!row) continue
-        it.verify = Boolean(row.ok)
-        if (row.max_file_size) it.maxFileSize = Number(row.max_file_size) || null
+        if (row) {
+          it.verify = Boolean(row.ok)
+          it.verifyStatus = 'verified'
+          if (row.max_file_size) it.maxFileSize = Number(row.max_file_size) || null
+        } else if (it.verifyStatus === 'verifying') {
+          it.verifyStatus = 'unverified'
+        }
       }
-      markLargestAndSort(items)
+      markLargestAndSort(search.items)
     } catch {
       if (runId !== search.runId) return
-      // 校验接口网络异常或临时 5xx 时，保留链接为待确认态（可点击选择），不误标全部链接为失效不可选
+      for (const it of search.items) {
+        if (it.shareurl && urlSet.has(it.shareurl) && it.verifyStatus === 'verifying') {
+          it.verifyStatus = 'unverified'
+        }
+      }
       if (!search.message) {
         search.message = '部分链接实时校验暂时不可用，仍可直接点击条目选用或预览'
       }
@@ -392,19 +434,30 @@ async function verifyItems(runId: number, items: TaskSuggestionItem[]) {
     try {
       await previewShare({ shareurl: url, max_items: 1 })
       if (runId !== search.runId) return
-      for (const it of items) {
-        if (it.shareurl === url) it.verify = true
+      for (const it of search.items) {
+        if (it.shareurl === url) {
+          it.verify = true
+          it.verifyStatus = 'verified'
+        }
       }
     } catch {
       if (runId !== search.runId) return
-      for (const it of items) {
-        if (it.shareurl === url) it.verify = false
+      for (const it of search.items) {
+        if (it.shareurl === url) {
+          it.verify = false
+          it.verifyStatus = 'verified'
+        }
       }
     }
   }
 
   if (runId === search.runId) {
-    markLargestAndSort(items)
+    for (const it of search.items) {
+      if (it.verifyStatus === 'verifying') {
+        it.verifyStatus = it.verify === null || it.verify === undefined ? 'unverified' : 'verified'
+      }
+    }
+    markLargestAndSort(search.items)
     search.verifying = false
   }
 }
@@ -413,11 +466,19 @@ function markLargestAndSort(items: TaskSuggestionItem[]) {
   const sizes = items.map((x) => Number(x.maxFileSize) || 0)
   const max = sizes.length ? Math.max(...sizes) : 0
   for (const it of items) it.isLargest = max > 0 && (Number(it.maxFileSize) || 0) === max
-  // 有效结果按文件大小降序排前面，失效/未知结果排后面
-  search.items = [
-    ...items.filter((i) => i.verify === true).sort((a, b) => (Number(b.maxFileSize) || 0) - (Number(a.maxFileSize) || 0)),
-    ...items.filter((i) => i.verify !== true),
-  ]
+  // 保留后端 (priority, -rank_score) 主序，仅同优先级同分时按 -maxFileSize 破平局；已失效沉底
+  search.items = [...items].sort((a, b) => {
+    const invA = a.verify === false ? 1 : 0
+    const invB = b.verify === false ? 1 : 0
+    if (invA !== invB) return invA - invB
+    const prioA = Number(a.priority ?? 100)
+    const prioB = Number(b.priority ?? 100)
+    if (prioA !== prioB) return prioA - prioB
+    const scoreA = Number(a.rank_score ?? 0)
+    const scoreB = Number(b.rank_score ?? 0)
+    if (scoreA !== scoreB) return scoreB - scoreA
+    return (Number(b.maxFileSize) || 0) - (Number(a.maxFileSize) || 0)
+  })
 }
 
 // ===== Interaction =====
@@ -433,6 +494,11 @@ function selectItem(item: TaskSuggestionItem) {
 function close() {
   search.runId += 1
   emit('update:visible', false)
+}
+
+function openSearchSourceSettings() {
+  close()
+  void router.push('/settings?section=engines&sub=search')
 }
 
 function onListScroll() {
@@ -485,13 +551,14 @@ watch(
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="visible" class="fixed inset-0 z-[100] flex items-end justify-center p-0 sm:items-center sm:p-6">
-      <!-- Overlay -->
-      <div class="modal-backdrop absolute inset-0" @mousedown.self="close" />
-
-      <!-- Panel -->
-      <div class="modal-surface relative z-10 flex h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-[24px] rounded-b-none sm:h-[85dvh] sm:rounded-[28px]">
+  <BaseModal
+    :open="visible"
+    hide-header
+    width="max-w-3xl"
+    z-class="z-[100]"
+    content-class="h-[92dvh] sm:h-[85dvh]"
+    @close="close"
+  >
         <!-- Header -->
         <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-4 py-3 sm:px-5">
           <div class="flex items-center gap-2">
@@ -582,6 +649,16 @@ watch(
                 <span class="inline-flex items-center gap-0.5"><CheckCircle2 class="h-3 w-3 text-green-500" /> {{ stats.valid }}</span>
                 <span class="inline-flex items-center gap-0.5"><XCircle class="h-3 w-3 text-red-400" /> {{ stats.invalid }}</span>
                 <span v-if="stats.pending" class="inline-flex items-center gap-0.5"><HelpCircle class="h-3 w-3" /> {{ stats.pending }}</span>
+                <Button
+                  v-if="stats.unverified > 0"
+                  size="sm"
+                  variant="outline"
+                  class="h-6 px-2 text-[11px]"
+                  :disabled="search.verifying"
+                  @click="verifyRemainingFiltered"
+                >
+                  验证剩余 {{ stats.unverified }} 条
+                </Button>
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
@@ -665,9 +742,17 @@ watch(
               <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': probingHealth }" />
               <span>重试探活</span>
             </button>
-            <span v-if="sourceHealth.healthy_count === 0" class="text-amber-600 dark:text-amber-300">
-              当前无可用搜索源，请前往「系统设置 → 资源搜索」配置 CloudSaver / PanSou / TG 频道
-            </span>
+            <div v-if="sourceHealth.healthy_count === 0" class="flex flex-wrap items-center gap-2 text-amber-700 dark:text-amber-300">
+              <span>当前无可用搜索源，请前往「系统设置 → 资源搜索」配置 CloudSaver / PanSou / TG 频道 / HDHive</span>
+              <button
+                type="button"
+                data-testid="goto-search-source-settings"
+                class="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/25 dark:text-amber-200 cursor-pointer"
+                @click="openSearchSourceSettings"
+              >
+                去配置搜索源 →
+              </button>
+            </div>
           </div>
         </div>
 
@@ -698,15 +783,45 @@ watch(
           </div>
 
           <!-- Empty -->
-          <div v-else-if="search.searched && !filteredItems.length" class="flex flex-col items-center justify-center gap-1.5 py-16 text-sm text-[hsl(var(--muted-foreground))]">
+          <div v-else-if="search.searched && !filteredItems.length" class="flex flex-col items-center justify-center gap-2 py-16 text-sm text-[hsl(var(--muted-foreground))]">
             <Search class="h-8 w-8 opacity-40" />
-            <span>{{ search.items.length ? '当前筛选条件下没有结果，试试其他渠道或网盘' : '未搜索到资源，试试深度搜索或换个关键词' }}</span>
+            <span>
+              {{
+                search.items.length
+                  ? '当前筛选条件下没有结果，试试其他渠道或网盘'
+                  : sourceHealth && sourceHealth.healthy_count === 0
+                    ? '当前尚未启用任何可用搜索源，请先配置搜索源后再试'
+                    : '未搜索到资源，试试深度搜索或换个关键词'
+              }}
+            </span>
+            <Button
+              v-if="!search.items.length && sourceHealth && sourceHealth.healthy_count === 0"
+              size="sm"
+              variant="outline"
+              @click="openSearchSourceSettings"
+            >
+              去配置搜索源 →
+            </Button>
           </div>
 
           <!-- Idle -->
-          <div v-else-if="!search.searched" class="flex flex-col items-center justify-center gap-1.5 py-16 text-sm text-[hsl(var(--muted-foreground))]">
+          <div v-else-if="!search.searched" class="flex flex-col items-center justify-center gap-2 py-16 text-sm text-[hsl(var(--muted-foreground))]">
             <Search class="h-8 w-8 opacity-40" />
-            <span>输入关键词开始搜索，结果来自网络，请自行辨识</span>
+            <span>
+              {{
+                sourceHealth && sourceHealth.healthy_count === 0
+                  ? '当前尚未启用可用搜索源，建议先配置 PanSou / CloudSaver / TG / HDHive'
+                  : '输入关键词开始搜索，结果来自网络，请自行辨识'
+              }}
+            </span>
+            <Button
+              v-if="sourceHealth && sourceHealth.healthy_count === 0"
+              size="sm"
+              variant="outline"
+              @click="openSearchSourceSettings"
+            >
+              去配置搜索源 →
+            </Button>
           </div>
 
           <!-- Items -->
@@ -733,7 +848,13 @@ watch(
                   />
                   <CheckCircle2 v-if="item.verify === true" class="h-3.5 w-3.5 shrink-0 text-green-500" />
                   <XCircle v-else-if="item.verify === false" class="h-3.5 w-3.5 shrink-0 text-red-400" />
-                  <Loader2 v-else class="h-3.5 w-3.5 shrink-0 animate-spin text-[hsl(var(--muted-foreground))]" />
+                  <Loader2 v-else-if="item.verifyStatus === 'verifying'" class="h-3.5 w-3.5 shrink-0 animate-spin text-[hsl(var(--muted-foreground))]" />
+                  <span
+                    v-else
+                    class="inline-flex shrink-0 items-center rounded border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.5)] px-1 py-0.2 text-[10px] text-[hsl(var(--muted-foreground))]"
+                  >
+                    待验
+                  </span>
                   <DriveIcon :code="item.drive_type || itemDriveType(item)" size="xs" />
                   <span class="truncate text-sm font-medium text-[hsl(var(--foreground))]">{{ item.taskname || item.content }}</span>
                   <Badge
@@ -752,6 +873,12 @@ watch(
                   </Badge>
                 </div>
                 <div class="flex shrink-0 items-center gap-1">
+                  <Badge v-if="item.quality_label" variant="outline" class="border-violet-300 bg-violet-500/10 text-[10px] text-violet-700 dark:text-violet-300">
+                    {{ item.quality_label }}
+                  </Badge>
+                  <Badge v-if="item.episode_hint" variant="outline" class="border-emerald-300 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300">
+                    {{ item.episode_hint }}
+                  </Badge>
                   <Badge v-if="item.requires_offline" variant="outline" class="border-pink-300 bg-pink-500/10 text-[10px] text-pink-600 dark:text-pink-300">
                     需离线下载
                   </Badge>
@@ -836,9 +963,7 @@ watch(
             <Button size="sm" variant="ghost" @click="close">关闭</Button>
           </div>
         </div>
-      </div>
-    </div>
-  </Teleport>
+  </BaseModal>
 
   <!-- 逐条详情预览：看文件与重命名预览的同时，支持直接替换主链接 / 添加到备用链接（并自动带入选中的子目录） -->
   <SharePreviewDialog

@@ -84,6 +84,17 @@ DEFAULT_NOTIFY_TEMPLATES: dict[str, Any] = {
             ),
         },
         "organize_failed": {"enabled": True, "label": "监控整理失败", "title": "❌ 媒体整理失败：{task_name}", "body": "{task_name} 整理失败：{reason}"},
+        "organize_needs_confirm": {
+            "enabled": True,
+            "label": "监控整理待人工确认",
+            "title": "⚠️ {task_name} 有 {count} 个文件待人工确认",
+            "body": (
+                "{% if storage_label %}存储：{storage_label} · {% endif %}"
+                "本次无自动入库文件，有 {count} 个文件需人工确认\n"
+                "{% if err_msg %}待确认文件：{err_msg}\n{% endif %}"
+                "请前往「整理记录 → 待确认 → 去校对确认」处理"
+            ),
+        },
         "sub_added": {
             "enabled": True,
             "label": "新增追剧/订阅",
@@ -126,6 +137,7 @@ _RETRY_BACKOFF_SECONDS = (0.4, 1.2)  # 首次 + 2 次重试 = 共 3 次尝试
 # F-071: 静默期暂存内存队列（零迁移，最多 50 条）
 _PENDING_LOCK = threading.Lock()
 _PENDING: list[dict[str, Any]] = []
+_HAS_QUIET_PENDING = False
 _MAX_PENDING_ITEMS = 50
 
 
@@ -135,8 +147,15 @@ def clear_notify_dedup_cache() -> None:
 
 
 def clear_pending_notifications() -> None:
+    global _HAS_QUIET_PENDING
     with _PENDING_LOCK:
         _PENDING.clear()
+        _HAS_QUIET_PENDING = False
+
+
+def has_quiet_pending_notifications() -> bool:
+    with _PENDING_LOCK:
+        return bool(_HAS_QUIET_PENDING and _PENDING)
 
 
 def get_pending_notifications_count() -> int:
@@ -605,6 +624,7 @@ def send_test(
 
 
 def _enqueue_pending_notification(*, title: str, content: str, event_key: str | None, at: datetime) -> None:
+    global _HAS_QUIET_PENDING
     with _PENDING_LOCK:
         if len(_PENDING) >= _MAX_PENDING_ITEMS:
             dropped = _PENDING.pop(0)
@@ -617,6 +637,7 @@ def _enqueue_pending_notification(*, title: str, content: str, event_key: str | 
                 "at": at,
             }
         )
+        _HAS_QUIET_PENDING = True
 
 
 def flush_pending_notifications(
@@ -626,8 +647,10 @@ def flush_pending_notifications(
     force: bool = False,
 ) -> int:
     """F-071: 静默期结束后将暂存通知合并为一条发出，返回合并发出的条数。"""
+    global _HAS_QUIET_PENDING
     with _PENDING_LOCK:
         if not _PENDING:
+            _HAS_QUIET_PENDING = False
             return 0
     config = get_runtime_notification_config(db)
     templates = load_notify_templates(db)
@@ -636,9 +659,11 @@ def flush_pending_notifications(
 
     with _PENDING_LOCK:
         if not _PENDING:
+            _HAS_QUIET_PENDING = False
             return 0
         batch = list(_PENDING)
         _PENDING.clear()
+        _HAS_QUIET_PENDING = False
 
     title = f"夜间合并通知（{len(batch)} 条）"
     lines: list[str] = []
@@ -720,6 +745,87 @@ def _write_notify_op_log(
         logger.debug("写入通知运行日志失败", exc_info=True)
 
 
+_WINDOW_AGG_LOCK = threading.Lock()
+_WINDOW_AGG_BUCKETS: dict[tuple[str, str], list[dict[str, Any]]] = {}
+_WINDOW_AGG_TIMERS: dict[tuple[str, str], threading.Timer] = {}
+
+
+def _extract_work_key(title: str, ctx: dict[str, Any] | None) -> str:
+    if isinstance(ctx, dict):
+        for k in ("work_key", "tmdb_id", "task_name", "title_year", "save_path"):
+            v = str(ctx.get(k) or "").strip()
+            if v:
+                return v[:96]
+    return str(title or "default").strip()[:96] or "default"
+
+
+def get_window_aggregated_count() -> int:
+    with _WINDOW_AGG_LOCK:
+        return sum(len(v) for v in _WINDOW_AGG_BUCKETS.values())
+
+
+def clear_window_aggregated_notifications() -> None:
+    with _WINDOW_AGG_LOCK:
+        timers = list(_WINDOW_AGG_TIMERS.values())
+        _WINDOW_AGG_TIMERS.clear()
+        _WINDOW_AGG_BUCKETS.clear()
+    for t in timers:
+        try:
+            t.cancel()
+        except Exception as exc:
+            logger.debug("cancel notify aggregate timer ignored: %s", exc)
+
+
+def flush_window_aggregated_notifications(
+    db: Session,
+    *,
+    bucket_key: tuple[str, str] | None = None,
+    force: bool = False,
+) -> int:
+    """v2.66.0: 全天候按 `(event_key, work_key)` 将窗口期内多条通知合并为 1 条结构化摘要发出。"""
+    with _WINDOW_AGG_LOCK:
+        keys = [bucket_key] if (bucket_key is not None and bucket_key in _WINDOW_AGG_BUCKETS) else list(_WINDOW_AGG_BUCKETS.keys())
+        batches: list[tuple[tuple[str, str], list[dict[str, Any]]]] = []
+        for k in keys:
+            items = _WINDOW_AGG_BUCKETS.pop(k, None)
+            t = _WINDOW_AGG_TIMERS.pop(k, None)
+            if t is not None and force:
+                try:
+                    t.cancel()
+                except Exception as exc:
+                    logger.debug("cancel agg timer on flush ignored: %s", exc)
+            if items:
+                batches.append((k, items))
+    if not batches:
+        return 0
+    config = get_runtime_notification_config(db)
+    merged = dict(legacy_notify.DEFAULT_PUSH_CONFIG)
+    merged.update(config or {})
+    total_flushed = 0
+    for (ev_key, work_key), items in batches:
+        if len(items) == 1:
+            title = str(items[0]["title"])
+            content = str(items[0]["content"])
+        else:
+            title = f"{items[0]['title']}（合并 {len(items)} 条）"
+            lines = [f"• {str(it['content']).splitlines()[0][:140]}" for it in items]
+            content = "\n".join(lines)
+        try:
+            _send_with_retry(title, content, merged=merged, channels=None, max_attempts=3)
+            _write_notify_op_log(
+                db,
+                action="window_aggregate_flush",
+                status="success",
+                target_id=ev_key or None,
+                target_name=title[:128],
+                summary=f"全天候窗口聚合发出 work={work_key} count={len(items)}",
+            )
+            total_flushed += len(items)
+        except Exception as exc:
+            logger.warning("全天候窗口聚合通知发送异常 key=%s err=%s", (ev_key, work_key), exc)
+    return total_flushed
+
+
 def send_runtime(
     db: Session,
     title: str,
@@ -730,6 +836,7 @@ def send_runtime(
     ctx: dict[str, Any] | None = None,
     bypass_dedup: bool = False,
     bypass_quiet_hours: bool = False,
+    bypass_aggregate: bool = False,
     now_dt: datetime | None = None,
     tg_reply_markup: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -763,9 +870,9 @@ def send_runtime(
         return []
     config = get_runtime_notification_config(db)
 
+    agg_window = max(0, int(templates.get("aggregate_window_s") or 0))
     if not bypass_quiet_hours:
         if _is_in_quiet_hours(config, now_dt=now_dt, templates=templates):
-            agg_window = max(0, int(templates.get("aggregate_window_s") or 0))
             if agg_window > 0:
                 at_dt = now_dt or datetime.now(ZoneInfo("Asia/Shanghai"))
                 _enqueue_pending_notification(
@@ -789,6 +896,37 @@ def send_runtime(
         # 已离开静默期且有暂存队列时顺手 flush 合并发出
         if get_pending_notifications_count() > 0:
             flush_pending_notifications(db, now_dt=now_dt)
+
+    # v2.66.0: 修复 aggregate_window_s（如 15-30s）仅在静默期生效的缺陷——全天候按 (event_key, work_key) 合并摘要
+    if agg_window > 0 and not bypass_aggregate and channels is None and not tg_reply_markup:
+        from sqlalchemy.pool import StaticPool
+
+        bkey = (str(event_key or "generic"), _extract_work_key(eff_title, ctx))
+        bind_for_timer = db.get_bind()
+        is_static_pool = isinstance(getattr(bind_for_timer, "pool", None), StaticPool)
+
+        def _timer_flush(key_ref: tuple[str, str] = bkey, eng_ref: Any = bind_for_timer) -> None:
+            from sqlalchemy.orm import sessionmaker
+            from app.db.session import SessionLocal
+
+            sf = sessionmaker(bind=eng_ref, autoflush=False, autocommit=False) if eng_ref is not None else SessionLocal
+            try:
+                with sf() as fdb:
+                    flush_window_aggregated_notifications(fdb, bucket_key=key_ref, force=False)
+                    fdb.commit()
+            except Exception as flush_exc:
+                logger.debug("window aggregate timer flush failed key=%s err=%s", key_ref, flush_exc)
+
+        with _WINDOW_AGG_LOCK:
+            bucket = _WINDOW_AGG_BUCKETS.setdefault(bkey, [])
+            bucket.append({"title": eff_title, "content": eff_content, "event_key": event_key, "at": time.monotonic()})
+            # StaticPool 内存库严禁启动跨线程后台 Timer（防 Linux CI 下 C 层 SIGSEGV 或跨用例污染）
+            if (not is_static_pool) and (bkey not in _WINDOW_AGG_TIMERS):
+                tm = threading.Timer(float(agg_window), _timer_flush)
+                tm.daemon = True
+                _WINDOW_AGG_TIMERS[bkey] = tm
+                tm.start()
+        return [{"channel": "aggregate_window", "ok": True, "queued": True, "window_s": agg_window, "bucket_key": list(bkey)}]
 
     if not bypass_dedup and _should_dedup(eff_title, eff_content):
         logger.info("重复通知已自动去重跳过：%s", eff_title[:60])

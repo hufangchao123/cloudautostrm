@@ -47,8 +47,17 @@ def _set_refresh_cookie(response: Response, token: str) -> None:
         secure=settings.refresh_token_cookie_secure,
         samesite=settings.refresh_token_cookie_samesite,
         domain=settings.refresh_token_cookie_domain,
-        path="/",
+        path="/api/auth",
         max_age=settings.refresh_token_expires_seconds,
+    )
+    # 清理存量 Path=/ 根路径旧 Cookie，防止 RFC 6265 双 Cookie 优先级冲突导致刷新 401 循环
+    response.delete_cookie(
+        key=settings.refresh_token_cookie_name,
+        domain=settings.refresh_token_cookie_domain,
+        path="/",
+        httponly=True,
+        secure=settings.refresh_token_cookie_secure,
+        samesite=settings.refresh_token_cookie_samesite,
     )
 
 
@@ -56,7 +65,18 @@ def clear_refresh_cookie(response: Response) -> None:
     response.delete_cookie(
         key=settings.refresh_token_cookie_name,
         domain=settings.refresh_token_cookie_domain,
+        path="/api/auth",
+        httponly=True,
+        secure=settings.refresh_token_cookie_secure,
+        samesite=settings.refresh_token_cookie_samesite,
+    )
+    response.delete_cookie(
+        key=settings.refresh_token_cookie_name,
+        domain=settings.refresh_token_cookie_domain,
         path="/",
+        httponly=True,
+        secure=settings.refresh_token_cookie_secure,
+        samesite=settings.refresh_token_cookie_samesite,
     )
 
 
@@ -132,3 +152,66 @@ def revoke_refresh_token(db: Session, *, request: Request) -> None:
 def ensure_password_policy(password: str) -> None:
     if len(password) < 8 or not any(not c.isalnum() for c in password):
         raise bad_request("PASSWORD_WEAK", "密码强度不足", detail="至少8位且包含特殊字符")
+
+
+def list_active_user_sessions(
+    db: Session,
+    *,
+    user_id: int,
+    current_refresh_cookie: str | None,
+    limit: int = 50,
+) -> list[dict[str, object]]:
+    """列出指定用户的活跃登录会话元数据（严禁暴露 token_hash）。"""
+    now = _utcnow()
+    current_hash = hash_refresh_token(current_refresh_cookie) if current_refresh_cookie else None
+    rows = list(
+        db.scalars(
+            select(RefreshToken)
+            .where(RefreshToken.user_id == int(user_id), RefreshToken.revoked_at.is_(None))
+            .order_by(RefreshToken.id.desc())
+            .limit(limit)
+        ).all()
+    )
+    items: list[dict[str, object]] = []
+    for r in rows:
+        exp = _normalize_dt(r.expires_at) if r.expires_at else None
+        if exp and exp < now:
+            continue
+        items.append(
+            {
+                "id": r.id,
+                "ip": r.ip,
+                "user_agent": r.user_agent,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "last_used_at": r.last_used_at.isoformat() if r.last_used_at else None,
+                "expires_at": r.expires_at.isoformat() if r.expires_at else None,
+                "is_current": bool(current_hash and r.token_hash == current_hash),
+            }
+        )
+    return items
+
+
+def revoke_other_user_sessions(
+    db: Session,
+    *,
+    user_id: int,
+    current_refresh_cookie: str | None,
+) -> int:
+    """注销除当前会话外的全部其他设备会话，返回注销数量。"""
+    current_hash = hash_refresh_token(current_refresh_cookie) if current_refresh_cookie else None
+    rows = list(
+        db.scalars(
+            select(RefreshToken).where(
+                RefreshToken.user_id == int(user_id),
+                RefreshToken.revoked_at.is_(None),
+            )
+        ).all()
+    )
+    revoked = 0
+    now = _utcnow()
+    for r in rows:
+        if current_hash and r.token_hash == current_hash:
+            continue
+        r.revoked_at = now
+        revoked += 1
+    return revoked

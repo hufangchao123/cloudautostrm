@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, reactive, ref } from 'vue'
 import {
   RefreshCw,
@@ -309,21 +310,13 @@ loadData()
     </div>
 
     <!-- Detail dialog -->
-    <Teleport to="body">
-      <Transition
-        enter-active-class="transition-opacity duration-200"
-        enter-from-class="opacity-0"
-        leave-active-class="transition-opacity duration-150"
-        leave-to-class="opacity-0"
-      >
-        <div
-          v-if="detailOpen"
-          role="dialog"
-          aria-modal="true"
-          class="fixed inset-0 z-[90] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-          @click.self="closeDetail"
-        >
-          <div class="modal-surface flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]">
+    <BaseModal
+      :open="Boolean(detailOpen)"
+      hide-header
+      width="max-w-2xl"
+      z-class="z-[90]"
+      @close="closeDetail"
+    >
             <div class="flex items-start justify-between gap-3 border-b border-[hsl(var(--border)/.45)] px-5 py-4">
               <div class="min-w-0">
                 <div class="flex items-center gap-2">
@@ -357,9 +350,6 @@ loadData()
                 class="whitespace-pre-wrap break-words rounded-2xl border border-[hsl(var(--border)/.5)] bg-[hsl(var(--muted)/.5)] p-4 font-mono text-xs leading-relaxed text-[hsl(var(--foreground))]"
               >{{ detailText || '（无详情）' }}</pre>
             </div>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
+          </BaseModal>
   </div>
 </template>

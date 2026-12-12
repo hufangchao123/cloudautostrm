@@ -4,17 +4,17 @@ import os
 import sqlite3
 
 from sqlalchemy import Engine, event
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 
 from app.db.drivers.base import DatabaseDriver
 
 
-def _sqlite_busy_timeout_ms() -> int:
-    raw = os.getenv("SQLITE_BUSY_TIMEOUT_MS", "8000").strip()
+def _sqlite_busy_timeout_ms(default_ms: int = 15000) -> int:
+    raw = os.getenv("SQLITE_BUSY_TIMEOUT_MS", str(default_ms)).strip()
     try:
         return max(2000, min(60000, int(raw)))
     except ValueError:
-        return 8000
+        return default_ms
 
 
 class SQLiteDriver(DatabaseDriver):
@@ -29,15 +29,29 @@ class SQLiteDriver(DatabaseDriver):
         return self.settings.resolved_sqlite_path
 
     def connect_args(self) -> dict[str, object]:
-        # R2-65: 将默认锁等待超时从 30s 降至 8s（可通过 SQLITE_BUSY_TIMEOUT_MS 调整），
-        # 配合全局 503 DB_BUSY 快速返回，避免前台写请求卡死 30 秒才 500。
-        timeout_sec = max(2.0, _sqlite_busy_timeout_ms() / 1000.0)
+        # R2-65: 连接初始化阶段保持默认 8s 快速超时（可通过 SQLITE_BUSY_TIMEOUT_MS 调整），
+        # connect 钩子会随后将单连接 PRAGMA busy_timeout 设为 15000ms。
+        timeout_sec = max(2.0, _sqlite_busy_timeout_ms(8000) / 1000.0)
         return {"check_same_thread": False, "timeout": timeout_sec}
 
     def engine_kwargs(self, *, for_migrations: bool = False) -> dict[str, object]:
-        kwargs: dict[str, object] = {"future": True}
-        kwargs["poolclass"] = NullPool
-        return kwargs
+        url = str(getattr(self.settings, "database_url", "") or "").strip()
+        is_memory = ":memory:" in url or url == "sqlite://"
+        if for_migrations or os.getenv("XXM_TESTING") == "1" or is_memory:
+            return {"future": True, "poolclass": NullPool}
+        app_role = str(os.getenv("APP_ROLE") or getattr(self.settings, "app_role", "all") or "all").strip().lower()
+        # 严格忽略 DB_POOL_SIZE / DB_MAX_OVERFLOW（防止 Dockerfile 播放面 MySQL 环境变量 10/20 误套用到 SQLite）
+        if app_role == "playback":
+            pool_size, max_overflow = 2, 2
+        else:
+            pool_size, max_overflow = 4, 4
+        return {
+            "future": True,
+            "poolclass": QueuePool,
+            "pool_size": pool_size,
+            "max_overflow": max_overflow,
+            "pool_timeout": 30,
+        }
 
     def prepare_environment(self) -> None:
         directory = os.path.dirname(self.path)
@@ -49,10 +63,11 @@ class SQLiteDriver(DatabaseDriver):
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragmas(dbapi_connection, _connection_record):
             cur = dbapi_connection.cursor()
-            # Keep connect-time PRAGMA setup strictly connection-local.
-            # Persistent database PRAGMAs such as auto_vacuum/journal_mode are
-            # applied once during prepare_environment(); reapplying them on each
-            # new connection under NullPool can contend for write locks.
+            # 连接级 PRAGMA 统一下沉到 connect 钩子：synchronous=NORMAL + 8 MiB 页缓存 + 128 MiB mmap + 内存临时表
+            cur.execute("PRAGMA synchronous=NORMAL")
+            cur.execute("PRAGMA cache_size=-8192")
+            cur.execute("PRAGMA mmap_size=134217728")
+            cur.execute("PRAGMA temp_store=MEMORY")
             cur.execute(f"PRAGMA busy_timeout={_sqlite_busy_timeout_ms()}")
             # R2-95: 显式启用 SQLite 外键约束，保证 ON DELETE CASCADE / SET NULL 生效
             cur.execute("PRAGMA foreign_keys=ON")
@@ -69,16 +84,16 @@ class SQLiteDriver(DatabaseDriver):
 
     def _ensure_pragmas(self) -> None:
         busy_ms = _sqlite_busy_timeout_ms()
+        is_new_empty = (not os.path.exists(self.path)) or (os.path.getsize(self.path) == 0)
         conn = sqlite3.connect(self.path, timeout=max(2.0, busy_ms / 1000.0))
         try:
             cur = conn.cursor()
-            cur.execute("PRAGMA auto_vacuum")
-            row = cur.fetchone()
-            current_mode = int(row[0]) if row and row[0] is not None else 0
-            if current_mode != 1:
-                cur.execute("PRAGMA auto_vacuum=FULL")
-                conn.commit()
-                cur.execute("VACUUM")
+            cur.execute("PRAGMA page_count")
+            page_row = cur.fetchone()
+            page_count = int(page_row[0]) if page_row and page_row[0] is not None else 0
+            # 严禁对存量非空库执行 auto_vacuum=FULL 或 VACUUM 锁死 Wave 0 启动，仅全新 0 页空库建表前设置 INCREMENTAL
+            if is_new_empty or page_count == 0:
+                cur.execute("PRAGMA auto_vacuum=INCREMENTAL")
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA synchronous=NORMAL")
             cur.execute(f"PRAGMA busy_timeout={busy_ms}")

@@ -11,9 +11,8 @@ from app.services.account_selector import extract_free_ratio_from_profile_json
 
 class DatabaseAccountManager:
     def __init__(self, db: Session, *, no_login: bool = False):
-        self.db = db
         self.manager = AccountManager()
-        self.accounts = (
+        rows = (
             db.execute(
                 select(DriveAccount).order_by(
                     DriveAccount.priority.asc(),
@@ -41,9 +40,11 @@ class DatabaseAccountManager:
                     'enabled': item.enabled,
                     'default': item.is_default,
                 }
-                for item in self.accounts
+                for item in rows
             ]
         }
+        self.db = None
+        self.accounts = []
         self.manager.load_accounts(payload, no_login=no_login)
 
     def get_adapter_for_task(

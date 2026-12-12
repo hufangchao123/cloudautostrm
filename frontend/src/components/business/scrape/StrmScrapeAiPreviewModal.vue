@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, Sparkles, X } from 'lucide-vue-next'
@@ -199,44 +200,32 @@ function goAiSettings() {
   void router.push({ path: '/settings', query: { section: 'engines', sub: 'ai' } })
 }
 
-function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.open && !applying.value) {
-    emit('close')
-  }
-}
-
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      window.addEventListener('keydown', handleKeydown)
       void runPreview()
     } else {
-      window.removeEventListener('keydown', handleKeydown)
       cancelInflight()
     }
   },
 )
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handleKeydown)
   cancelInflight()
 })
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
-      v-if="open"
-      class="fixed inset-0 z-[80] flex items-center justify-center bg-black/50 p-3 backdrop-blur-xs sm:p-5"
-      role="dialog"
-      aria-modal="true"
-      aria-label="AI 兜底识别预览"
-      @click.self="!applying && emit('close')"
+  <BaseModal
+      :open="Boolean(open)"
+      :close-on-esc="!applying"
+      hide-header
+      width="max-w-4xl"
+      z-class="z-[80]"
+      content-class="border border-[hsl(var(--border))]"
+      @close="!applying && emit('close')"
     >
-      <div
-        class="modal-surface flex max-h-[90dvh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] border border-[hsl(var(--border))] shadow-2xl sm:rounded-[28px]"
-      >
         <!-- 顶栏 -->
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[hsl(var(--border))] px-5 py-4">
           <div class="flex min-w-0 items-center gap-2.5">
@@ -487,7 +476,5 @@ onBeforeUnmount(() => {
             </Button>
           </div>
         </div>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

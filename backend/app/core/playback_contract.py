@@ -146,6 +146,20 @@ DEFAULT_123_DOWNLOAD_UA = (
 # v2.61.3 (WP-4.1): 123 云盘默认传输策略单一真相源（内网真 302 + 外网单跳流代防跨城 realc 1010 / Referer 403）
 DEFAULT_PAN123_TRANSPORT = "wan_proxy"
 
+# v3.1.0: 同网盘多账户主/子号分流单一真相源常量
+DRIVE_ACCOUNT_ROLES: tuple[str, ...] = ("standalone", "master", "sub_player")
+MASTER_PLAYBACK_POLICIES: tuple[str, ...] = (
+    "master_fallback_only",
+    "master_storage_only",
+    "master_active",
+)
+OFFLOAD_MODES: tuple[str, ...] = ("auto", "post_ingest_mirror", "jit", "mirror_only")
+DL2_STICKY_SCOPES: tuple[str, ...] = ("auto", "client_ip", "client_ip_path", "device_id")
+DEFAULT_REPLICA_CACHE_DIR = "/_cloudautostrm_play_cache"
+DEFAULT_REPLICA_QUOTA_GB = 200
+CLOUD189_STORAGE_SPACES: tuple[str, ...] = ("personal", "family")
+PLAYBACK_REPLICA_ACTIVE_SHARES_KEY = "playback_replica_active_shares"
+
 
 def should_proxy_pan123(
     *,
@@ -355,6 +369,21 @@ class Dl2QuarkStreamingUnavailableError(Dl2Error):
         super().__init__(
             "DL2_QUARK_STREAMING_UNAVAILABLE",
             "夸克转码直链暂不可用（已开启严格仅转码模式）",
+            http_status=503,
+            detail=safe_detail,
+        )
+
+
+class Dl2MasterPlaybackBlockedError(Dl2Error):
+    def __init__(self, raw_message: str = "主号已启用仅存储硬隔离策略，且全部播放子号不可用") -> None:
+        from app.core.net_safety import mask_url_credentials
+
+        pre_masked = mask_url_credentials(str(raw_message or "主号已启用仅存储硬隔离策略，且全部播放子号不可用").strip())
+        scrubbed = _URL_SCRUB_RE.sub("[redacted-url]", pre_masked)
+        safe_detail = scrubbed[:240] if scrubbed else "主号已启用仅存储硬隔离策略，且全部播放子号不可用"
+        super().__init__(
+            "DL2_MASTER_PLAYBACK_BLOCKED",
+            "主号已启用仅存储硬隔离策略，且全部播放子号不可用",
             http_status=503,
             detail=safe_detail,
         )

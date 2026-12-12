@@ -94,6 +94,8 @@ _AUDIT_TRUNCATED_CACHE_TTL_SEC = 20.0
 _AUDIT_CACHE_MAX_SLOTS = 4
 _audit_cache_lock = threading.Lock()
 _audit_cache: dict[str, Any] = {"at": 0.0, "key": None, "result": None, "entries": {}}
+_audit_cache_gen: int = 0
+_audit_inflight: dict[tuple[Any, ...], threading.Event] = {}
 
 
 def _audit_cache_ttl_for(cached_result: dict[str, Any] | None) -> float:
@@ -102,15 +104,30 @@ def _audit_cache_ttl_for(cached_result: dict[str, Any] | None) -> float:
     return _AUDIT_CACHE_TTL_SEC
 
 
-def _lookup_audit_cache_locked(cache_key: tuple[Any, ...], full_cache_key: tuple[Any, ...], now: float) -> dict[str, Any] | None:
+def _lookup_audit_cache_entry_locked(
+    cache_key: tuple[Any, ...],
+    full_cache_key: tuple[Any, ...],
+    now: float,
+) -> tuple[dict[str, Any] | None, bool]:
     entries: dict[Any, tuple[float, dict[str, Any]]] = _audit_cache.setdefault("entries", {})
+    best_stale: tuple[float, dict[str, Any]] | None = None
     for k in (full_cache_key, cache_key):
         hit = entries.get(k)
         if hit is not None:
             at_val, res_val = hit
-            if (now - float(at_val or 0.0)) < _audit_cache_ttl_for(res_val):
-                return res_val
-    return None
+            at_f = float(at_val or 0.0)
+            if (now - at_f) < _audit_cache_ttl_for(res_val):
+                return res_val, True
+            if best_stale is None or at_f > best_stale[0]:
+                best_stale = (at_f, res_val)
+    if best_stale is not None:
+        return best_stale[1], False
+    return None, False
+
+
+def _lookup_audit_cache_locked(cache_key: tuple[Any, ...], full_cache_key: tuple[Any, ...], now: float) -> dict[str, Any] | None:
+    res_val, is_fresh = _lookup_audit_cache_entry_locked(cache_key, full_cache_key, now)
+    return res_val if is_fresh else None
 
 
 def _store_audit_cache_locked(cache_key: tuple[Any, ...], result: dict[str, Any], now: float) -> None:
@@ -124,6 +141,44 @@ def _store_audit_cache_locked(cache_key: tuple[Any, ...], result: dict[str, Any]
     _audit_cache["at"] = now
 
 
+def _trigger_swr_audit_refresh(
+    eff_config: dict[str, Any],
+    *,
+    cache_key: tuple[Any, ...],
+    max_files: int,
+    max_seconds: float,
+    gen_at_submit: int,
+) -> None:
+    """后台单飞刷新过期 STRM 前缀审计缓存，绝不阻塞调用线程。"""
+    try:
+        from app.services.background_jobs import background_job_manager, managed_job_registry
+
+        if getattr(background_job_manager, "_shutdown_flag", False) or getattr(background_job_manager, "_shutdown", False):
+            return
+        dedup = f"swr:{cache_key[0]}:{cache_key[1]}:{cache_key[2]}"
+
+        def _bg_worker(_cancel_ev: Any) -> dict[str, Any]:
+            result = _facade()._audit_strm_prefixes_impl(
+                eff_config,
+                root_dir=None,
+                max_files=max_files,
+                max_seconds=max_seconds,
+            )
+            with _audit_cache_lock:
+                if _audit_cache_gen == gen_at_submit:
+                    _store_audit_cache_locked(cache_key, result, time.monotonic())
+            return result
+
+        managed_job_registry.submit(
+            _PREFIX_AUDIT_JOB_NAMESPACE,
+            _bg_worker,
+            name="STRM 前缀审计缓存后台刷新",
+            dedup_key=dedup,
+        )
+    except Exception as exc:
+        logger.debug("trigger swr strm prefix audit refresh skipped: %s", exc)
+
+
 def audit_strm_prefixes_cached(
     *,
     force: bool = False,
@@ -131,7 +186,7 @@ def audit_strm_prefixes_cached(
     max_seconds: float = 8.0,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """F-057 / P0-2 / P2-2 (M-21) / M-16 / P1-R5: 多槽位配置敏感 TTL 缓存 + Single-Flight 的前缀审计（0 占用 DB 连接池）。"""
+    """F-057 / P0-2 / P2-2 (M-21) / M-16 / P1-R5: Stale-While-Revalidate + Single-Flight 前缀审计（扫盘零持锁）。"""
     from app.db.session import SessionLocal
 
     if config is None:
@@ -144,25 +199,73 @@ def audit_strm_prefixes_cached(
     cache_key = (cfg_prefix, cfg_root, int(max_files))
     full_cache_key = (cfg_prefix, cfg_root, "full")
 
+    wait_ev: threading.Event | None = None
+    own_ev: threading.Event | None = None
+    stale_to_return: dict[str, Any] | None = None
+    gen_now = 0
     with _audit_cache_lock:
         now = time.monotonic()
+        gen_now = _audit_cache_gen
         if not force:
-            hit = _lookup_audit_cache_locked(cache_key, full_cache_key, now)
-            if hit is not None:
-                return hit
+            cached_val, is_fresh = _lookup_audit_cache_entry_locked(cache_key, full_cache_key, now)
+            if cached_val is not None:
+                if is_fresh:
+                    return cached_val
+                stale_to_return = cached_val
+            else:
+                existing_ev = _audit_inflight.get(cache_key)
+                if existing_ev is not None:
+                    wait_ev = existing_ev
+                else:
+                    own_ev = threading.Event()
+                    _audit_inflight[cache_key] = own_ev
+
+    if stale_to_return is not None:
+        _trigger_swr_audit_refresh(
+            eff_config,
+            cache_key=cache_key,
+            max_files=max_files,
+            max_seconds=max_seconds,
+            gen_at_submit=gen_now,
+        )
+        return stale_to_return
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=max(2.0, float(max_seconds or 8.0) + 5.0))
+        with _audit_cache_lock:
+            cached_val, _ = _lookup_audit_cache_entry_locked(cache_key, full_cache_key, time.monotonic())
+            if cached_val is not None:
+                return cached_val
+            gen_now = _audit_cache_gen
+            if not force and _audit_inflight.get(cache_key) is None:
+                own_ev = threading.Event()
+                _audit_inflight[cache_key] = own_ev
+
+    # 锁外执行磁盘扫描，避免持锁阻塞其他前缀槽位或 invalidate；绝不劫持仍在途的 leader Event
+    try:
         result = _facade()._audit_strm_prefixes_impl(
             eff_config,
             root_dir=None,
             max_files=max_files,
             max_seconds=max_seconds,
         )
-        _store_audit_cache_locked(cache_key, result, time.monotonic())
+        with _audit_cache_lock:
+            if _audit_cache_gen == gen_now:
+                _store_audit_cache_locked(cache_key, result, time.monotonic())
         return result
+    finally:
+        if own_ev is not None:
+            with _audit_cache_lock:
+                if _audit_inflight.get(cache_key) is own_ev:
+                    _audit_inflight.pop(cache_key, None)
+            own_ev.set()
 
 
 def invalidate_strm_prefix_audit_cache() -> None:
     """前缀迁移/重写、配置修改或 STRM 重建后丢弃审计缓存。"""
+    global _audit_cache_gen
     with _audit_cache_lock:
+        _audit_cache_gen += 1
         _audit_cache["key"] = None
         _audit_cache["result"] = None
         _audit_cache["at"] = 0.0
@@ -180,6 +283,30 @@ def audit_strm_prefixes(
     return _facade()._audit_strm_prefixes_impl(config, root_dir=root_dir, max_files=max_files)
 
 
+def _iter_audit_candidates(eff_root: Path, *, mode: str, limit: int, deadline: float | None):
+    """优先从 DB `strm_manifest_entries` 按主键游标 O(1) 读取已纳管相对路径，避免大库全盘 scandir；无 DB 记录时回退磁盘遍历。"""
+    from app.core.net_safety import is_path_within
+    from app.db.session import SessionLocal
+    from app.services.dl302_strm_parts import manifest_store as mstore
+
+    if eff_root.is_dir():
+        try:
+            with SessionLocal() as db:
+                rels = mstore.iter_db_manifest_rel_paths(db, root_dir=eff_root, mode=mode, limit=limit + 1)
+            if rels:
+                resolved_root = eff_root.resolve()
+                for rel in rels:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return
+                    cand = (resolved_root / rel).resolve()
+                    if cand.is_file() and is_path_within(cand, resolved_root, strict_child=True):
+                        yield cand, rel
+                return
+        except Exception as exc:
+            logger.debug("audit_strm_prefixes DB manifest fastpath fallback to scandir: %s", exc)
+    yield from _iter_safe_strm_files(eff_root, deadline=deadline)
+
+
 def _audit_strm_prefixes_impl(
     config: dict[str, Any],
     *,
@@ -188,6 +315,7 @@ def _audit_strm_prefixes_impl(
     max_seconds: float | None = None,
 ) -> dict[str, Any]:
     eff_root = Path(str(root_dir or config.get("strm_root_dir") or "/strm").strip() or "/strm")
+    eff_mode = str(config.get("strm_mode") or "independent").strip().lower() or "independent"
     configured_raw = str(config.get("strm_prefix_url") or "").strip().rstrip("/")
     configured_base = ""
     if configured_raw:
@@ -202,7 +330,7 @@ def _audit_strm_prefixes_impl(
     truncated = False
     limit = max(1, int(max_files))
     deadline = (time.monotonic() + float(max_seconds)) if (max_seconds is not None and float(max_seconds) > 0) else None
-    for fpath, rel in _iter_safe_strm_files(eff_root, deadline=deadline):
+    for fpath, rel in _iter_audit_candidates(eff_root, mode=eff_mode, limit=limit, deadline=deadline):
         if total_files >= limit or (deadline is not None and time.monotonic() >= deadline):
             truncated = True
             break

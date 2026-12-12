@@ -540,6 +540,27 @@ def create_task_for_moviepilot_sub(
     return {"ok": True, "action": action, "task_id": task.id, "message": f"已关联追剧任务 #{task.id}（{action}）"}
 
 
+def list_douban_subscriptions(db: Session) -> list[DoubanSubscription]:
+    return list(db.scalars(select(DoubanSubscription).order_by(DoubanSubscription.id.desc())).all())
+
+
+def list_douban_subscription_items(db: Session, sub_id: int) -> list[DoubanSubscriptionItem]:
+    return list(
+        db.scalars(
+            select(DoubanSubscriptionItem)
+            .where(DoubanSubscriptionItem.subscription_id == int(sub_id))
+            .order_by(DoubanSubscriptionItem.id.desc())
+        ).all()
+    )
+
+
+def list_moviepilot_subscriptions(db: Session, *, state: str | None = None) -> list[MoviePilotSubscription]:
+    stmt = select(MoviePilotSubscription)
+    if state and state.strip():
+        stmt = stmt.where(MoviePilotSubscription.state == state.strip())
+    return list(db.scalars(stmt.order_by(MoviePilotSubscription.id.desc())).all())
+
+
 def pull_moviepilot_subscriptions(
     db: Session,
     *,

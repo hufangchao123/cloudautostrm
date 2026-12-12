@@ -46,16 +46,10 @@ from app.services.drive_account_lsdir_cache import (
     _normalize_parent_path,
     relocate_lsdir_cache_entry,
 )
+from app.services.media_parser.types import VIDEO_EXTS as _VIDEO_EXTS
 from app.services.monitor_organize import applier
 
 logger = logging.getLogger(__name__)
-
-_VIDEO_EXTS: frozenset[str] = frozenset(
-    {
-        ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv",
-        ".rmvb", ".rm", ".webm", ".mpg", ".mpeg", ".iso", ".m4v",
-    }
-)
 _SIDECAR_EXTS: frozenset[str] = frozenset(
     {
         ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tbn",

@@ -242,7 +242,8 @@ def _collect_probe_targets(
     rows = db.execute(select(DriveAccount).order_by(DriveAccount.id.asc())).scalars().all()
     targets: list[dict[str, Any]] = []
     for acc in rows:
-        if not bool(getattr(acc, "is_enabled", True)):
+        # v2.66.0: 修复 DriveAccount 真实列名 enabled（原 is_enabled 恒回退 True 致禁用账号也被探测）
+        if not bool(getattr(acc, "enabled", True)):
             continue
         if str(getattr(acc, "runtime_status", "") or "") != "active":
             continue
@@ -279,6 +280,26 @@ def _create_probe_adapter(target: dict[str, Any]) -> Any:
         if not adapter.init():
             raise RuntimeError(f"适配器初始化失败 account={target['name']}")
     return adapter
+
+
+def _emit_static_probe_mutation(target: dict[str, Any], changed_paths: list[str]) -> None:
+    from app.services.storage_mutation_bus import StorageMutationEvent, emit_storage_mutation_event
+
+    emit_storage_mutation_event(
+        StorageMutationEvent(
+            account_id=int(target["id"]),
+            account_name=str(target["name"]),
+            drive_type=str(target["drive_type"]),
+            ops=["create"],
+            paths=list(changed_paths),
+            source="static_library_probe",
+            write_through_done=False,
+            flush_cache_first=True,
+            rebuild_strm=False,
+            refresh_media=True,
+            debounce_seconds=0.05,
+        )
+    )
 
 
 def run_static_library_mtime_probe(
@@ -392,14 +413,7 @@ def run_static_library_mtime_probe(
                     )
 
             if account_changed and not dry_run:
-                notify_mutation(
-                    target,
-                    account_changed,
-                    write_through_done=False,
-                    invalidate_adapter_cache=True,
-                    debounce_seconds=5.0,
-                    source="static_mtime_probe",
-                )
+                _emit_static_probe_mutation(target, account_changed)
                 triggered_account_ids.append(acc_id)
 
         strm_job_id: str | None = None

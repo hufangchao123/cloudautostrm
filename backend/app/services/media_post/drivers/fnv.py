@@ -1,4 +1,6 @@
 import requests
+
+from app.services.media_post.drivers.safe_http import safe_media_request
 import json
 import hashlib
 import logging
@@ -138,18 +140,19 @@ class Fnv:
                 headers["Authorization"] = self.token
 
             try:
-                response = self.session.request(
-                    method, url, headers=headers, params=params,
+                response = safe_media_request(
+                    method,
+                    url,
+                    session=self.session,
+                    headers=headers,
+                    params=params,
                     data=self._serialize_data(data if data is not None else {}),
                     timeout=(5.0, 15.0),
                 )
                 response.raise_for_status()
                 response_data = response.json()
-            except requests.exceptions.RequestException as e:
+            except (requests.exceptions.RequestException, ValueError) as e:
                 logger.warning("飞牛影视: 请求 %s 时出错: %s", url, e)
-                return None
-            except json.JSONDecodeError:
-                logger.warning("飞牛影视: 解析来自 %s 的响应失败，内容非JSON格式。", url)
                 return None
 
             response_code = response_data.get("code")

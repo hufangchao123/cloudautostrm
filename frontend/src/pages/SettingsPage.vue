@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, defineComponent, h, ref, watch, markRaw, type AsyncComponentLoader, type Component } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import {
   Bell,
   FileSearch,
@@ -16,9 +16,11 @@ import {
 } from 'lucide-vue-next'
 import PageHeader from '@/components/ui/page-header/PageHeader.vue'
 import PageFrame from '@/components/ui/page-frame/PageFrame.vue'
-import { AUDIT_READ, NOTIFY_READ, PLUGIN_READ, SYNC_READ, TASK_READ } from '@/constants/permissions'
+import { NOTIFY_READ, PLUGIN_READ, SYNC_READ, TASK_READ } from '@/constants/permissions'
+import { SETTINGS_SEARCH_SHORTCUTS, type SettingsSearchShortcut } from '@/constants/quickCommands'
 import { hasPermission } from '@/lib/permission'
 import { useAuthStore } from '@/stores/auth'
+import { useSettingsDirtyGuard } from '@/composables/useSettingsDirtyGuard'
 
 // v2.46.2: 异步设置分片统一包裹加载骨架屏 + 失败重试/版本升级热刷兜底，杜绝弱网或发版切换 Tab 时空白假死
 const SettingsChunkLoading = defineComponent({
@@ -130,17 +132,7 @@ type SettingsTab = {
   permission?: string | string[] | null
 }
 
-type SearchShortcut = {
-  id: string
-  label: string
-  tabLabel: string
-  section: string
-  sub?: string
-  channel?: string
-  path?: string
-  keywords: string[]
-  permission?: string | string[] | null
-}
+type SearchShortcut = SettingsSearchShortcut
 
 const TABS: SettingsTab[] = [
   {
@@ -201,148 +193,7 @@ const TABS: SettingsTab[] = [
   },
 ]
 
-const SEARCH_SHORTCUTS: SearchShortcut[] = [
-  {
-    id: 'media_library',
-    label: 'Emby / Plex / 飞牛 / NFO 刮削补全',
-    tabLabel: '媒体库与刮削补全',
-    section: 'media_library',
-    keywords: ['媒体库', 'emby', 'plex', '飞牛', 'nfo', '刮削', '补全', '海报', '周报', '健康'],
-  },
-  {
-    id: 'dl302',
-    label: '302 路由 / 多账号选路 / 播放加速与片头缓存',
-    tabLabel: '播放与 302',
-    section: 'dl302',
-    sub: 'routes',
-    keywords: ['302', '直链', '路由', '播放', '负载均衡', 'token', 'dl2', '加速', '片头缓存', 'lru', '预读', 'nginx'],
-  },
-  {
-    id: 'dl302_quark',
-    label: '夸克全场景转码 302 防限速策略',
-    tabLabel: '播放与 302',
-    section: 'dl302',
-    sub: 'quark',
-    keywords: ['夸克', 'quark', '转码', 'tv', '防限速', '原画', '302'],
-  },
-  {
-    id: 'dl302_cas',
-    label: '进阶引擎 · CAS 秒传管理',
-    tabLabel: '播放与 302',
-    section: 'dl302',
-    sub: 'cas',
-    keywords: ['cas', '秒传', '进阶', '迁移', '哈希缓存'],
-  },
-  {
-    id: 'dl302_proxy',
-    label: '进阶引擎 · 8097 播放器透明反代',
-    tabLabel: '播放与 302',
-    section: 'dl302',
-    sub: 'proxy',
-    keywords: ['反代', '8097', 'proxy', '进阶', '劫持', '播放器'],
-  },
-  {
-    id: 'category_rules',
-    label: '影视分类规则（电影 / 剧集二级分流）',
-    tabLabel: '分类规则',
-    section: 'category_rules',
-    keywords: ['分类', '规则', '动画', '国产剧', '综艺', '分流', '二级分类', 'category'],
-  },
-  {
-    id: 'magic_regex',
-    label: '全站片名纠正 / 命名模板 / 综艺策略',
-    tabLabel: '识别与命名',
-    section: 'magic_regex',
-    keywords: ['识别', '命名', '正则', '魔法', '纠正', '词表', '试认', '综艺', '槽位', '特别篇', 'regex'],
-  },
-  {
-    id: 'notify_channels',
-    label: '推送渠道与企业微信双向 AI',
-    tabLabel: '通知与交互',
-    section: 'notifications',
-    keywords: ['通知', '企微', '企业微信', '菜单', '飞书', 'bark', '推送', 'webhook'],
-  },
-  {
-    id: 'notify_telegram',
-    label: 'Telegram 机器人与群组监控',
-    tabLabel: '通知与交互',
-    section: 'notifications',
-    channel: 'telegram',
-    keywords: ['telegram', 'tg', '电报', '机器人', '群组', '频道', '捕获'],
-  },
-  {
-    id: 'notify_templates',
-    label: '通知模板与夜间免打扰',
-    tabLabel: '通知与交互',
-    section: 'notifications',
-    sub: 'templates',
-    keywords: ['模板', '免打扰', '静默', '聚合', 'webpush', '浏览器推送', '追剧更新', '整理入库'],
-  },
-  {
-    id: 'engine_tmdb',
-    label: 'TMDB API Key 与元数据设置',
-    tabLabel: 'TMDB、搜源与 AI',
-    section: 'engines',
-    sub: 'tmdb',
-    keywords: ['tmdb', 'api', 'key', '语言', '刮削'],
-  },
-  {
-    id: 'engine_ai',
-    label: 'AI 识别大模型与看图识片',
-    tabLabel: 'TMDB、搜源与 AI',
-    section: 'engines',
-    sub: 'ai',
-    keywords: ['ai', 'llm', 'deepseek', 'openai', 'gemini', '模型', '兜底', '看图'],
-  },
-  {
-    id: 'engine_search',
-    label: '资源搜索源与 HDHive 签到',
-    tabLabel: 'TMDB、搜源与 AI',
-    section: 'engines',
-    sub: 'search',
-    keywords: ['搜索', '聚影', 're0', 'hdhive', '盘搜', '签到', 'search'],
-  },
-  {
-    id: 'plugins',
-    label: '插件管理与自定义扩展',
-    tabLabel: '插件扩展',
-    section: 'plugins',
-    keywords: ['插件', 'plugin', '扩展', '自定义'],
-  },
-  {
-    id: 'sys_network',
-    label: '出站网络代理',
-    tabLabel: '网络与外观',
-    section: 'system',
-    sub: 'network',
-    keywords: ['代理', 'proxy', 'http', 'socks5', '透明代理', '网络'],
-  },
-  {
-    id: 'sys_appearance',
-    label: '登录页壁纸与外观',
-    tabLabel: '网络与外观',
-    section: 'system',
-    sub: 'appearance',
-    keywords: ['登录', '背景', '壁纸', '外观', '豆瓣', '模糊'],
-  },
-  {
-    id: 'sys_cache',
-    label: '目录缓存与数据库维护',
-    tabLabel: '运维与日志',
-    section: 'system',
-    path: '/logs?tab=cache',
-    keywords: ['缓存', 'cache', 'lsdir', '清理', '数据库', '维护', 'vacuum'],
-  },
-  {
-    id: 'sys_diagnostics',
-    label: '诊断模式、诊断包与实时写锁',
-    tabLabel: '运维与日志',
-    section: 'system',
-    path: '/logs?tab=diagnostics',
-    keywords: ['诊断', 'debug', '日志', '诊断包', 'zip', '排障', '写锁', 'diagnostics'],
-    permission: AUDIT_READ,
-  },
-]
+const SEARCH_SHORTCUTS: SearchShortcut[] = SETTINGS_SEARCH_SHORTCUTS
 
 /** 已迁出设置页的分区：旧书签 /settings?section=xxx 自动跳转到新的唯一入口 */
 const MOVED_SECTIONS: Record<string, string> = {
@@ -367,6 +218,11 @@ const LEGACY_SECTION_MAP: Record<string, { section: string; sub?: string }> = {
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const { confirmLeaveIfDirty } = useSettingsDirtyGuard()
+
+onBeforeRouteLeave(async () => {
+  return await confirmLeaveIfDirty('离开系统设置页面将丢失当前未保存的配置修改，确认离开吗？')
+})
 const visibleTabs = computed(() =>
   TABS.filter((t) => hasPermission(t.permission ?? null, auth.permissions)),
 )
@@ -434,8 +290,10 @@ watch(
   },
 )
 
-function selectTab(key: string) {
-  if (!visibleTabKeys.value.has(key)) return
+async function selectTab(key: string) {
+  if (!visibleTabKeys.value.has(key) || key === activeKey.value) return
+  const ok = await confirmLeaveIfDirty('切换设置分区将丢失当前分区未保存的配置修改，确认继续吗？')
+  if (!ok) return
   activeKey.value = key
   void router.replace({
     path: route.path,
@@ -443,8 +301,16 @@ function selectTab(key: string) {
   })
 }
 
-function jumpToShortcut(item: SearchShortcut) {
+async function jumpToShortcut(item: SearchShortcut) {
   if (!shortcutPermitted(item)) return
+  if (
+    item.path ||
+    item.section !== activeKey.value ||
+    (item.sub && item.sub !== String(route.query.sub || ''))
+  ) {
+    const ok = await confirmLeaveIfDirty('跳转将丢失当前分区未保存的配置修改，确认继续吗？')
+    if (!ok) return
+  }
   searchQuery.value = ''
   searchOpen.value = false
   if (item.path) {

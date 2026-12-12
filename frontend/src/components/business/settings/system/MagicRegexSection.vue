@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { reactive, ref, computed } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -231,15 +232,14 @@ function testRegex() {
     </template>
 
     <!-- Rule Dialog -->
-    <Teleport to="body">
-      <div
-        v-if="ruleDialog.visible"
-        role="dialog"
-        aria-modal="true"
-        class="fixed inset-0 z-[88] flex items-end justify-center modal-backdrop p-2  sm:items-center sm:p-5"
-        @click.self="ruleDialog.visible = false"
-      >
-        <div class="modal-surface max-h-[88dvh] w-full max-w-lg overflow-y-auto rounded-[24px] p-5 sm:rounded-[28px] sm:p-6">
+    <BaseModal
+      :open="Boolean(ruleDialog.visible)"
+      hide-header
+      width="max-w-lg"
+      z-class="z-[88]"
+      content-class="overflow-y-auto p-5 sm:p-6"
+      @close="ruleDialog.visible = false"
+    >
           <h3 class="mb-4 text-base font-semibold text-[hsl(var(--foreground))]">{{ ruleDialog.isEdit ? '编辑规则' : '新增规则' }}</h3>
           <div class="space-y-3">
             <div>
@@ -278,8 +278,6 @@ function testRegex() {
               保存
             </Button>
           </div>
-        </div>
-      </div>
-    </Teleport>
+        </BaseModal>
   </div>
 </template>

@@ -1,9 +1,11 @@
 from app.models.ai_agent import AgentActionApproval, AgentMessage, AgentSession
 from app.models.associations import role_permissions, user_roles
 from app.models.audit_log import AuditLog
+from app.models.cas_store import CasHashCache, Dl302CasTask, Dl302CasTaskItem
 from app.models.category_rule import CategoryRule
 from app.models.dl302_setting import DL302Setting
 from app.models.drive_account import DriveAccount
+from app.models.drama_episode_progress_index import DramaEpisodeProgressIndex
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.drive_account_probe_scheduler_setting import DriveAccountProbeSchedulerSetting
 from app.models.drive_account_token_lock import DriveAccountTokenLock
@@ -37,6 +39,7 @@ from app.models.refresh_token import RefreshToken
 from app.models.share_preview_batch_cache import SharePreviewBatchCache
 from app.models.soft_delete_item import SoftDeleteItem
 from app.models.role import Role
+from app.models.strm_manifest_entry import StrmManifestEntry
 from app.models.strm_scrape import StrmScrapeItem
 from app.models.strm_sync_state import StrmSyncState
 from app.models.subreq import SubreqChannelState, SubreqRequest
@@ -67,9 +70,13 @@ __all__ = [
     "AgentMessage",
     "AgentSession",
     "AuditLog",
+    "CasHashCache",
     "CategoryRule",
     "DL302Setting",
+    "Dl302CasTask",
+    "Dl302CasTaskItem",
     "DriveAccount",
+    "DramaEpisodeProgressIndex",
     "DriveAccountLsdirCache",
     "DriveAccountProbeSchedulerSetting",
     "DriveAccountTokenLock",
@@ -109,6 +116,7 @@ __all__ = [
     "RssSubscription",
     "SharePreviewBatchCache",
     "SoftDeleteItem",
+    "StrmManifestEntry",
     "StrmScrapeItem",
     "StrmSyncState",
     "SubreqChannelState",

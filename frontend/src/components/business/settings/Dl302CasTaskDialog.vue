@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -323,11 +324,13 @@ onBeforeUnmount(stopPoll)
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="cas-fade">
-      <div v-if="open" class="fixed inset-0 z-[85] flex items-end justify-center p-2 sm:items-center sm:p-5">
-        <div class="absolute inset-0 modal-backdrop" @click="handleClose" />
-        <div class="modal-surface relative z-10 flex max-h-[91dvh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] sm:max-h-[88dvh] sm:rounded-[28px]">
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-4xl"
+      z-class="z-[85]"
+      @close="handleClose"
+    >
           <!-- Header -->
           <div class="flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-4">
             <h3 class="text-base font-semibold text-[hsl(var(--foreground))]">
@@ -499,10 +502,7 @@ onBeforeUnmount(stopPoll)
             </template>
             <div v-else class="py-16 text-center text-sm text-[hsl(var(--muted-foreground))]">该账号暂无 CAS 任务</div>
           </div>
-        </div>
-      </div>
-    </Transition>
-  </Teleport>
+        </BaseModal>
 </template>
 
 <style scoped>

@@ -82,9 +82,24 @@ const bgNamespaceEntries = computed(() => {
     })
 })
 
+const OUTBOUND_DOMAIN_LABELS: Record<string, string> = {
+  tmdb: 'TMDB 元数据',
+  search_provider: '网盘搜源',
+  magnet_rss: '磁力/RSS 订阅',
+  share_preview: '分享链接预览',
+}
+
+function outboundDomainLabel(domain: string): string {
+  return OUTBOUND_DOMAIN_LABELS[domain] || domain
+}
+
 const outboundDomainEntries = computed(() => {
   const domMap = outboundProbes.value?.domains ?? {}
-  return Object.entries(domMap).map(([domain, item]) => ({ domain, ...item }))
+  return Object.entries(domMap).map(([domain, item]) => ({
+    domain,
+    label: outboundDomainLabel(domain),
+    ...item,
+  }))
 })
 
 const outboundSourceEntries = computed(() => {
@@ -465,10 +480,10 @@ onMounted(() => {
           <span
             v-for="dom in outboundDomainEntries"
             :key="dom.domain"
-            class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.65)] px-2.5 py-0.5 font-mono text-[11px] text-[hsl(var(--foreground))]"
+            class="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--background)/0.65)] px-2.5 py-0.5 text-[11px] text-[hsl(var(--foreground))]"
           >
-            <span>{{ dom.domain }}</span>
-            <span class="text-[hsl(var(--muted-foreground))]">{{ dom.active }}/{{ dom.limit }}</span>
+            <span>{{ dom.label }}</span>
+            <span class="font-mono text-[hsl(var(--muted-foreground))]">{{ dom.active }}/{{ dom.limit }}</span>
           </span>
         </div>
 
@@ -539,7 +554,7 @@ onMounted(() => {
     <SettingCard
       v-if="dl2Playback"
       title="播放与 302 运行时指标"
-      description="实时汇总播放进程的直链缓存命中率、短期负缓存、流式反代上游错误与 302 反代劫持计数（双进程模式下自动从 :8001 播放进程回环拉取）。"
+      description="实时汇总 Go 原生播放数据面与控制面的直链缓存命中率、短期负缓存、流式反代上游错误与 302 反代劫持计数（通过双向 UDS dataplane.sock 实时采集）。"
       :icon="Stethoscope"
     >
       <template #actions>
@@ -548,17 +563,19 @@ onMounted(() => {
           class="text-[10px] font-mono"
         >
           {{
-            dl2Playback.source === 'playback_process'
-              ? ':8001 独立播放进程'
+            dl2Playback.source === 'go_dataplane' || dl2Playback.source === 'playback_process'
+              ? '高速播放引擎'
               : dl2Playback.source === 'local'
-                ? '单进程本地'
-                : '播放进程不可达'
+                ? '单控制面本地'
+                : dl2Playback.source === 'absent'
+                  ? '核心未安装'
+                  : '高速播放引擎不可达'
           }}
         </Badge>
       </template>
 
       <div v-if="dl2Playback.source === 'unreachable'" class="rounded-xl border border-rose-500/35 bg-rose-500/8 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-400">
-        无法连接独立播放进程 :8001 获取运行指标：{{ dl2Playback.error || '回环超时' }}
+        无法连接高速播放引擎获取运行指标：{{ dl2Playback.error || 'UDS 探测超时' }}
       </div>
       <div v-else class="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
         <div class="rounded-xl border border-[hsl(var(--border)/0.75)] bg-[hsl(var(--muted)/0.25)] px-3 py-2">

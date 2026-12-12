@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import bad_request, not_found
 from app.core.net_safety import validate_local_organize_path
+from app.core.path_utils import escape_like as _escape_like
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
 from app.models.execution_logs_v2 import TaskExecutionFile
@@ -46,9 +47,11 @@ _DRIVE_TYPE_LABELS: dict[str, str] = {
     "115": "115网盘",
     "cloud189": "天翼云盘",
     "cloud139": "移动云盘",
+    "baidu": "百度网盘",
     "aliyun": "阿里云盘",
     "uc": "UC网盘",
     "123pan": "123云盘",
+    "xunlei": "迅雷云盘",
     "guangya": "光鸭云盘",
     "local": "本地目录",
 }
@@ -192,7 +195,7 @@ def _collect_unified_records(db: Session, *, limit_per_table: int = 1200) -> lis
         target_root = str(getattr(task, "target_root", "") or getattr(src, "dir_path", "") or "").strip()
         target_dir_full = (
             _join_path(target_root, item.target_dir)
-            if (item.target_dir and target_root and not str(item.target_dir).startswith("/"))
+            if (item.target_dir and target_root and not re.match(r"^(?:/|[A-Za-z]:[\\/])", str(item.target_dir)))
             else _norm_path(item.target_dir or target_root)
         )
         target_full_path = _join_path(target_dir_full, item.target_name) if item.target_name else target_dir_full
@@ -331,144 +334,90 @@ def list_organize_records(
     page: int = 1,
     page_size: int = 30,
 ) -> dict[str, Any]:
-    """查询全站统一整理记录（支持通配符搜索、云盘/本地分栏、来源/状态/识别来源快筛、单条/按作品分组）。"""
-    all_rows = _collect_unified_records(db)
-    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    """查询全站统一整理记录（委派至纯只读 SQL 模块 `organize_records_query`）。"""
+    from app.services import organize_records_query
 
-    counts = {
-        "all": len(all_rows),
-        "cloud": sum(1 for r in all_rows if r["storage_kind"] == "cloud"),
-        "local": sum(1 for r in all_rows if r["storage_kind"] == "local"),
-        "needs_confirm": sum(1 for r in all_rows if r["status"] == "needs_confirm"),
-        "failed": sum(1 for r in all_rows if r["status"] == "failed"),
-        "today": sum(1 for r in all_rows if str(r.get("created_at") or "").startswith(today_prefix)),
-        "ai_fallback": sum(1 for r in all_rows if r.get("identify_source") in ("ai_hit", "ai_miss")),
-        "ai_hit": sum(1 for r in all_rows if r.get("identify_source") == "ai_hit"),
-        "ai_miss": sum(1 for r in all_rows if r.get("identify_source") == "ai_miss"),
-    }
-    accounts = sorted({r["account_name"] for r in all_rows if r.get("account_name")})
+    return organize_records_query.list_organize_records_sql(
+        db, q=q, storage=storage, account_name=account_name, source=source,
+        status=status, identify_source=identify_source, group_by=group_by, page=page, page_size=page_size,
+    )
 
-    filtered: list[dict[str, Any]] = []
-    for r in all_rows:
-        if storage in ("cloud", "local") and r["storage_kind"] != storage:
-            continue
-        if account_name and r["account_name"] != account_name:
-            continue
-        if source in ("drama", "monitor") and r["source_kind"] != source:
-            continue
-        if status == "today":
-            if not str(r.get("created_at") or "").startswith(today_prefix):
-                continue
-        elif status in ("success", "needs_confirm", "failed", "skipped") and r["status"] != status:
-            continue
-        if identify_source == "ai":
-            if r.get("identify_source") not in ("ai_hit", "ai_miss"):
-                continue
-        elif identify_source in ("ai_hit", "ai_miss", "tmdb", "rule", "manual"):
-            if r.get("identify_source") != identify_source:
-                continue
-        if q and not _wildcard_match(
-            q,
-            r["title"],
-            r["origin_name"],
-            r["origin_path"],
-            r["target_name"],
-            r["target_path"],
-            r["account_name"],
-            r["task_name"],
-        ):
-            continue
-        clean_row = {k: v for k, v in r.items() if not k.startswith("_")}
-        filtered.append(clean_row)
 
-    safe_page = max(1, int(page))
-    safe_size = max(1, min(200, int(page_size)))
+def list_work_record_items(db: Session, *, work_key: str, limit: int = 500) -> dict[str, Any]:
+    from app.services import organize_records_query
 
-    if group_by == "work":
-        buckets: dict[str, dict[str, Any]] = {}
-        order: list[str] = []
-        for row in filtered:
-            key_ident = f"tmdb:{row['tmdb_id']}" if row.get("tmdb_id") else f"title:{str(row['title']).strip().lower()}"
-            wkey = f"{row['storage_kind']}|{row['account_name']}|{key_ident}"
-            if wkey not in buckets:
-                order.append(wkey)
-                buckets[wkey] = {
-                    "work_key": wkey,
-                    "title": row["title"],
-                    "year": row["year"],
-                    "tmdb_id": row["tmdb_id"],
-                    "media_type": row["media_type"],
-                    "category": row["category"],
-                    "storage_kind": row["storage_kind"],
-                    "storage_label": row["storage_label"],
-                    "account_name": row["account_name"],
-                    "drive_type": row["drive_type"],
-                    "item_count": 0,
-                    "total_size": 0,
-                    "needs_confirm_count": 0,
-                    "failed_count": 0,
-                    "ai_hit_count": 0,
-                    "ai_miss_count": 0,
-                    "identify_sources": [],
-                    "latest_at": row["created_at"],
-                    "source_labels": [],
-                    "record_ids": [],
-                    "target_dir": row["target_dir"],
-                    "sample_items": [],
-                }
-            g = buckets[wkey]
-            g["item_count"] += 1
-            g["total_size"] += int(row.get("file_size") or 0)
-            if row["status"] == "needs_confirm":
-                g["needs_confirm_count"] += 1
-            if row["status"] == "failed":
-                g["failed_count"] += 1
-            id_src = str(row.get("identify_source") or "rule")
-            if id_src == "ai_hit":
-                g["ai_hit_count"] += 1
-            elif id_src == "ai_miss":
-                g["ai_miss_count"] += 1
-            if id_src not in g["identify_sources"]:
-                g["identify_sources"].append(id_src)
-            if row["source_label"] not in g["source_labels"]:
-                g["source_labels"].append(row["source_label"])
-            g["record_ids"].append(row["record_id"])
-            if len(g["sample_items"]) < 8:
-                g["sample_items"].append(row)
-        work_list = [buckets[k] for k in order]
-        total = len(work_list)
-        start = (safe_page - 1) * safe_size
-        return {
-            "group_by": "work",
-            "total": total,
-            "page": safe_page,
-            "page_size": safe_size,
-            "counts": counts,
-            "accounts": accounts,
-            "items": [],
-            "works": work_list[start : start + safe_size],
-        }
-
-    total = len(filtered)
-    start = (safe_page - 1) * safe_size
-    return {
-        "group_by": "item",
-        "total": total,
-        "page": safe_page,
-        "page_size": safe_size,
-        "counts": counts,
-        "accounts": accounts,
-        "items": filtered[start : start + safe_size],
-        "works": [],
-    }
+    return organize_records_query.list_work_record_items(db, work_key=work_key, limit=limit)
 
 
 def _resolve_records_by_ids(db: Session, record_ids: list[str]) -> list[dict[str, Any]]:
-    wanted = {str(x).strip() for x in (record_ids or []) if str(x).strip()}
-    if not wanted:
+    from app.services import organize_records_query
+
+    ordered_keys: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    mon_ids: list[int] = []
+    dr_ids: list[int] = []
+    for raw in record_ids or []:
+        rid_str = str(raw or "").strip()
+        if rid_str.startswith("plan:") and rid_str[5:].isdigit():
+            k = ("monitor", int(rid_str[5:]))
+            if k not in seen:
+                seen.add(k)
+                ordered_keys.append(k)
+                mon_ids.append(k[1])
+        elif rid_str.startswith("drama:") and rid_str[6:].isdigit():
+            k = ("drama", int(rid_str[6:]))
+            if k not in seen:
+                seen.add(k)
+                ordered_keys.append(k)
+                dr_ids.append(k[1])
+    if not ordered_keys:
         return []
-    all_rows = _collect_unified_records(db, limit_per_table=2500)
-    return [r for r in all_rows if r["record_id"] in wanted]
+    accounts_by_name = {
+        str(a.name): a
+        for a in db.execute(select(DriveAccount)).scalars().all()
+        if getattr(a, "name", None)
+    }
+    mon_map = organize_records_query._hydrate_monitor_rows(db, mon_ids, accounts_by_name) if mon_ids else {}
+    dr_map = organize_records_query._hydrate_drama_rows(db, dr_ids, accounts_by_name, parse_media=True) if dr_ids else {}
+    out: list[dict[str, Any]] = []
+    for kind, pk in ordered_keys:
+        row = mon_map.get(pk) if kind == "monitor" else dr_map.get(pk)
+        if row is not None:
+            out.append(row)
+    return out
+
+
+def cleanup_owned_strm_for_local_rows(db: Session, local_rows: list[dict[str, Any]]) -> tuple[int, list[str]]:
+    """仅对实际删除成功的本地目标清理经 is_cloudautostrm_owned_strm_url 保护的同源 .strm 与侧车。"""
+    if not local_rows:
+        return 0, []
+    from app.services import dl302_settings, dl302_strm
+
+    prefix_url = ""
+    try:
+        setting = dl302_settings.get_or_create_dl302_setting(db)
+        kv = dl302_settings.parse_dl302_config_kv(setting.config_kv)
+        prefix_url = str(kv.get(dl302_settings.DL302_STRM_PREFIX_URL_KEY) or "")
+    except Exception as exc:
+        logger.debug("cleanup_owned_strm_for_local_rows prefix lookup skipped: %s", exc)
+    deleted_strm = 0
+    errors: list[str] = []
+    for sp in _find_matching_strm_files(db, local_rows):
+        try:
+            if not sp.is_file() or sp.is_symlink():
+                continue
+            raw_text = sp.read_text(encoding="utf-8", errors="ignore")
+            if not dl302_strm.is_cloudautostrm_owned_strm_url(raw_text, prefix_url=prefix_url):
+                continue
+            sp.unlink()
+            deleted_strm += 1
+            for suf in (".nfo", "-thumb.jpg", "-mediainfo.json"):
+                side = sp.with_name(sp.stem + suf)
+                if side.is_file() and not side.is_symlink():
+                    side.unlink()
+        except OSError as exc:
+            errors.append(f"清理 STRM 失败 {sp}: {exc}")
+    return deleted_strm, errors
 
 
 def _find_related_drama_tasks(db: Session, records: list[dict[str, Any]]) -> list[Task]:
@@ -494,10 +443,6 @@ _GENERIC_PARENT_RE = re.compile(
     r"^(?:season\s*\d+|s\d{1,2}|specials?|sp|ova|oad|第[0-9一二三四五六七八九十百]+季|cd\d+|disc\s*\d+|part\s*\d+)$",
     re.I,
 )
-
-
-def _escape_like(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _path_segments_no_ext(raw_path: str) -> list[str]:
@@ -658,49 +603,69 @@ def preview_thorough_delete(
     record_ids: list[str],
     mode: str = "record_only",
 ) -> dict[str, Any]:
-    """三档删除前的影响范围预览（严守防呆红线）。"""
+    """三档删除前的影响范围预览（含跨账号/本地受保护校验、10 盘能力矩阵与 O(1) STRM 预览）。"""
+    from app.services import delete_protection
+
     rows = _resolve_records_by_ids(db, record_ids)
     if not rows:
         raise not_found("ORGANIZE_RECORD_NOT_FOUND", "未找到选中的整理记录")
 
-    cloud_targets = [
-        {"account_name": r["account_name"], "path": r["target_path"] or r["origin_path"], "fid": r["fid"]}
-        for r in rows
-        if r["storage_kind"] == "cloud" and (r["target_path"] or r["origin_path"])
-    ]
-    local_targets = [
-        r["target_path"] or r["origin_path"]
-        for r in rows
-        if r["storage_kind"] == "local" and (r["target_path"] or r["origin_path"])
-    ]
-    strm_hits = _find_matching_strm_files(db, rows) if mode == "thorough" else []
-    related_tasks = _find_related_drama_tasks(db, rows) if mode == "thorough" else []
+    cloud_targets: list[dict[str, Any]] = []
+    local_targets: list[str] = []
+    grouped: dict[tuple[str, int | None, str], list[dict[str, Any]]] = {}
+    cloud_dts: list[str] = []
+    for r in rows:
+        tp = str(r.get("target_path") or r.get("origin_path") or "").strip()
+        sk = str(r.get("storage_kind") or "cloud")
+        aid = int(r["account_id"]) if r.get("account_id") else None
+        aname = str(r.get("account_name") or "")
+        if sk == "cloud" and tp:
+            cloud_targets.append({"account_name": aname, "path": tp, "fid": str(r.get("fid") or "")})
+            if r.get("drive_type"):
+                cloud_dts.append(str(r["drive_type"]))
+        elif sk == "local" and tp:
+            local_targets.append(tp)
+        if tp:
+            grouped.setdefault((sk, aid, aname), []).append({"path": tp, "fid": str(r.get("fid") or ""), "is_dir": False})
 
+    protected_conflicts: list[dict[str, str]] = []
+    strm_files: list[str] = []
+    strm_file_count = 0
+    rec_files, rec_bytes = 0, 0
+    for (sk, aid, aname), grp_items in grouped.items():
+        if mode != "record_only":
+            protected_conflicts.extend(
+                delete_protection.find_protected_delete_conflicts(
+                    db, storage_kind=sk, account_id=aid, account_name=aname, paths=[x["path"] for x in grp_items]
+                )
+            )
+            sp = delete_protection.preview_strm_impact(db, storage_kind=sk, account_id=aid, items=grp_items)
+            strm_file_count += int(sp.get("strm_file_count") or 0)
+            if len(strm_files) < 50:
+                strm_files.extend(list(sp.get("strm_files") or [])[: 50 - len(strm_files)])
+        rec = delete_protection.summarize_recursive_delete_impact(db, storage_kind=sk, account_id=aid, items=grp_items)
+        rec_files += int(rec["recursive_file_count"])
+        rec_bytes += int(rec["recursive_total_bytes"])
+
+    safety = delete_protection.resolve_delete_safety_meta(cloud_dts if mode != "record_only" else [])
+    related_tasks = _find_related_drama_tasks(db, rows) if mode == "thorough" else []
+    exceeds_batch = (mode != "record_only") and (len(rows) > delete_protection.MAX_DELETE_BATCH)
     warnings: list[str] = []
     if mode == "record_and_media":
-        warnings.append("将删除网盘/本地对应媒体文件，并立即刷新该目录缓存防止旧路径残留。")
+        warnings.append("将删除网盘/本地对应媒体文件、同步清理对应本地 STRM 并立即刷新缓存。")
     elif mode == "thorough":
         warnings.append("高危连根清理：将同步删除记录、云盘/本地媒体文件与对应本地 .strm/.nfo；若勾选暂停关联追剧任务，可彻底防止定时任务重新拉回。")
-
+    if safety["will_soft_delete"]:
+        warnings.append("所含天翼等网盘将自动移入云盘 /_回收 目录保留 30 天（可随时还原）。")
     return {
-        "mode": mode,
-        "record_count": len(rows),
-        "cloud_files": cloud_targets[:50],
-        "cloud_file_count": len(cloud_targets),
-        "local_files": local_targets[:50],
-        "local_file_count": len(local_targets),
-        "strm_files": [str(p) for p in strm_hits[:50]],
-        "strm_file_count": len(strm_hits),
-        "related_tasks": [
-            {
-                "id": int(t.id),
-                "taskname": str(t.taskname),
-                "enabled": bool(t.enabled),
-                "savepath": str(t.savepath or ""),
-            }
-            for t in related_tasks
-        ],
-        "warnings": warnings,
+        "mode": mode, "record_count": len(rows), "cloud_files": cloud_targets[:50], "cloud_file_count": len(cloud_targets),
+        "local_files": local_targets[:50], "local_file_count": len(local_targets),
+        "strm_files": strm_files[:50], "strm_file_count": strm_file_count,
+        "related_tasks": [{"id": int(t.id), "taskname": str(t.taskname), "enabled": bool(t.enabled), "savepath": str(t.savepath or "")} for t in related_tasks],
+        "blocked_by_protection": bool(protected_conflicts), "protected_conflicts": protected_conflicts,
+        "exceeds_batch_limit": exceeds_batch, "max_batch": delete_protection.MAX_DELETE_BATCH,
+        "dir_count": 0, "recursive_file_count": rec_files, "recursive_total_bytes": rec_bytes, "has_non_empty_dir": False,
+        **safety, "warnings": warnings,
     }
 
 
@@ -710,98 +675,79 @@ def execute_thorough_delete(
     record_ids: list[str],
     mode: str = "record_only",
     pause_related_tasks: bool = True,
+    allow_permanent_delete: bool = False,
     deleted_by: str = "",
     defer_media_sync: bool = False,
 ) -> dict[str, Any]:
     """执行三档删除（record_only / record_and_media / thorough）。"""
+    from app.services import delete_protection
+
     if mode not in ("record_only", "record_and_media", "thorough"):
         raise bad_request("VALIDATION_ERROR", f"不支持的删除档位：{mode}")
-
     rows = _resolve_records_by_ids(db, record_ids)
     if not rows:
         raise not_found("ORGANIZE_RECORD_NOT_FOUND", "未找到选中的整理记录")
 
-    deleted_records = 0
-    deleted_cloud = 0
-    deleted_local = 0
-    deleted_strm = 0
-    cache_evicted = 0
+    deleted_records, deleted_cloud, deleted_local, deleted_strm, cache_evicted = 0, 0, 0, 0, 0
+    instant_strm_applied, instant_needs_full_rebuild, media_refresh_triggered = False, False, False
     paused_tasks: list[str] = []
     errors: list[str] = []
+    succeeded_local_rows: list[dict[str, Any]] = []
 
-    # 1) 删除云盘 / 本地媒体文件（仅第 2/3 档）
     if mode in ("record_and_media", "thorough"):
+        if len(rows) > delete_protection.MAX_DELETE_BATCH:
+            raise bad_request("DRIVE_TRASH_LIMIT_EXCEEDED", f"单次最多允许删除 {delete_protection.MAX_DELETE_BATCH} 项（当前 {len(rows)} 项），请分批操作")
         by_account: dict[int, list[dict[str, Any]]] = {}
+        local_row_targets: list[tuple[str, dict[str, Any]]] = []
         for r in rows:
+            tp = str(r.get("target_path") or r.get("origin_path") or "").strip()
             if r["storage_kind"] == "cloud" and r.get("account_id"):
-                by_account.setdefault(int(r["account_id"]), []).append(r)
-            elif r["storage_kind"] == "local":
-                target_p = r["target_path"] or r["origin_path"]
-                if target_p:
-                    try:
-                        validate_local_organize_path(target_p, field_name="target_path")
-                        p_obj = Path(target_p)
-                        if p_obj.is_symlink() or p_obj.is_file():
-                            p_obj.unlink()
-                            deleted_local += 1
-                    except Exception as exc:
-                        errors.append(f"删除本地文件失败 {target_p}: {exc}")
-
-        for acc_id, acc_rows in by_account.items():
-            fids = [str(r["fid"]) for r in acc_rows if r.get("fid")]
-            paths = [str(r["target_path"] or r["origin_path"]) for r in acc_rows if (r.get("target_path") or r.get("origin_path"))]
-            trashed_now = 0
+                by_account.setdefault(int(r["account_id"]), []).append({"path": tp, "fid": str(r.get("fid") or ""), "is_dir": False})
+            elif r["storage_kind"] == "local" and tp:
+                local_row_targets.append((tp, r))
+        if local_row_targets:
+            delete_protection.assert_no_protected_delete_conflicts(db, storage_kind="local", paths=[p for p, _ in local_row_targets])
+        for acc_id, acc_items in by_account.items():
+            delete_protection.assert_no_protected_delete_conflicts(db, storage_kind="cloud", account_id=acc_id, paths=[x["path"] for x in acc_items if x["path"]])
+        for target_p, local_r in local_row_targets:
             try:
-                trash_res = drive_trash.trash_drive_files(
-                    db,
-                    account_id=acc_id,
-                    fids=fids or None,
-                    paths=paths or None,
-                    dry_run=False,
-                    confirm=True,
-                    permanent=False,
-                    deleted_by=deleted_by,
-                    reason=f"整理记录删除({mode})",
-                )
-                trashed_now = int((trash_res or {}).get("trashed_count") or 0)
-                deleted_cloud += trashed_now
-                if not bool((trash_res or {}).get("ok", True)) or (paths and trashed_now == 0):
-                    raw_errs = (trash_res or {}).get("errors") or []
-                    err_hint = "; ".join(str(x) for x in raw_errs[:3]) if raw_errs else "云端未命中或移入回收站返回 0"
-                    errors.append(f"删除云盘文件未成功(账号#{acc_id}): {err_hint}")
+                validate_local_organize_path(target_p, field_name="target_path")
+                p_obj = Path(target_p)
+                if p_obj.is_symlink() or p_obj.is_file():
+                    p_obj.unlink()
+                    deleted_local += 1
+                    succeeded_local_rows.append(local_r)
             except Exception as exc:
-                errors.append(f"删除云盘文件失败(账号#{acc_id}): {exc}")
-            # 仅在确实删成（或明确需要清理）时剔除对应 lsdir_cache，避免删盘失败仍误清正常缓存
-            if trashed_now > 0:
-                cache_evicted += invalidate_lsdir_cache_for_paths(db, account_id=acc_id, paths=paths)
+                errors.append(f"删除本地文件失败 {target_p}: {exc}")
+        for acc_id, acc_items in by_account.items():
+            cres = delete_protection.execute_cloud_delete_and_sync(
+                db, account_id=acc_id, items=acc_items, mode=mode, deleted_by=deleted_by,
+                reason=f"整理记录删除({mode})", allow_permanent_delete=allow_permanent_delete, trigger_prefix="organize_records",
+            )
+            deleted_cloud += int(cres["trashed_count"])
+            cache_evicted += int(cres["cache_evicted"])
+            deleted_strm += int(cres["deleted_strm"])
+            instant_strm_applied = instant_strm_applied or bool(cres["instant_strm_applied"])
+            instant_needs_full_rebuild = instant_needs_full_rebuild or bool(cres["instant_needs_full_rebuild"])
+            media_refresh_triggered = media_refresh_triggered or bool(cres["media_refresh_triggered"])
+            errors.extend(cres["errors"])
 
-    # 2) 第 3 档：清理本地 .strm / .nfo / 海报并可选暂停关联追剧任务
     if mode == "thorough":
-        strm_hits = _find_matching_strm_files(db, rows)
-        for sp in strm_hits:
-            try:
-                if sp.is_file():
-                    sp.unlink()
-                    deleted_strm += 1
-                for suf in (".nfo", "-thumb.jpg", "-mediainfo.json"):
-                    side = sp.with_name(sp.stem + suf)
-                    if side.is_file():
-                        side.unlink()
-            except OSError as exc:
-                errors.append(f"清理 STRM 失败 {sp}: {exc}")
-
+        # 云盘目标已由 execute_cloud_delete_and_sync 按成功子集执行 O(1) apply_instant_cloud_delete_strm_sync，严禁二次 rglob。
+        if succeeded_local_rows:
+            loc_strm_cnt, loc_strm_errs = cleanup_owned_strm_for_local_rows(db, succeeded_local_rows)
+            deleted_strm += loc_strm_cnt
+            errors.extend(loc_strm_errs)
         if pause_related_tasks:
             for task in _find_related_drama_tasks(db, rows):
                 if task.enabled:
                     task.enabled = False
                     paused_tasks.append(str(task.taskname))
 
-    # 3) 删除数据库记录行（同步按 source_id 隔离清理对应 MonitorFileRecord，避免跨账号同名误清台账）
     plan_ids = [int(r["raw_id"]) for r in rows if r["source_kind"] == "monitor"]
     drama_file_ids = [int(r["raw_id"]) for r in rows if r["source_kind"] == "drama"]
     if plan_ids:
-        res1 = db.execute(delete(MonitorOrganizePlanItem).where(MonitorOrganizePlanItem.id.in_(plan_ids)))
-        deleted_records += int(res1.rowcount or 0)
+        deleted_records += int(db.execute(delete(MonitorOrganizePlanItem).where(MonitorOrganizePlanItem.id.in_(plan_ids))).rowcount or 0)
         by_src: dict[int | None, tuple[list[str], list[str]]] = {}
         for r in rows:
             if r["source_kind"] != "monitor":
@@ -814,69 +760,34 @@ def execute_thorough_delete(
                 bucket[1].append(str(r["target_path"]))
         for sid, (fids_s, dests_s) in by_src.items():
             if fids_s:
-                conds = [MonitorFileRecord.fid.in_(fids_s)]
-                if sid is not None:
-                    conds.append(MonitorFileRecord.source_id == sid)
+                conds = [MonitorFileRecord.fid.in_(fids_s)] + ([MonitorFileRecord.source_id == sid] if sid is not None else [])
                 db.execute(delete(MonitorFileRecord).where(*conds))
             if dests_s and sid is not None:
-                db.execute(
-                    delete(MonitorFileRecord).where(
-                        MonitorFileRecord.source_id == sid,
-                        MonitorFileRecord.dest_path.in_(dests_s),
-                    )
-                )
+                db.execute(delete(MonitorFileRecord).where(MonitorFileRecord.source_id == sid, MonitorFileRecord.dest_path.in_(dests_s)))
     if drama_file_ids:
-        res2 = db.execute(delete(TaskExecutionFile).where(TaskExecutionFile.id.in_(drama_file_ids)))
-        deleted_records += int(res2.rowcount or 0)
+        deleted_records += int(db.execute(delete(TaskExecutionFile).where(TaskExecutionFile.id.in_(drama_file_ids))).rowcount or 0)
 
     operation_logs.write_operation_log(
-        db,
-        module="organize_records",
-        action=f"delete_{mode}",
-        status="partial" if errors else "success",
-        trigger="manual",
-        target_type="organize_records",
-        target_id=",".join(record_ids[:5]),
-        target_name=f"{len(rows)} 条记录",
+        db, module="organize_records", action=f"delete_{mode}", status="partial" if errors else "success",
+        trigger="manual", target_type="organize_records", target_id=",".join(record_ids[:5]), target_name=f"{len(rows)} 条记录",
         summary=f"三档删除({mode})：清记录 {deleted_records}、云盘 {deleted_cloud}、本地 {deleted_local}、STRM {deleted_strm}、暂停追剧 {len(paused_tasks)}",
-        detail={
-            "mode": mode,
-            "deleted_records": deleted_records,
-            "deleted_cloud": deleted_cloud,
-            "deleted_local": deleted_local,
-            "deleted_strm": deleted_strm,
-            "cache_evicted": cache_evicted,
-            "paused_tasks": paused_tasks,
-            "errors": errors,
-        },
+        detail={"mode": mode, "deleted_records": deleted_records, "deleted_cloud": deleted_cloud, "deleted_local": deleted_local, "deleted_strm": deleted_strm, "cache_evicted": cache_evicted, "paused_tasks": paused_tasks, "errors": errors},
     )
     db.flush()
-
     pending_sync: dict[str, Any] | None = None
     if mode in ("record_and_media", "thorough") and (deleted_cloud > 0 or deleted_local > 0 or deleted_strm > 0):
         touched = [str(r.get("target_path") or r.get("origin_path") or "") for r in rows]
         cloud_acc_ids = {int(r["account_id"]) for r in rows if r.get("storage_kind") == "cloud" and r.get("account_id")}
-        pending_sync = {
-            "storage_kind": "cloud" if cloud_acc_ids else "local",
-            "account_id": next(iter(cloud_acc_ids), None),
-            "touched_paths": touched,
-            "trigger": f"organize_records.delete_{mode}",
-            "rebuild_strm": bool(cloud_acc_ids),
-            "refresh_media": True,
-        }
-        if not defer_media_sync:
-            sync_after_storage_mutation(db, **pending_sync)
-
+        need_rebuild = bool(cloud_acc_ids) and (not instant_strm_applied or instant_needs_full_rebuild)
+        need_refresh = not media_refresh_triggered
+        if need_rebuild or need_refresh:
+            pending_sync = {"storage_kind": "cloud" if cloud_acc_ids else "local", "account_id": next(iter(cloud_acc_ids), None), "touched_paths": touched, "trigger": f"organize_records.delete_{mode}", "rebuild_strm": need_rebuild, "refresh_media": need_refresh}
+            if not defer_media_sync:
+                sync_after_storage_mutation(db, **pending_sync)
     out: dict[str, Any] = {
-        "ok": len(errors) == 0,
-        "mode": mode,
-        "deleted_records": deleted_records,
-        "deleted_cloud": deleted_cloud,
-        "deleted_local": deleted_local,
-        "deleted_strm": deleted_strm,
-        "cache_evicted": cache_evicted,
-        "paused_tasks": paused_tasks,
-        "errors": errors,
+        "ok": len(errors) == 0, "mode": mode, "deleted_records": deleted_records, "deleted_cloud": deleted_cloud,
+        "deleted_local": deleted_local, "deleted_strm": deleted_strm, "cache_evicted": cache_evicted,
+        "paused_tasks": paused_tasks, "errors": errors,
     }
     if defer_media_sync and pending_sync is not None:
         out["_media_sync_payload"] = pending_sync
@@ -1649,38 +1560,18 @@ def _apply_manual_organize_locked(
             if storage_kind == "cloud"
             else (touched_local_paths or [str(it.get("target_path") or it.get("origin_path") or "") for it in results if it.get("status") == "success"])
         )
-        pending_sync = {
-            "storage_kind": storage_kind,
-            "account_id": resolved_acc_id,
-            "touched_paths": all_touched,
-            "trigger": "organize_records.manual_organize",
-            "rebuild_strm": (storage_kind == "cloud") and bool(payload.get("sync_strm", True)),
-            "refresh_media": True,
-        }
+        pending_sync = {"storage_kind": storage_kind, "account_id": resolved_acc_id, "touched_paths": all_touched, "trigger": "organize_records.manual_organize", "rebuild_strm": (storage_kind == "cloud") and bool(payload.get("sync_strm", True)), "refresh_media": True}
         if not defer_media_sync:
             sync_after_storage_mutation(db, **pending_sync)
-
+        from app.services.storage_mutation_bus import emit_simple_mutation
+        emit_simple_mutation(source="manual_organize:cloud" if storage_kind == "cloud" else "manual_organize:local", ops=["move", "rename"], paths=list(all_touched or [])[:64], account_id=int(resolved_acc_id or 0), account_name=str(resolved_acc_name or ""), storage_kind=storage_kind, write_through_done=True, rebuild_strm=False, refresh_media=False)
     batch_id = operation_logs.write_operation_log(
-        db,
-        module="organize_records",
-        action="manual_organize",
+        db, module="organize_records", action="manual_organize",
         status="stopped" if stopped else ("success" if failed == 0 else ("partial" if succeeded > 0 else "failed")),
-        trigger="manual",
-        target_type="manual_organize",
-        target_id=str(resolved_acc_id or "local"),
+        trigger="manual", target_type="manual_organize", target_id=str(resolved_acc_id or "local"),
         target_name=resolved_acc_name or f"{len(plan_res['items'])} 个文件",
         summary=f"手动整理（{storage_kind}/{action}）：成功 {succeeded} / 跳过 {skipped} / 失败 {failed}" + ("（已安全停止）" if stopped else ""),
-        detail={
-            "actor": actor,
-            "storage_kind": storage_kind,
-            "account_id": resolved_acc_id,
-            "account_name": resolved_acc_name,
-            "action": action,
-            "target_root": target_root,
-            "succeeded": succeeded,
-            "skipped": skipped,
-            "failed": failed,
-            "stopped": stopped,
+        detail={"actor": actor, "storage_kind": storage_kind, "account_id": resolved_acc_id, "account_name": resolved_acc_name, "action": action, "target_root": target_root, "succeeded": succeeded, "skipped": skipped, "failed": failed, "stopped": stopped,
             "sidecars_moved": sidecars_moved,
             "cleaned_dirs": cleaned_dirs,
             "moves": moves_log[:500],
@@ -1713,12 +1604,12 @@ def _apply_manual_organize_locked(
                     "season": r.get("season"),
                     "episode": r.get("episode"),
                     "tmdb_id": r.get("tmdb_id"),
-                    "source_path": str(r.get("source_path") or ""),
-                    "dest_path": str(r.get("dest_path") or ""),
+                    "source_path": str(r.get("origin_path") or r.get("source_path") or ""), "origin_path": str(r.get("origin_path") or r.get("source_path") or ""),
+                    "dest_path": str(r.get("target_path") or r.get("dest_path") or ""), "target_path": str(r.get("target_path") or r.get("dest_path") or ""),
                     "size": int(r.get("size") or 0),
                 }
                 for r in results
-                if isinstance(r, dict) and r.get("ok") and not r.get("skipped")
+                if isinstance(r, dict) and (r.get("status") == "success" or (r.get("ok") and not r.get("skipped")))
             ]
             plug_res = dispatch_organize_plugins(
                 {

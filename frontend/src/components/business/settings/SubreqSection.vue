@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { copyToClipboard } from '@/lib/clipboard'
 import {
   Check,
   Copy,
@@ -167,10 +168,10 @@ function webhookUrlFor(channel: string): string {
 }
 
 async function copyWebhookUrl(channel: string) {
-  try {
-    await navigator.clipboard.writeText(webhookUrlFor(channel))
+  const ok = await copyToClipboard(webhookUrlFor(channel))
+  if (ok) {
     toast.success(`已复制 ${channel} Webhook 地址`)
-  } catch {
+  } else {
     toast.info(webhookUrlFor(channel))
   }
 }
@@ -359,7 +360,7 @@ async function handleDelete(item: SubreqItem) {
   if (!canWrite.value || busyRequestId.value !== null) return
   const ok = await confirmDialog({
     title: `确认删除求片请求「${item.title}」？`,
-    description: `将永久删除求片记录 #${item.id}，不影响已创建的追剧任务。`,
+    description: `将彻底删除求片记录 #${item.id}，不影响已创建的追剧任务。`,
     confirmText: '确认删除',
     variant: 'destructive',
   })

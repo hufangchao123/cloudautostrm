@@ -3,9 +3,11 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   ChevronDown,
+  Eye,
   Inbox,
   Loader2,
   Magnet,
+  Pencil,
   Play,
   Plus,
   Radio,
@@ -23,6 +25,7 @@ import {
   fetchMoviePilotSubs,
   fetchSubreqRequests,
   syncDoubanSub,
+  updateDoubanSub,
   type DoubanSub,
   type MoviePilotSub,
 } from '@/api/extensionsHub'
@@ -36,6 +39,9 @@ import {
   syncKeywordSub,
   syncRssSub,
   syncTmdbSub,
+  updateKeywordSub,
+  updateRssSub,
+  updateTmdbSub,
   type KeywordSubscriptionItem,
   type RssSubscriptionItem,
   type TmdbSubscriptionItem,
@@ -66,6 +72,12 @@ import SubreqSection from '@/components/business/settings/SubreqSection.vue'
 import CreateSubscriptionModal, {
   type SubscriptionSourceType,
 } from '@/components/business/subscriptions/CreateSubscriptionModal.vue'
+import EditSubscriptionModal, {
+  type EditableSubPayload,
+} from '@/components/business/subscriptions/EditSubscriptionModal.vue'
+import SubscriptionItemsPreviewModal, {
+  type PreviewSubTarget,
+} from '@/components/business/subscriptions/SubscriptionItemsPreviewModal.vue'
 import MagnetSourcesModal from '@/components/business/subscriptions/MagnetSourcesModal.vue'
 import { useToast } from '@/composables/useToast'
 import { SUBREQ_READ, TASK_RUN, TASK_WRITE } from '@/constants/permissions'
@@ -89,6 +101,10 @@ interface UnifiedSubRow {
   autoCreate: boolean | null
   enabled: boolean | null
   linkedTaskId: number | null
+  rawDouban?: DoubanSub
+  rawKeyword?: KeywordSubscriptionItem
+  rawRss?: RssSubscriptionItem
+  rawTmdb?: TmdbSubscriptionItem
   rawMagnet?: MagnetSubscriptionItem
 }
 
@@ -148,6 +164,10 @@ const busyActionKey = ref<string | null>(null)
 
 const createModalOpen = ref(false)
 const magnetSourcesModalOpen = ref(false)
+const editTarget = ref<EditableSubPayload | null>(null)
+const editModalOpen = ref(false)
+const previewTarget = ref<PreviewSubTarget | null>(null)
+const previewModalOpen = ref(false)
 
 const subreqExpanded = ref(String(route.query.tab || '') === 'subreq')
 const subreqSectionEl = ref<HTMLElement | null>(null)
@@ -237,8 +257,9 @@ const allRows = computed<UnifiedSubRow[]>(() => {
       statusText: s.last_synced_at ? `上次同步 ${formatTime(s.last_synced_at)}` : '尚未同步',
       errorText: '',
       autoCreate: Boolean(s.auto_create_task),
-      enabled: null,
+      enabled: Boolean(s.enabled),
       linkedTaskId: null,
+      rawDouban: s,
     })
   }
 
@@ -255,8 +276,9 @@ const allRows = computed<UnifiedSubRow[]>(() => {
       statusText: `上次命中 ${k.last_matches.length} 条 · ${formatTime(k.last_run_at)}`,
       errorText: k.last_error || '',
       autoCreate: Boolean(k.auto_create_task),
-      enabled: null,
+      enabled: Boolean(k.enabled),
       linkedTaskId: null,
+      rawKeyword: k,
     })
   }
 
@@ -273,8 +295,9 @@ const allRows = computed<UnifiedSubRow[]>(() => {
       statusText: r.last_fetched_at ? `上次抓取 ${formatTime(r.last_fetched_at)}` : '尚未抓取',
       errorText: r.last_error || '',
       autoCreate: Boolean(r.auto_create_task),
-      enabled: null,
+      enabled: Boolean(r.enabled),
       linkedTaskId: null,
+      rawRss: r,
     })
   }
 
@@ -292,8 +315,9 @@ const allRows = computed<UnifiedSubRow[]>(() => {
       statusText: `${t.last_items.length} 部 · ${formatTime(t.last_synced_at)}`,
       errorText: t.last_error || '',
       autoCreate: Boolean(t.auto_create_task),
-      enabled: null,
+      enabled: Boolean(t.enabled),
       linkedTaskId: null,
+      rawTmdb: t,
     })
   }
 
@@ -421,6 +445,62 @@ async function handleToggleMagnetEnabled(row: UnifiedSubRow, nextEnabled: boolea
   } catch (e) {
     toast.error(extractErrorMessage(e, '更新状态失败'))
   }
+}
+
+async function handleToggleAutoCreate(row: UnifiedSubRow, nextVal: boolean) {
+  if (!canWrite.value) return
+  try {
+    if (row.source === 'douban' && row.rawDouban) {
+      await updateDoubanSub(row.rawDouban.id, { auto_create_task: nextVal })
+      row.rawDouban.auto_create_task = nextVal
+    } else if (row.source === 'keyword' && row.rawKeyword) {
+      await updateKeywordSub(row.rawKeyword.id, { auto_create_task: nextVal })
+      row.rawKeyword.auto_create_task = nextVal
+    } else if (row.source === 'rss' && row.rawRss) {
+      await updateRssSub(row.rawRss.id, { auto_create_task: nextVal })
+      row.rawRss.auto_create_task = nextVal
+    } else if (row.source === 'tmdb' && row.rawTmdb) {
+      await updateTmdbSub(row.rawTmdb.id, { auto_create_task: nextVal })
+      row.rawTmdb.auto_create_task = nextVal
+    } else {
+      return
+    }
+    toast.success(nextVal ? `已开启「${row.name}」自动建任务` : `已关闭「${row.name}」自动建任务`)
+  } catch (e) {
+    toast.error(extractErrorMessage(e, '更新自动建任务开关失败'))
+  }
+}
+
+function openEditModal(row: UnifiedSubRow) {
+  if (row.source === 'douban' && row.rawDouban) {
+    editTarget.value = { source: 'douban', item: row.rawDouban }
+  } else if (row.source === 'keyword' && row.rawKeyword) {
+    editTarget.value = { source: 'keyword', item: row.rawKeyword }
+  } else if (row.source === 'rss' && row.rawRss) {
+    editTarget.value = { source: 'rss', item: row.rawRss }
+  } else if (row.source === 'tmdb' && row.rawTmdb) {
+    editTarget.value = { source: 'tmdb', item: row.rawTmdb }
+  } else if (row.source === 'magnet' && row.rawMagnet) {
+    editTarget.value = { source: 'magnet', item: row.rawMagnet }
+  } else {
+    return
+  }
+  editModalOpen.value = true
+}
+
+function openPreviewModal(row: UnifiedSubRow) {
+  if (row.source === 'douban' && row.rawDouban) {
+    previewTarget.value = { source: 'douban', item: row.rawDouban }
+  } else if (row.source === 'keyword' && row.rawKeyword) {
+    previewTarget.value = { source: 'keyword', item: row.rawKeyword }
+  } else if (row.source === 'rss' && row.rawRss) {
+    previewTarget.value = { source: 'rss', item: row.rawRss }
+  } else if (row.source === 'tmdb' && row.rawTmdb) {
+    previewTarget.value = { source: 'tmdb', item: row.rawTmdb }
+  } else {
+    return
+  }
+  previewModalOpen.value = true
 }
 
 function askDeleteRow(row: UnifiedSubRow) {
@@ -653,13 +733,44 @@ onMounted(() => {
                     </div>
                     <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
                       <span>{{ row.metaText }}</span>
-                      <span v-if="row.autoCreate" class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
-                        自动建任务
-                      </span>
+                      <label v-if="row.autoCreate !== null" class="inline-flex items-center gap-1.5 cursor-pointer">
+                        <ToggleSwitch
+                          :model-value="row.autoCreate"
+                          :disabled="!canWrite"
+                          @update:model-value="(v: boolean) => handleToggleAutoCreate(row, v)"
+                        />
+                        <span class="text-[10.5px]">自动建任务</span>
+                      </label>
                       <span v-if="row.errorText" class="text-rose-500">{{ row.errorText }}</span>
+                      <button
+                        v-else-if="row.source === 'douban' || row.source === 'keyword' || row.source === 'rss' || row.source === 'tmdb'"
+                        type="button"
+                        class="underline decoration-dotted underline-offset-2 hover:text-[hsl(var(--primary))] cursor-pointer"
+                        @click="openPreviewModal(row)"
+                      >
+                        {{ row.statusText }}
+                      </button>
                       <span v-else>{{ row.statusText }}</span>
                     </div>
                     <div class="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                      <Button
+                        v-if="row.source === 'douban' || row.source === 'keyword' || row.source === 'rss' || row.source === 'tmdb'"
+                        size="sm"
+                        variant="ghost"
+                        class="h-7 px-2 text-xs"
+                        @click="openPreviewModal(row)"
+                      >
+                        <Eye class="mr-1 h-3 w-3" />已匹配
+                      </Button>
+                      <Button
+                        v-if="canWrite && row.source !== 'moviepilot'"
+                        size="sm"
+                        variant="ghost"
+                        class="h-7 px-2 text-xs"
+                        @click="openEditModal(row)"
+                      >
+                        <Pencil class="mr-1 h-3 w-3" />编辑
+                      </Button>
                       <template v-if="row.source === 'magnet'">
                         <Button size="sm" variant="outline" class="h-7 px-2.5 text-xs" :disabled="!canWrite || busyActionKey === `${row.uid}:dry`" @click="handleRunRow(row, true)">
                           预演
@@ -718,14 +829,20 @@ onMounted(() => {
                           </span>
                         </td>
                         <td class="max-w-md px-3 py-3 align-top">
-                          <div class="flex flex-wrap items-center gap-1.5">
+                          <div class="flex flex-wrap items-center gap-2">
                             <span class="font-semibold text-[hsl(var(--foreground))]">{{ row.name }}</span>
-                            <span
-                              v-if="row.autoCreate"
-                              class="rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                            <label
+                              v-if="row.autoCreate !== null"
+                              class="inline-flex items-center gap-1.5 text-[10.5px] text-[hsl(var(--muted-foreground))] cursor-pointer"
+                              title="命中新片后自动创建追剧任务"
                             >
-                              自动建任务
-                            </span>
+                              <ToggleSwitch
+                                :model-value="row.autoCreate"
+                                :disabled="!canWrite"
+                                @update:model-value="(v: boolean) => handleToggleAutoCreate(row, v)"
+                              />
+                              <span>自动建任务</span>
+                            </label>
                           </div>
                           <div class="mt-0.5 truncate font-mono text-[11px] text-[hsl(var(--foreground)/0.8)]" :title="row.summary">
                             {{ row.summary }}
@@ -736,12 +853,41 @@ onMounted(() => {
                           <div v-if="row.errorText" class="max-w-xs truncate text-rose-500" :title="row.errorText">
                             {{ row.errorText }}
                           </div>
+                          <button
+                            v-else-if="row.source === 'douban' || row.source === 'keyword' || row.source === 'rss' || row.source === 'tmdb'"
+                            type="button"
+                            class="text-left text-[11px] text-[hsl(var(--muted-foreground))] underline decoration-dotted underline-offset-2 transition hover:text-[hsl(var(--primary))] cursor-pointer"
+                            title="点击查看已匹配剧集预览"
+                            @click="openPreviewModal(row)"
+                          >
+                            {{ row.statusText }}
+                          </button>
                           <div v-else class="text-[11px] text-[hsl(var(--muted-foreground))]">
                             {{ row.statusText }}
                           </div>
                         </td>
                         <td class="whitespace-nowrap px-4 py-3 align-top text-right">
                           <div class="inline-flex items-center justify-end gap-1.5">
+                            <Button
+                              v-if="row.source === 'douban' || row.source === 'keyword' || row.source === 'rss' || row.source === 'tmdb'"
+                              size="sm"
+                              variant="ghost"
+                              class="h-7 px-2 text-xs"
+                              title="查看已匹配剧集预览"
+                              @click="openPreviewModal(row)"
+                            >
+                              <Eye class="mr-1 h-3 w-3" />已匹配
+                            </Button>
+                            <Button
+                              v-if="canWrite && row.source !== 'moviepilot'"
+                              size="sm"
+                              variant="ghost"
+                              class="h-7 px-2 text-xs"
+                              title="编辑订阅"
+                              @click="openEditModal(row)"
+                            >
+                              <Pencil class="mr-1 h-3 w-3" />编辑
+                            </Button>
                             <template v-if="row.source === 'magnet'">
                               <ToggleSwitch
                                 v-if="row.enabled !== null"
@@ -810,6 +956,23 @@ onMounted(() => {
       :initial-source="sourceFilter"
       @close="createModalOpen = false"
       @created="handleSubscriptionCreated"
+    />
+
+    <!-- 居中毛玻璃：编辑自动订阅弹窗 -->
+    <EditSubscriptionModal
+      :open="editModalOpen"
+      :target="editTarget"
+      @close="editModalOpen = false"
+      @saved="loadAllSubscriptions"
+    />
+
+    <!-- 居中毛玻璃：已匹配剧集预览弹窗 -->
+    <SubscriptionItemsPreviewModal
+      :open="previewModalOpen"
+      :target="previewTarget"
+      :can-write="canWrite"
+      @close="previewModalOpen = false"
+      @updated="loadAllSubscriptions"
     />
 
     <!-- 居中毛玻璃：磁力搜索源配置弹窗 -->

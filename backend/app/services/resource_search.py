@@ -27,6 +27,7 @@ from app.services.outbound_probe_coordinator import (
     outbound_probe_coordinator,
 )
 from app.services.resource_grouping import group_suggestions
+from app.services.resource_share_identity import dedupe_search_results, score_and_annotate_suggestions
 from app.services.resource_search_providers import (  # noqa: F401  向后兼容再导出
     EXTERNAL_TIMEOUT,
     SUPPORTED_CLOUD_TYPES,
@@ -464,9 +465,13 @@ def _list_active_accounts_by_drive_type(db: Session) -> tuple[dict[str, dict[str
         .scalars()
         .all()
     )
+    from app.services.drama_source_reputation import is_sub_player_account
+
     by_type: dict[str, dict[str, Any]] = {}
     offline_targets: list[dict[str, str]] = []
     for acc in rows:
+        if is_sub_player_account(acc):
+            continue
         dt = _normalize_drive_type(acc.drive_type)
         if not dt:
             continue
@@ -485,7 +490,7 @@ def _list_active_accounts_by_drive_type(db: Session) -> tuple[dict[str, dict[str
 
 
 def fetch_task_suggestions(
-    db: Session,
+    db: Session | None,
     keyword: str,
     deep: int,
     *,
@@ -495,16 +500,29 @@ def fetch_task_suggestions(
     sources: list[str] | str | None = None,
     refresh: bool = False,
     force: bool = False,
+    tmdb_id: int | None = None,
+    media_type: str | None = None,
+    season: int | None = None,
+    session_factory: Any = None,
+    persist_tokens: bool = True,
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
-    """聚合多渠道资源搜索（含 R2-51 缓存与熔断、F-066 同内容优先级聚合、F-067 磁力离线保留）。"""
+    """聚合多渠道资源搜索（含 R2-51 缓存与熔断、F-066 同内容优先级聚合、F-067 磁力离线保留；支持 db=None 零连接出网）。"""
     keyword = str(keyword or "").strip()
     if len(keyword) < 2:
         return ([], False, None)
     deep = deep or 0
     dt_filter = _normalize_drive_type(drive_type)
     source_filter = _normalize_source_keys(sources)
+    from contextlib import nullcontext
+    from app.db.session import SessionLocal as _DefaultSL
 
-    accounts_by_type, offline_targets = _list_active_accounts_by_drive_type(db)
+    _open_db = (lambda: nullcontext(db)) if db is not None else (session_factory or _DefaultSL)
+    with _open_db() as _rdb:
+        accounts_by_type, offline_targets = _list_active_accounts_by_drive_type(_rdb)
+        _rrows = ensure_default_sources(_rdb)
+        enabled_map = {p.key: bool(_rrows[p.key].enabled) for p in iter_providers()}
+        configs = {p.key: _loads(_rrows[p.key].config_json or "") for p in iter_providers()}
+        rows = _rrows if db is not None else {}
     enabled_drive_types = sorted(accounts_by_type.keys())
     if not enabled_drive_types:
         return ([], False, "没有可用的网盘账号（enabled=true 且 runtime_status=active），已隐藏不支持的资源")
@@ -524,7 +542,6 @@ def fetch_task_suggestions(
         search_drive_types = list(enabled_drive_types)
     allowed_drive_types = set(search_drive_types)
 
-    # 计算本次搜索实际需要的网盘/能力集合，用于请求前按搜索源 drive_scopes 短路跳过（避免白耗站点配额/触发风控）
     offline_drive_types = {str(t.get("drive_type") or "") for t in offline_targets if t.get("drive_type")}
     effective_target_drives: set[str] = set(search_drive_types)
     if offline_targets:
@@ -537,12 +554,8 @@ def fetch_task_suggestions(
         else:
             effective_target_drives.add("magnet")
 
-    rows = ensure_default_sources(db)
-    configs = {p.key: _loads(rows[p.key].config_json or "") for p in iter_providers()}
     candidate_providers = [
-        p
-        for p in iter_providers()
-        if bool(rows[p.key].enabled) and (source_filter is None or p.key in source_filter)
+        p for p in iter_providers() if enabled_map.get(p.key) and (source_filter is None or p.key in source_filter)
     ]
     active_providers: list[SearchProvider] = []
     skipped_by_scope: list[str] = []
@@ -558,16 +571,14 @@ def fetch_task_suggestions(
             continue
         active_providers.append(p)
 
-    # R2-51: 300s 内存缓存（含账号优先级签名与 force 标志，调换优先级或强制尝试立即失效）
+    tmdb_id_val = int(tmdb_id) if (tmdb_id is not None and int(tmdb_id) > 0) else None
+    media_type_val = str(media_type or "").strip().lower() or None
+    season_val = int(season) if (season is not None and int(season) > 0) else None
     priority_sig = tuple((dt, meta["priority"], meta["name"]) for dt, meta in sorted(accounts_by_type.items()))
     cache_key = (
-        keyword.lower(),
-        int(deep),
-        tuple(sorted(effective_target_drives)),
-        tuple(p.key for p in active_providers),
-        priority_sig,
-        bool(filter_invalid),
-        force_bypass_scopes,
+        keyword.lower(), int(deep), tuple(sorted(effective_target_drives)),
+        tuple(p.key for p in active_providers), priority_sig, bool(filter_invalid),
+        force_bypass_scopes, tmdb_id_val, media_type_val, season_val,
     )
     if not refresh and int(deep) == 0:
         with _SUGGESTIONS_CACHE_LOCK:
@@ -578,18 +589,7 @@ def fetch_task_suggestions(
             msg_out = f"{cached_msg} {suffix}".strip() if cached_msg else f"命中缓存 {suffix}"
             return ([dict(x) for x in cached_items], False, msg_out)
 
-    _log_debug(
-        "[suggestions] request",
-        {
-            "keyword": keyword,
-            "deep": deep,
-            "drive_type": dt_filter,
-            "search_drive_types": search_drive_types,
-            "effective_target_drives": sorted(effective_target_drives),
-            "sources": sorted(source_filter) if source_filter else None,
-            "skipped_by_scope": skipped_by_scope,
-        },
-    )
+    _log_debug("[suggestions] request", {"keyword": keyword, "deep": deep, "drive_type": dt_filter, "search_drive_types": search_drive_types, "effective_target_drives": sorted(effective_target_drives), "sources": sorted(source_filter) if source_filter else None, "skipped_by_scope": skipped_by_scope})
 
     def _run_provider(provider: SearchProvider) -> tuple[str, ProviderResult]:
         from app.core.net_safety import humanize_adapter_error
@@ -597,6 +597,7 @@ def fetch_task_suggestions(
         req_key = (
             f"q={keyword.lower()}&d={int(deep)}&dt={dt_filter or ''}"
             f"&dts={','.join(sorted(effective_target_drives))}&f={int(force_bypass_scopes)}"
+            f"&tid={tmdb_id_val or ''}&mt={media_type_val or ''}&s={season_val or ''}"
         )
         result_box: dict[str, ProviderResult] = {}
 
@@ -604,12 +605,12 @@ def fetch_task_suggestions(
             call_cfg = dict(configs.get(provider.key) or {})
             if force_bypass_scopes:
                 call_cfg["drive_scopes"] = []
+            if tmdb_id_val is not None:
+                call_cfg["_tmdb_id"] = tmdb_id_val
+            if media_type_val:
+                call_cfg["_media_type"] = media_type_val
             res = provider.search(
-                keyword,
-                deep,
-                drive_type=dt_filter,
-                drive_types=sorted(effective_target_drives),
-                config=call_cfg,
+                keyword, deep, drive_type=dt_filter, drive_types=sorted(effective_target_drives), config=call_cfg
             )
             result_box["res"] = res
             if res.error and not _is_non_circuit_provider_error(res):
@@ -665,13 +666,7 @@ def fetch_task_suggestions(
                 else:
                     entry_err = f"{label} 失败（{clean_err}）"
                 provider_errors_by_source.setdefault(label, entry_err)
-                logger.warning(
-                    "资源搜索源异常 source=%s keyword=%s error_class=%s err=%s",
-                    key,
-                    keyword,
-                    result.error_class or "",
-                    clean_err,
-                )
+                logger.warning("资源搜索源异常 source=%s keyword=%s error_class=%s err=%s", key, keyword, result.error_class or "", clean_err)
                 if result.detail_debug:
                     logger.debug("资源搜索源调试详情 source=%s %s", key, result.detail_debug)
             if result.new_token:
@@ -684,29 +679,21 @@ def fetch_task_suggestions(
                 search_results.append(item)
 
     provider_errors = list(provider_errors_by_source.values())
-
-    results: list[dict[str, Any]] = []
-    link_set: set[str] = set()
-
-    def _sort_key(x: dict[str, Any]) -> str:
-        v = x.get("datetime")
-        return str(v or "")
-
-    search_results.sort(key=_sort_key, reverse=True)
-    for item in search_results:
-        url = str(item.get("shareurl") or "").strip()
-        if not url or url in link_set:
-            continue
-        link_set.add(url)
-        results.append(item)
+    results = dedupe_search_results(search_results)
 
     token_updated = False
-    for key, token in new_tokens.items():
-        cfg = configs.get(key) or {}
-        cfg["token"] = token
-        rows[key].config_json = _dumps(cfg)
-        db.flush()
-        token_updated = True
+    if persist_tokens and new_tokens:
+        with _open_db() as _wdb:
+            _wrows = rows if db is not None else ensure_default_sources(_wdb)
+            for key, token in new_tokens.items():
+                cfg = configs.get(key) or {}
+                cfg["token"] = token
+                _wrows[key].config_json = _dumps(cfg)
+            if db is not None:
+                _wdb.flush()
+            else:
+                _wdb.commit()
+            token_updated = True
 
     filtered: list[dict[str, Any]] = []
     removed_by_accounts = 0
@@ -764,15 +751,17 @@ def fetch_task_suggestions(
     if msg_parts:
         message = "; ".join(msg_parts)
 
-    if filter_invalid:
-        invalid = list_invalid_shareurls(db, shareurls=[str(x.get("shareurl") or "").strip() for x in filtered])
+    if filter_invalid and filtered:
+        share_urls = [str(x.get("shareurl") or "").strip() for x in filtered]
+        with _open_db() as _idb:
+            invalid = list_invalid_shareurls(_idb, shareurls=share_urls)
         if invalid:
             filtered = [x for x in filtered if str(x.get("shareurl") or "").strip() not in invalid]
             extra = f"已过滤失效链接：{len(invalid)}"
             message = f"{message}; {extra}" if message else extra
 
-    # F-066: 跨网盘同内容聚合与按账号优先级择优
-    grouped = group_suggestions(filtered, accounts_by_type)
+    score_and_annotate_suggestions(filtered, target_season=season_val)
+    grouped = group_suggestions(filtered, accounts_by_type, offline_targets=offline_targets)
 
     if not provider_errors or grouped:
         hhmm = datetime.now().strftime("%H:%M")

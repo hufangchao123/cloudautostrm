@@ -1443,15 +1443,15 @@ class TelegramBotActions:
     def start_account_auth(self, account_id: int) -> dict[str, Any]:
         account = get_drive_account(self.db, int(account_id))
         if str(account.drive_type or "") == "aliyun":
-            resp = AliyunAdapter.generate_qrcode()
+            acc_cfg = AdapterRegistry.parse_config_json(account.drive_type, account.config_json, account.cookie)
+            proxy_url = str((acc_cfg or {}).get("proxy_url") or "").strip()
+            resp = AliyunAdapter.generate_qrcode(proxy_url=proxy_url or None)
             if not isinstance(resp, dict) or not resp.get("success"):
                 raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "生成二维码失败", detail=str((resp or {}).get("message") or ""))
             data = resp.get("data") or {}
             session = create_auth_session(
-                account_id=account.id,
-                drive_type=account.drive_type,
-                method="qrcode",
-                adapter={"t": data.get("t") or "", "ck": data.get("ck") or ""},
+                account_id=account.id, drive_type=account.drive_type, method="qrcode",
+                adapter={"t": data.get("t") or "", "ck": data.get("ck") or "", "proxy_url": proxy_url},
                 payload={"qrcode_url": data.get("qrCodeUrl") or "", "status": "NEW"},
             )
             return {
@@ -1492,7 +1492,7 @@ class TelegramBotActions:
         if session.method != "qrcode":
             raise bad_request("DRIVE_ACCOUNT_AUTH_METHOD_MISMATCH", "认证方式不匹配")
         meta = session.adapter or {}
-        resp = AliyunAdapter.query_qrcode_status(str(meta.get("t") or ""), str(meta.get("ck") or ""))
+        resp = AliyunAdapter.query_qrcode_status(str(meta.get("t") or ""), str(meta.get("ck") or ""), proxy_url=str(meta.get("proxy_url") or "").strip() or None)
         if not isinstance(resp, dict) or not resp.get("success"):
             raise bad_request("DRIVE_ACCOUNT_AUTH_FAILED", "查询二维码状态失败", detail=str((resp or {}).get("message") or ""))
         data = resp.get("data") or {}

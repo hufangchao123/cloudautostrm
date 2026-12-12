@@ -210,12 +210,14 @@ def build_template_values(
     year: int | None = None,
     season: int | None = None,
     episode: int | None = None,
+    episode_end: int | None = None,
     ext: str = "",
     tmdb_id: int | str | None = None,
     category: str = "",
     period: int | None = None,
     part: str = "",
     variant: str = "",
+    cut_edition: str = "",
     slot_episode: bool = False,
     origin_name: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -238,8 +240,14 @@ def build_template_values(
 
     media_tags = extract_media_tags(origin_name) if origin_name else extract_media_tags("")
     season_str = f"{season:02d}" if isinstance(season, int) else ""
-    se_tag = f"S{season_str}E{ep_formatted}" if (season_str and ep_formatted) else ""
+    is_two_ep = isinstance(episode, int) and isinstance(episode_end, int) and episode_end == episode + 1
+    if season_str and ep_formatted:
+        se_tag = f"S{season_str}E{ep_formatted}-E{episode_end:02d}" if is_two_ep else f"S{season_str}E{ep_formatted}"
+    else:
+        se_tag = ""
     variety_suffix = " ".join(p for p in (part or "", variant or "") if p)
+    safe_cut_edition = sanitize_name(cut_edition) if cut_edition else ""
+    edition_tag = f"{{edition-{safe_cut_edition}}}" if safe_cut_edition else ""
 
     common_extras: dict[str, Any] = {
         **media_tags,
@@ -248,6 +256,8 @@ def build_template_values(
         "part": part or "",
         "variant": variant or "",
         "version_tag": variant or "",
+        "cut_edition": safe_cut_edition,
+        "edition_tag": edition_tag,
         "variety_suffix": variety_suffix,
         "variant_suffix": f".{variant}" if variant else "",
         "season_episode": se_tag,
@@ -377,6 +387,7 @@ def build_name_plan(
     year: int | None = None,
     season: int | None = None,
     episode: int | None = None,
+    episode_end: int | None = None,
     ext: str = "",
     category: str = "",
     tmdb_id: int | str | None = None,
@@ -387,6 +398,7 @@ def build_name_plan(
     period_no: int | None = None,
     part: str = "",
     variant: str = "",
+    cut_edition: str = "",
     slot_episode: bool = False,
     origin_name: str = "",
     magic_regex_map: dict[str, dict[str, str]] | None = None,
@@ -415,12 +427,14 @@ def build_name_plan(
         year=year,
         season=season,
         episode=episode,
+        episode_end=episode_end,
         ext=ext,
         tmdb_id=tmdb_id,
         category=category,
         period=period_no,
         part=part,
         variant=variant,
+        cut_edition=cut_edition,
         slot_episode=slot_episode,
         origin_name=origin_name,
     )
@@ -452,6 +466,19 @@ def build_name_plan(
         if media_type == "tv" and episode is None and rendered:
             # v2.39.13: 剧集缺有效集号时杜绝输出 `宝珠.S01E.iso` 等空集号残缺预览名
             rendered = re.sub(r"([.\s_-]S\d{1,2})E(?=[.\s_-]|$)", r"\1", rendered, flags=re.I)
+        elif (
+            media_type == "tv"
+            and rendered
+            and isinstance(season, int)
+            and isinstance(episode, int)
+            and isinstance(episode_end, int)
+            and episode_end == episode + 1
+        ):
+            # v3.3.0 WP-2.7: 双集连播标准模板自动渲染为 S01E01-E02（保持 {episode} 独立语义不变）
+            old_se = f"S{season:02d}E{episode:02d}"
+            new_se = f"{old_se}-E{episode_end:02d}"
+            if old_se in rendered and new_se not in rendered:
+                rendered = rendered.replace(old_se, new_se, 1)
         file_name = sanitize_name(clean_rendered_filename(rendered or "", ext=ext)) if rendered else ""
 
     if not file_name:
@@ -466,7 +493,15 @@ def build_name_plan(
     tags = [sanitize_name(tag) for tag in (suffix_tags or ()) if str(tag or "").strip()]
     if tags and file_name and not used_magic_rule:
         stem, file_ext = os.path.splitext(file_name)
-        dedup_tags = [t for t in tags if t.lower() not in stem.lower()]
+        dedup_tags: list[str] = []
+        for t in tags:
+            tl = t.lower()
+            if tl in stem.lower():
+                continue
+            # 避免 CD1/DISC1 同时出现 `.CD1` 与 `- cd1` 双拼
+            if re.fullmatch(r"(?:cd|disc|part)\d+", tl) and re.search(rf"(?:^|[.\s_-]){re.escape(tl)}(?:$|[.\s_-])", stem, re.I):
+                continue
+            dedup_tags.append(t)
         if dedup_tags:
             file_name = f"{stem}.{'.'.join(dedup_tags)}{file_ext}"
 

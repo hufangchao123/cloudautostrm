@@ -4,8 +4,8 @@
 - 不新建 crontab 配置表，直接按每个监控源的 `poll_seconds` 用 IntervalTrigger 注册；
 - job id 固定为 `monitor_source_{id}`，由 TaskSchedulerManager.reload() 每次全量重算，
   已删除/已停用/间隔为 0 的源对应 job 会被移除；
-- 到点后的动作：先扫描指纹，再按该源下所有启用的整理任务各自跑一次
-  （dry-run 任务只出计划，apply 任务才会真动网盘）。
+- 到点后的动作：先扫描指纹，再按该源下所有启用的整理任务各自以 `apply` 真实执行
+  （v3.2.0 去运行模式：手动试运行走 `POST /tasks/{id}/plan`，启用态自动调度统一真实落盘，防存量 `mode='dry_run'` 变死任务）。
 """
 
 from __future__ import annotations
@@ -96,11 +96,11 @@ def run_monitor_source(
                 if runner.is_task_running(task.id):
                     logger.info("整理任务正在运行中，跳过本次触发 task_id=%s trigger=%s", task.id, trigger)
                     continue
-                mode = task.mode if task.mode in ("dry_run", "apply") else "dry_run"
+                # v3.2.0: 启用态监控整理任务定时/事件触发统一按 apply 执行（兼容存量 mode='dry_run' 记录不失效）
                 runner.run_task(
                     db,
                     task,
-                    mode=mode,
+                    mode="apply",
                     trigger=trigger,
                     adapter=adapter,
                     dirty_rel_dirs=dirty_rel_dirs,

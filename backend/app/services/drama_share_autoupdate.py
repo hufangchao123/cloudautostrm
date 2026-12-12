@@ -27,6 +27,7 @@ from app.services.drama_content_guard import (
 from app.services.library_episode_dedup import extract_episode_signature
 from app.services.outbound_probe_coordinator import outbound_probe_coordinator
 from app.services.resource_search import ensure_default_sources, fetch_task_suggestions
+from app.services.resource_share_identity import build_season_aware_search_queries, derive_target_season_for_task
 from app.services.savepath_reanchor import reanchor_task_savepath_for_drive
 from app.services.share_preview_batch import preview_share_batch
 from app.services.task_share_links import replace_active_link
@@ -811,23 +812,22 @@ def _search_candidates(
     db: Session,
     *,
     names: list[str],
+    search_queries: list[str] | None = None,
     allowed_drives: set[str] | None = None,
     on_progress: Any = None,
     deep: int = 0,
     deadline_mono: float | None = None,
     fetch_timeout_s: float = 12.0,
+    tmdb_id: int | None = None,
+    media_type: str | None = None,
+    target_season: int | None = None,
 ) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
-    drives = {d.strip().lower() for d in (allowed_drives or {"115"}) if str(d or "").strip()}
-    if not drives:
-        drives = {"115"}
+    drives = {d.strip().lower() for d in (allowed_drives or {"115"}) if str(d or "").strip()} or {"115"}
     query_drive = next(iter(drives)) if len(drives) == 1 else ""
     all_items: list[dict[str, Any]] = []
-    db_changed = False
-    budget_exhausted = False
-    fetch_timeout = False
-    all_sources_circuit_open = False
+    db_changed = budget_exhausted = fetch_timeout = all_sources_circuit_open = False
     circuit_open_sources: list[str] = []
-    clean_names = [str(x or "").strip() for x in names if str(x or "").strip()]
+    clean_names = [str(x or "").strip() for x in (search_queries or names) if str(x or "").strip()]
     total_kw = max(1, len(clean_names))
     per_fetch_limit_s = max(1.0, min(60.0, float(fetch_timeout_s or 12.0)))
 
@@ -877,10 +877,7 @@ def _search_candidates(
                 kw_deadline = min(float(deadline_mono), kw_deadline)
             fetch_res, err_tag = run_with_deadline(
                 lambda kw=keyword, dp=int(pass_deep), drv=(query_drive or None): fetch_task_suggestions(
-                    db,
-                    keyword=kw,
-                    deep=dp,
-                    drive_type=drv,
+                    db, keyword=kw, deep=dp, drive_type=drv, tmdb_id=tmdb_id, media_type=media_type, season=target_season
                 ),
                 deadline_mono=kw_deadline,
             )
@@ -1120,33 +1117,13 @@ def resolve_drama_shareurl_update(
     if not old_shareurl and not is_generic_auto:
         return {"checked": False, "updated": False, "reason": "shareurl_empty"}
 
-    # F-064 / F-073 / v2.40.0: 任务级多选网盘账号优先级（preferred_accounts）→ preferred_drives → 账号驱动 → 全部已启用账号驱动
-    preferred_accounts: list[str] = [
-        str(x or "").strip()
-        for x in (extra.get("preferred_accounts") if isinstance(extra.get("preferred_accounts"), list) else [])
-        if str(x or "").strip()
-    ]
-    pref_acc_to_drive: dict[str, str] = {}
-    ordered_pref_drives: list[str] = []
-    if preferred_accounts:
-        acc_rows = db.execute(
-            select(DriveAccount.name, DriveAccount.drive_type).where(
-                DriveAccount.name.in_(preferred_accounts),
-                DriveAccount.enabled.is_(True),
-            )
-        ).all()
-        for aname, adt in acc_rows:
-            pref_acc_to_drive[str(aname or "").strip()] = str(adt or "").strip().lower()
-        for pname in preferred_accounts:
-            pdt = pref_acc_to_drive.get(pname, "")
-            if pdt and pdt not in ordered_pref_drives:
-                ordered_pref_drives.append(pdt)
+    # F-064 / v3.3.1 (INV-53): 委托 drama_source_reputation 解析账号优先级并支持全局 priority 自动继承
+    from app.services import drama_magnet_fallback, drama_source_reputation
 
-    drive_priority_bonus: dict[str, int] = {}
-    if ordered_pref_drives:
-        total_pd = len(ordered_pref_drives)
-        for idx_pd, dt_val in enumerate(ordered_pref_drives):
-            drive_priority_bonus[dt_val] = total_pd - idx_pd
+    preferred_accounts, pref_acc_to_drive, ordered_pref_drives, drive_priority_bonus = (
+        drama_source_reputation.compute_effective_drive_priority_map(db, task, extra)
+    )
+    magnet_fallback_enabled = bool(extra.get("magnet_fallback_enabled"))
 
     allowed_drives: set[str] = set()
     task_drive = _pick_drive_type(db, task)
@@ -1195,17 +1172,21 @@ def resolve_drama_shareurl_update(
     )
     allow_downgrade = bool(auto_search.get("allow_downgrade", False))
     tv_seasons = tmdb_context.detail.get("seasons") if isinstance(tmdb_context.detail, dict) else None
+    task_media_type = str(getattr(task, "tmdb_media_type", "") or "tv").strip().lower() or "tv"
 
     search_deep = int(auto_search.get("deep") or 0) if is_generic_auto else 0
+    target_season = derive_target_season_for_task(db, task, tmdb_detail=tmdb_context.detail if isinstance(tmdb_context.detail, dict) else None) if task_media_type != "movie" else None
+    season_queries = build_season_aware_search_queries(tmdb_context.names, target_season)
+    search_drives = (allowed_drives | {"magnet"}) if magnet_fallback_enabled else allowed_drives
     suggestions, suggestions_changed, search_stats = _search_candidates(
-        db,
-        names=tmdb_context.names,
-        allowed_drives=allowed_drives,
-        on_progress=on_progress,
-        deep=search_deep,
-        deadline_mono=search_deadline_mono,
-        fetch_timeout_s=fetch_timeout_s,
+        db, names=tmdb_context.names, search_queries=season_queries, allowed_drives=search_drives, on_progress=on_progress,
+        deep=search_deep, deadline_mono=search_deadline_mono, fetch_timeout_s=fetch_timeout_s,
+        tmdb_id=getattr(task, "tmdb_id", None), media_type=task_media_type, target_season=target_season,
     )
+    magnet_suggestions = [s for s in suggestions if str(s.get("drive_type") or "").lower() == "magnet" or str(s.get("shareurl") or "").strip().lower().startswith("magnet:?")]
+    if magnet_suggestions:
+        suggestions = [s for s in suggestions if s not in magnet_suggestions]
+    suggestions, _rep_stats = drama_source_reputation.rank_and_filter_candidates_by_reputation(db, suggestions)
     _beat(
         "search_done",
         f"采集 {search_stats.get('fetched_total', 0)} 条 · 命中 {search_stats.get('kept', 0)} 条",
@@ -1213,6 +1194,9 @@ def resolve_drama_shareurl_update(
         total=int(search_stats.get("fetched_total") or 0),
     )
     if not suggestions:
+        mf_resp = drama_magnet_fallback.try_autoupdate_magnet_fallback_response(db, task, enabled=magnet_fallback_enabled, magnet_suggestions=magnet_suggestions, current_season=current_season, current_episode=current_episode, quality_recheck=quality_recheck, tmdb_detail=tmdb_context.detail, trigger=trigger)
+        if mf_resp is not None:
+            return mf_resp
         logger.info(
             "[shareurl_autoupdate] no_candidates task_id=%s task_uid=%s stats=%s",
             int(getattr(task, "id", 0) or 0),
@@ -1245,7 +1229,7 @@ def resolve_drama_shareurl_update(
                     "message": progress_msg,
                 },
             },
-            "db_changed": bool(current_preview_changed or suggestions_changed),
+            "db_changed": bool(current_preview_changed or suggestions_changed or soft_probe_triggered),
         }
 
     allow_same_ep_hq = bool(quality_recheck)
@@ -1264,7 +1248,6 @@ def resolve_drama_shareurl_update(
         except Exception as qp_exc:
             logger.debug("resolve_drama_shareurl_update quality policy lookup skipped: %s", qp_exc)
 
-    task_media_type = str(getattr(task, "tmdb_media_type", "") or "tv").strip().lower() or "tv"
     expected_aired_eps = estimate_expected_aired_episodes(
         tmdb_context.detail if tmdb_context is not None else None,
         media_type=task_media_type,
@@ -1279,6 +1262,9 @@ def resolve_drama_shareurl_update(
         expected_aired_episodes=expected_aired_eps,
     )
     if not preview_suggestions:
+        mf_resp = drama_magnet_fallback.try_autoupdate_magnet_fallback_response(db, task, enabled=magnet_fallback_enabled, magnet_suggestions=magnet_suggestions, current_season=current_season, current_episode=current_episode, quality_recheck=quality_recheck, tmdb_detail=tmdb_context.detail, trigger=trigger)
+        if mf_resp is not None:
+            return mf_resp
         logger.info(
             "[shareurl_autoupdate] no_better_candidate_before_preview task_id=%s task_uid=%s current=S%sE%s stats=%s",
             int(getattr(task, "id", 0) or 0),
@@ -1303,7 +1289,7 @@ def resolve_drama_shareurl_update(
                 "search": search_stats,
                 "suggestions": len(suggestions),
             },
-            "db_changed": bool(current_preview_changed or suggestions_changed),
+            "db_changed": bool(current_preview_changed or suggestions_changed or soft_probe_triggered),
         }
 
     candidate_urls = [
@@ -1333,6 +1319,7 @@ def resolve_drama_shareurl_update(
         total_budget_s=remaining_budget_s,
     )
 
+    best_suggestion: dict[str, Any] | None = None
     best: _ResolvedCandidate | None = None
     best_key: tuple[int, ...] | None = None
     best_diff: dict[str, Any] | None = None
@@ -1361,6 +1348,7 @@ def resolve_drama_shareurl_update(
         )
         if candidate is None:
             preview_stats["skip_unpreviewable"] = int(preview_stats.get("skip_unpreviewable") or 0) + 1
+            drama_source_reputation.record_channel_outcome(db, channel_key=drama_source_reputation.extract_channel_key(suggestion), success=False, reason=str(getattr(preview_map.get(shareurl), "error", "") or ""))
             continue
         preview_stats["resolved_candidates"] = int(preview_stats.get("resolved_candidates") or 0) + 1
 
@@ -1394,6 +1382,7 @@ def resolve_drama_shareurl_update(
         )
         if content_check.blocked:
             preview_stats["skip_content_mismatch"] = int(preview_stats.get("skip_content_mismatch") or 0) + 1
+            drama_source_reputation.record_channel_outcome(db, channel_key=drama_source_reputation.extract_channel_key(suggestion), success=False, reason=content_check.reason or "content_mismatch")
             content_mismatch_blocked.append(
                 {
                     "shareurl": candidate.shareurl,
@@ -1457,6 +1446,7 @@ def resolve_drama_shareurl_update(
             )
         if best_key is None or sort_key > best_key:
             best = candidate
+            best_suggestion = suggestion
             best_key = sort_key
             best_diff = eval_diff
         passing_queue_candidates.append(
@@ -1490,13 +1480,11 @@ def resolve_drama_shareurl_update(
             from app.services.library_episode_dedup import collect_library_existing_episodes
 
             lib_existing_for_q = collect_library_existing_episodes(
-                db,
-                account_name=getattr(task, "account_name", None),
-                account_names=preferred_accounts or None,
+                db, account_name=getattr(task, "account_name", None), account_names=preferred_accounts or None,
                 taskname=str(getattr(task, "taskname", "") or ""),
                 tmdb_series_title=(tmdb_context.names[0] if (tmdb_context and tmdb_context.names) else None),
-                tmdb_id=getattr(task, "tmdb_id", None),
-                media_type=task_media_type,
+                tmdb_id=getattr(task, "tmdb_id", None), media_type=task_media_type,
+                task_uid=getattr(task, "task_uid", None), savepath=getattr(task, "savepath", None),
             )
         except Exception as lib_q_exc:
             logger.debug("collect_library_existing_episodes for pending queue skipped: %s", lib_q_exc)
@@ -1514,6 +1502,9 @@ def resolve_drama_shareurl_update(
             pending_ep_queue_to_save = q_pending
 
     if best is None:
+        mf_resp = drama_magnet_fallback.try_autoupdate_magnet_fallback_response(db, task, enabled=magnet_fallback_enabled, magnet_suggestions=magnet_suggestions, current_season=current_season, current_episode=current_episode, quality_recheck=quality_recheck, tmdb_detail=tmdb_context.detail, trigger=trigger)
+        if mf_resp is not None:
+            return mf_resp
         if content_mismatch_blocked and not downgrade_blocked_diffs:
             first_mm = content_mismatch_blocked[0]
             try:
@@ -1607,7 +1598,7 @@ def resolve_drama_shareurl_update(
             "current_season": current_season,
             "current_episode": current_episode,
             "reason_detail": {"search": search_stats, "preview": preview_stats},
-            "db_changed": bool(current_preview_changed or suggestions_changed or preview_changed),
+            "db_changed": bool(current_preview_changed or suggestions_changed or preview_changed or soft_probe_triggered),
         }
 
     new_shareurl = _rewrite_shareurl_with_fid(
@@ -1621,7 +1612,7 @@ def resolve_drama_shareurl_update(
             "reason": "same_shareurl",
             "current_season": current_season,
             "current_episode": current_episode,
-            "db_changed": bool(current_preview_changed or suggestions_changed or preview_changed),
+            "db_changed": bool(current_preview_changed or suggestions_changed or preview_changed or soft_probe_triggered),
         }
 
     switch_diff = dict(best_diff or {})
@@ -1648,6 +1639,8 @@ def resolve_drama_shareurl_update(
     switch_diff["switched_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
     # 新链接插入多链接列表首位成为活跃链接（旧链接保留在列表尾部，同时清空 shareurl_ban）
+    if best_suggestion is not None:
+        drama_source_reputation.record_channel_outcome(db, channel_key=drama_source_reputation.extract_channel_key(best_suggestion), success=True)
     replace_active_link(db, task, new_shareurl, source="auto_search" if is_generic_auto else "repair")
     # v2.40.0 + v2.61.2 (D1 / INV-08): 同步匹配账号，并在跨盘切源且用户未手改路径时自动重锚 savepath 至目标网盘受管根
     win_dt = str(AdapterRegistry.detect_drive_type(new_shareurl) or "").strip().lower()
@@ -1863,13 +1856,10 @@ def _task_needs_quality_recheck(
             if str(x or "").strip()
         ]
         detailed = collect_library_existing_episodes_detailed(
-            db,
-            account_name=getattr(task, "account_name", None),
-            account_names=pref_accs or None,
-            taskname=str(getattr(task, "taskname", "") or ""),
-            tmdb_series_title=tmdb_series_title,
-            tmdb_id=tid_q or None,
-            media_type=mt_q or None,
+            db, account_name=getattr(task, "account_name", None), account_names=pref_accs or None,
+            taskname=str(getattr(task, "taskname", "") or ""), tmdb_series_title=tmdb_series_title,
+            tmdb_id=tid_q or None, media_type=mt_q or None,
+            task_uid=getattr(task, "task_uid", None), savepath=getattr(task, "savepath", None),
         )
         for ep_key, metas in detailed.items():
             if not metas:
@@ -2380,12 +2370,8 @@ def trigger_async_auto_search_for_task(
         dedup_key=f"task:{tid}",
         max_concurrency=2,
     )
-    return {
-        "ok": True,
-        "queued": True,
-        "already_running": False,
-        "task_id": tid,
-        "checked": False,
-        "updated": False,
-        "message": "已提交后台搜源，请在运行日志「进行中」查看实时进度",
-    }
+    return {"ok": True, "queued": True, "already_running": False, "task_id": tid, "checked": False, "updated": False, "message": "已提交后台搜源，请在运行日志「进行中」查看实时进度"}
+
+
+# v2.66.0: 统一追剧换链与失效链修复入口（保留 drama_share_repair 模块路径向后兼容）
+from app.services.drama_share_repair import repair_banned_drama_tasks  # noqa: E402,F401

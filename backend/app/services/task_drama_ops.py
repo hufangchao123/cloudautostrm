@@ -39,6 +39,7 @@ from app.services.drama_update_progress import (
     load_library_video_cache_rows,
     load_library_video_cache_rows_for_tasks,
     maybe_auto_delete_completed_drama_task,
+    resolve_tasks_library_progress_batch,
 )
 from app.services.resource_search import fetch_task_suggestions, verify_task_suggestions
 from app.services.task_savepath_snapshot import capture_and_upsert_snapshot
@@ -52,7 +53,7 @@ _MOVIE_ENDED_STATUSES = {"released"}
 _MOVIE_PENDING_STATUSES = {"in production", "post production", "planned", "rumored"}
 
 
-def execution_out(item: Any) -> TaskExecutionOut:
+def execution_out(item: Any, *, include_run_log: bool = True) -> TaskExecutionOut:
     return TaskExecutionOut(
         id=item.id,
         task_id=item.task_id,
@@ -62,7 +63,7 @@ def execution_out(item: Any) -> TaskExecutionOut:
         tree_summary=item.tree_summary,
         message=item.message,
         stage=getattr(item, "stage", None),
-        run_log=getattr(item, "run_log", None),
+        run_log=getattr(item, "run_log", None) if include_run_log else None,
         adapter_snapshot=json.loads(item.adapter_snapshot) if item.adapter_snapshot else {},
         plugins_snapshot=json.loads(item.plugins_snapshot) if item.plugins_snapshot else [],
     )
@@ -138,7 +139,7 @@ def load_tmdb_payload_map(db: Session, items: list[object]) -> dict[tuple[str, i
         if str(getattr(item, "task_type", "") or "") != "drama":
             continue
         key = tmdb_cache_key(item)
-        if key is None or key in seen or key[0] != "tv":
+        if key is None or key in seen:
             continue
         seen.add(key)
         keys.append(key)
@@ -147,17 +148,22 @@ def load_tmdb_payload_map(db: Session, items: list[object]) -> dict[tuple[str, i
 
     language, poster_language = tmdb_lang_pair(db)
     tv_ids = [tid for mt, tid in keys if mt == "tv"]
-    if not tv_ids:
+    movie_ids = [tid for mt, tid in keys if mt == "movie"]
+    conds = []
+    if tv_ids:
+        conds.append(and_(TMDBMediaCache.media_type == "tv", TMDBMediaCache.tmdb_id.in_(tv_ids)))
+    if movie_ids:
+        conds.append(and_(TMDBMediaCache.media_type == "movie", TMDBMediaCache.tmdb_id.in_(movie_ids)))
+    if not conds:
         return {}
 
     rows = (
         db.execute(
             select(TMDBMediaCache.media_type, TMDBMediaCache.tmdb_id, TMDBMediaCache.payload_json)
             .where(
-                TMDBMediaCache.media_type == "tv",
-                TMDBMediaCache.tmdb_id.in_(tv_ids),
                 TMDBMediaCache.language == language,
                 TMDBMediaCache.poster_language == poster_language,
+                or_(*conds),
             )
             .order_by(TMDBMediaCache.updated_at.desc())
         )
@@ -315,36 +321,25 @@ def load_library_eps_map(db: Session, items: list[object], tmdb_payload_map: dic
     ]
     if not candidates:
         return out
-    try:
-        video_rows, acc_id_by_name = load_library_video_cache_rows_for_tasks(db, candidates, tmdb_payload_map)
-    except Exception as exc:
-        logger.warning("加载媒体库缓存失败，跳过追剧进度兜底：%s", exc)
-        return out
-    norm_fp_cache: dict[str, str] = {}
+    extra_by_tid: dict[int, dict[str, Any]] = {}
     for it in candidates:
-        key = tmdb_cache_key(it)
-        tmdb_payload = tmdb_payload_map.get(key) if (key and isinstance(tmdb_payload_map, dict)) else None
-        extra: dict[str, Any] = {}
+        tid = int(getattr(it, "id", 0) or 0)
         raw_extra = getattr(it, "extra_json", None)
         if raw_extra:
             try:
                 parsed = json.loads(raw_extra)
                 if isinstance(parsed, dict):
-                    extra = parsed
+                    extra_by_tid[tid] = parsed
             except Exception as exc:
-                logger.warning("任务 %s 的 extra_json 解析失败：%s", getattr(it, "id", ""), exc)
-        try:
-            prog = compute_task_library_progress(
-                task=it,
-                tmdb_payload=tmdb_payload if isinstance(tmdb_payload, dict) else None,
-                extra=extra,
-                video_rows=video_rows,
-                acc_id_by_name=acc_id_by_name,
-                norm_fp_cache=norm_fp_cache,
-            )
-        except Exception as exc:
-            logger.warning("任务 %s 追剧进度兜底计算失败：%s", getattr(it, "id", ""), exc)
-            continue
+                logger.warning("任务 %s 的 extra_json 解析失败：%s", tid, exc)
+    try:
+        prog_map = resolve_tasks_library_progress_batch(db, candidates, tmdb_payload_map, extra_by_tid)
+    except Exception as exc:
+        logger.warning("加载媒体库进度索引失败，跳过追剧进度兜底：%s", exc)
+        return out
+    for it in candidates:
+        tid = int(getattr(it, "id", 0) or 0)
+        prog = prog_map.get(tid) or {}
         eps = prog.get("saved_episode_numbers") or []
         if eps:
             out[str(getattr(it, "task_uid", "") or "").strip()] = [int(n) for n in eps]
@@ -360,6 +355,7 @@ def task_out(
     snapshot_map: dict[str, TaskSavepathSnapshot] | None = None,
     sync_task_uids_map: dict[str, list[str]] | None = None,
     library_eps_map: dict[str, list[int]] | None = None,
+    include_run_log: bool = True,
 ) -> TaskOut:
     raw_executions = list(getattr(item, "executions", None) or [])
     raw_executions.sort(key=lambda x: x.started_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
@@ -379,12 +375,26 @@ def task_out(
 
     tmdb_status: str | None = None
     tmdb_is_ended: bool | None = None
+    tmdb_poster_path: str | None = None
+    tmdb_next_air_date: str | None = None
     drama_update_progress = None
     key = tmdb_cache_key(item)
     if key is not None:
         tmdb_status = tmdb_status_map.get(key) if isinstance(tmdb_status_map, dict) else get_tmdb_status(db, key[0], key[1])
         if tmdb_status is not None:
             tmdb_is_ended = derive_is_ended(key[0], tmdb_status)
+        cached_payload: dict[str, object] | None = None
+        if isinstance(tmdb_payload_map, dict):
+            cached_payload = tmdb_payload_map.get(key)
+        elif str(getattr(item, "task_type", "") or "") == "drama":
+            cached_payload = load_tmdb_payload_map(db, [item]).get(key)
+        if isinstance(cached_payload, dict):
+            raw_poster = str(cached_payload.get("poster_path") or "").strip()
+            tmdb_poster_path = raw_poster or None
+            next_ep = cached_payload.get("next_episode_to_air")
+            if isinstance(next_ep, dict):
+                raw_air = str(next_ep.get("air_date") or "").strip()
+                tmdb_next_air_date = raw_air or None
         if (
             key[0] == "tv"
             and str(getattr(item, "task_type", "") or "") == "drama"
@@ -448,12 +458,14 @@ def task_out(
         tmdb_media_type=getattr(item, "tmdb_media_type", None),
         tmdb_status=tmdb_status,
         tmdb_is_ended=tmdb_is_ended,
+        tmdb_poster_path=tmdb_poster_path,
+        tmdb_next_air_date=tmdb_next_air_date,
         subscription_completed=subscription_completed,
         drama_update_progress=drama_update_progress,
         enabled=item.enabled,
         addition=json.loads(item.addition_json) if item.addition_json else {},
         extra=parsed_extra,
-        executions=[execution_out(x) for x in raw_executions[:3]],
+        executions=[execution_out(x, include_run_log=include_run_log) for x in raw_executions[:3]],
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -534,6 +546,7 @@ def list_tasks_enriched(
     q: str | None,
     enabled: bool | None,
     executions_limit: int,
+    include_run_log: bool = False,
 ) -> list[TaskOut]:
     items = list_tasks_recent_executions(
         db,
@@ -542,6 +555,7 @@ def list_tasks_enriched(
         page_size=page_size,
         q=q,
         enabled=enabled,
+        include_run_log=include_run_log,
     )
     tmdb_status_map = load_tmdb_status_map(db, items)
     tmdb_payload_map = load_tmdb_payload_map(db, items)
@@ -576,6 +590,7 @@ def list_tasks_enriched(
             snapshot_map=snapshot_map,
             sync_task_uids_map=sync_task_uids_map,
             library_eps_map=library_eps_map,
+            include_run_log=include_run_log,
         )
         for item in items
     ]
@@ -591,13 +606,27 @@ def fetch_task_suggestions_view(
     sources: str,
     refresh: bool,
     force: bool,
+    tmdb_id: int | None = None,
+    media_type: str = "",
+    season: int | None = None,
 ) -> TaskSuggestionListOut:
     try:
         dt = str(drive_type or "").strip() or None
         dts = str(drive_types or "").strip() or None
         src = str(sources or "").strip() or None
+        mt = str(media_type or "").strip().lower() or None
         items, changed, msg = fetch_task_suggestions(
-            db, keyword=q, deep=d, drive_type=dt, drive_types=dts, sources=src, refresh=refresh, force=force
+            db,
+            keyword=q,
+            deep=d,
+            drive_type=dt,
+            drive_types=dts,
+            sources=src,
+            refresh=refresh,
+            force=force,
+            tmdb_id=tmdb_id,
+            media_type=mt,
+            season=season,
         )
         if changed:
             db.commit()
@@ -665,24 +694,30 @@ def stop_completed_drama_tasks(
     eligible_ids: list[int] = []
     if matched_ids:
         remaining_to_stop: list[int] = []
-        for mid in matched_ids:
-            task_obj = db.get(Task, int(mid))
-            if task_obj is None:
-                continue
-            completed, _reason = evaluate_drama_task_completed(db, task_obj, execution=None)
+        matched_tasks = [t for mid in matched_ids if (t := db.get(Task, int(mid))) is not None]
+        tmdb_payload_map = load_tmdb_payload_map(db, matched_tasks)
+        lib_prog_map = resolve_tasks_library_progress_batch(db, matched_tasks, tmdb_payload_map=tmdb_payload_map)
+        for task_obj in matched_tasks:
+            mid = int(task_obj.id)
+            completed, _reason = evaluate_drama_task_completed(
+                db,
+                task_obj,
+                execution=None,
+                prefetched_lib_prog=lib_prog_map.get(mid),
+            )
             if not completed:
                 continue
-            eligible_ids.append(int(mid))
+            eligible_ids.append(mid)
             del_ok, _del_reason = maybe_auto_delete_completed_drama_task(
                 db,
-                int(mid),
+                mid,
                 execution=None,
                 trigger="stop_completed",
             )
             if del_ok:
                 deleted += 1
             else:
-                remaining_to_stop.append(int(mid))
+                remaining_to_stop.append(mid)
         if remaining_to_stop:
             db.execute(sa_update(Task).where(Task.id.in_(remaining_to_stop)).values(enabled=False))
             stopped = len(remaining_to_stop)
@@ -797,6 +832,21 @@ def clone_existing_task(
 ) -> TaskOut:
     orig = get_task(db, task_id)
     orig_extra = json.loads(orig.extra_json) if orig.extra_json else {}
+    if isinstance(orig_extra, dict):
+        for rt_key in ("submitted_magnet_hashes", "last_caught_up_probe_at", "pending_episode_share_queue"):
+            orig_extra.pop(rt_key, None)
+        if isinstance(orig_extra.get("auto_search"), dict):
+            cleaned_as = dict(orig_extra["auto_search"])
+            for as_rt_key in (
+                "last_auto_search_at",
+                "last_caught_up_probe_at",
+                "last_switch_diff",
+                "last_rollback",
+                "last_search_reason",
+                "pending_initial_search",
+            ):
+                cleaned_as.pop(as_rt_key, None)
+            orig_extra["auto_search"] = cleaned_as
     orig_addition = json.loads(orig.addition_json) if orig.addition_json else {}
     share_links = [x["url"] for x in load_share_links(orig) if x.get("url")]
     cloned = create_task(
@@ -962,8 +1012,17 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
             if fb is not None:
                 merged_payload_map[key] = fb
 
-    video_rows, acc_id_by_name = load_library_video_cache_rows_for_tasks(db, all_tasks, merged_payload_map)
-    norm_fp_cache: dict[str, str] = {}
+    extra_map_all: dict[int, dict[str, Any]] = {}
+    for t in all_tasks:
+        tid = int(getattr(t, "id", 0) or 0)
+        if getattr(t, "extra_json", None):
+            try:
+                parsed = json.loads(t.extra_json)
+                if isinstance(parsed, dict):
+                    extra_map_all[tid] = parsed
+            except Exception as extra_exc:
+                logger.debug("parse extra_json failed task_id=%s: %s", tid, extra_exc)
+    prog_by_task_id = resolve_tasks_library_progress_batch(db, all_tasks, merged_payload_map, extra_map_all)
 
     from app.services.drama_quality_policy import (
         normalize_quality_state,
@@ -986,22 +1045,14 @@ def build_drama_progress_summary(db: Session) -> dict[str, Any]:
         if tmdb_payload is None and getattr(t, "tmdb_id", None):
             tmdb_payload = fallback_payload_by_tid.get(int(t.tmdb_id))
 
-        extra: dict[str, Any] = {}
-        if getattr(t, "extra_json", None):
-            try:
-                parsed = json.loads(t.extra_json)
-                if isinstance(parsed, dict):
-                    extra = parsed
-            except Exception as extra_exc:
-                logger.debug("parse extra_json failed task_id=%s: %s", getattr(t, "id", None), extra_exc)
+        extra: dict[str, Any] = extra_map_all.get(int(getattr(t, "id", 0) or 0), {})
 
-        prog = compute_task_library_progress(
+        prog = prog_by_task_id.get(int(getattr(t, "id", 0) or 0)) or compute_task_library_progress(
             task=t,
             tmdb_payload=tmdb_payload if isinstance(tmdb_payload, dict) else None,
             extra=extra,
-            video_rows=video_rows,
-            acc_id_by_name=acc_id_by_name,
-            norm_fp_cache=norm_fp_cache,
+            video_rows=[],
+            acc_id_by_name={},
         )
         saved_eps = int(prog["saved_episodes"])
         saved_files = int(prog["saved_files_count"])

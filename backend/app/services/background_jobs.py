@@ -53,6 +53,17 @@ _DEFAULT_NAMESPACE_META: dict[str, tuple[str, str]] = {
     "lsdir_batch_refresh": ("low", "批量目录缓存刷新"),
     "notify_dispatch": ("low", "异步通知派发"),
     "startup_sequencer": ("low", "开机错峰编排"),
+    "bluray_migrate": ("low", "蓝光原盘目录迁移"),
+    "dl2_prewarm": ("low", "下集直链预热"),
+    "drama_auto_search": ("normal", "追剧自动搜源"),
+    "drive_probe": ("low", "网盘账号探活"),
+    "library_dedup": ("low", "媒体库去重清理"),
+    "library_health": ("low", "媒体库健康巡检"),
+    "mediainfo_preprobe": ("low", "首播 MediaInfo 预探测"),
+    "playback_replica_jit": ("high", "子号单文件即时转存"),
+    "playback_replica_lru": ("low", "子号副本 LRU 配额自净"),
+    "playback_replica_mirror": ("low", "115 批量低频镜像"),
+    "playback_replica_share_gc": ("low", "临时分享到期补撤"),
 }
 
 
@@ -290,6 +301,21 @@ class BackgroundJobManager:
         if namespace_label is not None and str(namespace_label).strip():
             meta["label"] = str(namespace_label).strip()
         return store
+
+    def register_namespace_meta(self, namespace: str, *, label: str = "", priority: str | None = None) -> None:
+        ns = str(namespace or "").strip()
+        if not ns:
+            return
+        with self._lock:
+            default_prio, default_label = _DEFAULT_NAMESPACE_META.get(ns, ("normal", ns))
+            meta = self._namespace_meta.get(ns)
+            if meta is None:
+                meta = {"priority": default_prio, "label": default_label}
+                self._namespace_meta[ns] = meta
+            if priority is not None and str(priority).strip().lower() in {"high", "normal", "low"}:
+                meta["priority"] = str(priority).strip().lower()
+            if str(label or "").strip():
+                meta["label"] = str(label).strip()
 
     def _prune_namespace_locked(self, namespace: str) -> None:
         store = self._namespaces.get(namespace)
@@ -975,3 +1001,245 @@ class BackgroundJobExecutorProxy:
 
 
 background_job_manager = BackgroundJobManager(max_workers=8)
+
+
+# ---------------------------------------------------------------------------
+# v3.0.0 (P2-1): 泛型 ManagedJobRegistry（隔离长驻守护与沙箱，严禁并入公共池）
+# ---------------------------------------------------------------------------
+
+ISOLATED_DAEMON_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "telegram_bot",
+        "telegram_user_monitor",
+        "life_115_daemon",
+        "local_watcher",
+        "custom_plugins",
+    }
+)
+
+
+class ManagedJobRegistry:
+    """P2-1 统一泛型短作业注册中心（合并零散手写 Job Store，严格隔离长驻守护/沙箱）。
+
+    不变量（INV-36）：
+    - 严禁注册或提交 `ISOLATED_DAEMON_NAMESPACES`（含前缀 `telegram_`）中的长驻守护/沙箱；
+    - 任意随机交错的 `submit` / `cancel` / `exception` / `complete` 终态序列均保证零僵尸锁，
+      作业终态后 `dedup_key` 与运行态槽位 100% 释放，可立即重新提交。
+    """
+
+    def __init__(
+        self,
+        *,
+        manager: BackgroundJobManager | None = None,
+        max_history: int = 200,
+    ) -> None:
+        self._manager = manager
+        self._max_history = max(10, int(max_history or 200))
+        self._lock = threading.RLock()
+        self._namespaces: dict[str, dict[str, Any]] = {}
+        self._active_locks: dict[str, str] = {}  # dedup_key -> job_id
+        self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._mgr_job_ids: dict[str, str] = {}  # registry job_id -> underlying BackgroundJobManager job_id
+
+    @staticmethod
+    def assert_not_daemon_namespace(namespace: str) -> str:
+        ns = str(namespace or "").strip().lower()
+        if not ns:
+            raise ValueError("namespace 不能为空")
+        if ns in ISOLATED_DAEMON_NAMESPACES or ns.startswith("telegram_"):
+            raise ValueError(f"禁止将长驻守护或沙箱 '{ns}' 并入 ManagedJobRegistry 公共池")
+        return ns
+
+    def register_namespace(self, namespace: str, *, max_concurrency: int = 1, label: str = "") -> None:
+        ns = self.assert_not_daemon_namespace(namespace)
+        eff_label = str(label or ns)
+        with self._lock:
+            self._namespaces[ns] = {
+                "max_concurrency": max(1, int(max_concurrency or 1)),
+                "label": eff_label,
+            }
+        if hasattr(self._manager, "register_namespace_meta"):
+            self._manager.register_namespace_meta(ns, label=eff_label)
+
+    def submit(
+        self,
+        namespace: str,
+        fn: Callable[[threading.Event], Any],
+        *,
+        dedup_key: str | None = None,
+        name: str = "",
+        synchronous: bool = False,
+    ) -> dict[str, Any]:
+        ns = self.assert_not_daemon_namespace(namespace)
+        dkey = f"{ns}:{dedup_key}" if dedup_key else None
+        cancel_ev = threading.Event()
+        job_id = uuid.uuid4().hex[:16]
+        now_iso = _utc_now_iso()
+
+        with self._lock:
+            if dkey and dkey in self._active_locks:
+                existing_id = self._active_locks[dkey]
+                existing = self._jobs.get(existing_id)
+                if existing is not None and not existing.get("finished"):
+                    return copy.deepcopy(existing)
+                self._active_locks.pop(dkey, None)
+
+            rec: dict[str, Any] = {
+                "job_id": job_id,
+                "namespace": ns,
+                "name": str(name or ns),
+                "dedup_key": dedup_key,
+                "status": "queued",
+                "finished": False,
+                "cancel_requested": False,
+                "result": None,
+                "error": None,
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+            self._jobs[job_id] = rec
+            self._cancel_events[job_id] = cancel_ev
+            if dkey:
+                self._active_locks[dkey] = job_id
+            while len(self._jobs) > self._max_history:
+                old_id, old_rec = next(iter(self._jobs.items()))
+                if not old_rec.get("finished"):
+                    break
+                self._jobs.pop(old_id, None)
+                self._cancel_events.pop(old_id, None)
+                self._mgr_job_ids.pop(old_id, None)
+            snap = copy.deepcopy(rec)
+
+        def _finalize(status: str, *, result: Any = None, error: str | None = None) -> None:
+            with self._lock:
+                cur = self._jobs.get(job_id)
+                if cur is not None:
+                    cur["status"] = status
+                    cur["finished"] = True
+                    cur["result"] = result
+                    cur["error"] = error
+                    cur["updated_at"] = _utc_now_iso()
+                if dkey and self._active_locks.get(dkey) == job_id:
+                    self._active_locks.pop(dkey, None)
+                self._cancel_events.pop(job_id, None)
+                self._mgr_job_ids.pop(job_id, None)
+
+        def _runner(_ctx: Any = None) -> Any:
+            with self._lock:
+                cur = self._jobs.get(job_id)
+                if cur is None or cur.get("finished") or cur.get("cancel_requested") or cancel_ev.is_set():
+                    _finalize("cancelled")
+                    return None
+                cur["status"] = "running"
+                cur["updated_at"] = _utc_now_iso()
+            try:
+                res = fn(cancel_ev)
+                if cancel_ev.is_set():
+                    _finalize("cancelled")
+                    return None
+                _finalize("completed", result=res)
+                return res
+            except Exception as exc:
+                if cancel_ev.is_set():
+                    _finalize("cancelled", error=str(exc)[:200])
+                else:
+                    _finalize("failed", error=str(exc)[:200])
+                return None
+
+        if synchronous:
+            _runner()
+            return self.get(job_id) or snap
+
+        mgr = self._manager if self._manager is not None else background_job_manager
+        max_c = int((self._namespaces.get(ns) or {}).get("max_concurrency") or 1)
+        mgr_rec = mgr.submit(
+            ns,
+            _runner,
+            name=str(name or ns),
+            dedup_key=dedup_key,
+            job_id=job_id,
+            max_concurrency=max_c,
+            persist_oplog=False,
+            cancel_event=cancel_ev,
+            on_cancel=lambda: _finalize("cancelled"),
+        )
+        mgr_jid = str((mgr_rec or {}).get("job_id") or "")
+        if not mgr_jid or mgr_jid != job_id:
+            # 底层管理器命中去重或丢弃：立刻回滚本次占位锁，严禁遗留僵尸 _active_locks
+            with self._lock:
+                if dkey and self._active_locks.get(dkey) == job_id:
+                    self._active_locks.pop(dkey, None)
+                self._jobs.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
+                existing_reg = self._jobs.get(mgr_jid) if mgr_jid else None
+                if existing_reg is not None:
+                    return copy.deepcopy(existing_reg)
+            return copy.deepcopy(mgr_rec) if isinstance(mgr_rec, dict) else snap
+        with self._lock:
+            cur = self._jobs.get(job_id)
+            if cur is not None and not cur.get("finished"):
+                self._mgr_job_ids[job_id] = mgr_jid
+        return self.get(job_id) or snap
+
+    def cancel(self, job_id: str) -> dict[str, Any] | None:
+        mgr_ns = ""
+        mgr_jid = ""
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None:
+                return None
+            ev = self._cancel_events.get(job_id)
+            if ev is not None:
+                ev.set()
+            rec["cancel_requested"] = True
+            mgr_ns = str(rec.get("namespace") or "")
+            mgr_jid = self._mgr_job_ids.get(job_id) or job_id
+            if rec.get("status") == "queued" and not rec.get("finished"):
+                rec["status"] = "cancelled"
+                rec["finished"] = True
+                rec["updated_at"] = _utc_now_iso()
+                dkey = f"{rec['namespace']}:{rec['dedup_key']}" if rec.get("dedup_key") else None
+                if dkey and self._active_locks.get(dkey) == job_id:
+                    self._active_locks.pop(dkey, None)
+                self._cancel_events.pop(job_id, None)
+                self._mgr_job_ids.pop(job_id, None)
+            snap = copy.deepcopy(rec)
+        if mgr_ns and mgr_jid:
+            mgr = self._manager if self._manager is not None else background_job_manager
+            try:
+                mgr.cancel(mgr_ns, mgr_jid)
+            except Exception as exc:
+                logger.debug("ManagedJobRegistry propagate cancel skipped ns=%s id=%s err=%s", mgr_ns, mgr_jid, exc)
+        return snap
+
+    def get(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            return copy.deepcopy(rec) if rec is not None else None
+
+    def list_recent(self, namespace: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._jobs.values())
+            if namespace:
+                items = [x for x in items if x.get("namespace") == namespace]
+            return [copy.deepcopy(x) for x in reversed(items[-max(1, int(limit)) :])]
+
+    def active_lock_count(self) -> int:
+        with self._lock:
+            return len(self._active_locks)
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            active = sum(1 for x in self._jobs.values() if not x.get("finished"))
+            return {
+                "registered_namespaces": sorted(self._namespaces.keys()),
+                "isolated_daemons": sorted(ISOLATED_DAEMON_NAMESPACES),
+                "total_tracked": len(self._jobs),
+                "active_jobs": active,
+                "active_locks": len(self._active_locks),
+            }
+
+
+managed_job_registry = ManagedJobRegistry(manager=background_job_manager)
+

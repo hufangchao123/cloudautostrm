@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from urllib.parse import urlparse
+import logging
+import posixpath
+from urllib.parse import urlparse, urlunparse
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
@@ -26,6 +28,7 @@ from app.thirdparty.douban_client import DoubanClient
 
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 _douban = DoubanClient()
 
 
@@ -152,22 +155,58 @@ def get_tmdb_detail(
     )
 
 
-@router.get("/proxy-image")
-def get_proxy_image(request: Request, url: str = Query(..., min_length=8, max_length=2048)):
+_ALLOWED_PROXY_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"})
+
+
+def _normalize_and_validate_proxy_image_url(raw_url: str) -> str | None:
     from app.core.net_safety import validate_outbound_url
 
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return Response(status_code=400)
-    host = (parsed.hostname or "").lower()
+    text = str(raw_url or "").strip()
+    if not text or any(ch in text for ch in ("\r", "\n", "\x00")):
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError as exc:
+        logger.debug("proxy-image invalid url format: %s", exc)
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        logger.debug("proxy-image invalid port: %s", exc)
+        return None
+    if port not in (None, 80, 443):
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     is_douban = host in ("doubanio.com", "douban.com") or host.endswith(".doubanio.com") or host.endswith(".douban.com")
     if not is_douban:
-        return Response(status_code=400)
+        return None
+    path_str = parsed.path or ""
+    if not path_str or ".." in path_str.split("/"):
+        return None
+    ext = posixpath.splitext(path_str.lower())[1]
+    if ext not in _ALLOWED_PROXY_IMAGE_EXTS:
+        return None
+    norm_netloc = host if (port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443)) else f"{host}:{port}"
+    clean_url = urlunparse((scheme, norm_netloc, path_str, "", "", ""))
     try:
-        validate_outbound_url(url, allow_private_networks=False, allow_loopback=False, resolve_dns=True)
-    except ValueError:
+        validate_outbound_url(clean_url, allow_private_networks=False, allow_loopback=False, resolve_dns=True)
+    except ValueError as exc:
+        logger.debug("proxy-image outbound url rejected: %s", exc)
+        return None
+    return clean_url
+
+
+@router.get("/proxy-image")
+def get_proxy_image(request: Request, url: str = Query(..., min_length=8, max_length=2048)):
+    clean_url = _normalize_and_validate_proxy_image_url(url)
+    if not clean_url:
         return Response(status_code=400)
-    
+
     ua = str(_douban.session.headers.get("User-Agent") or "").strip()
     if not ua:
         ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Mobile/15E148 Safari/604.1"
@@ -177,7 +216,7 @@ def get_proxy_image(request: Request, url: str = Query(..., min_length=8, max_le
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    
+
     try:
         ttl = max(int(settings.media_proxy_image_cache_ttl_seconds or 0), 1)
         cache_control = f"public, max-age={ttl}"
@@ -195,14 +234,14 @@ def get_proxy_image(request: Request, url: str = Query(..., min_length=8, max_le
 
         cached, _state = try_build_cached_response(
             cfg=cfg,
-            url=url,
+            url=clean_url,
             if_none_match=request.headers.get("if-none-match"),
             cache_control=cache_control,
         )
         if cached is not None:
             return cached
 
-        res, _state = fetch_store_and_build_response(cfg=cfg, session=_douban.session, url=url, cache_control=cache_control, headers=headers)
+        res, _state = fetch_store_and_build_response(cfg=cfg, session=_douban.session, url=clean_url, cache_control=cache_control, headers=headers)
         return res
     except requests.RequestException as exc:
         status = 404

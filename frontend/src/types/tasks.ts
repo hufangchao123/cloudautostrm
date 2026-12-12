@@ -43,6 +43,7 @@ export type TaskExtraConfig = Record<string, any> & {
   dedup_library_episodes?: boolean | null
   variety_episode_mode?: string | null
   variety_extra_policy?: string | null
+  only_after_season?: number | null
   only_after_episode?: number | null
   auto_delete_on_complete?: boolean | null
   update_subdir_resave_mode?: string | null
@@ -128,6 +129,8 @@ export type TaskItem = {
   tmdb_media_type?: string | null
   tmdb_status?: string | null
   tmdb_is_ended?: boolean | null
+  tmdb_poster_path?: string | null
+  tmdb_next_air_date?: string | null
   subscription_completed?: boolean
   drama_update_progress?: {
     available: boolean

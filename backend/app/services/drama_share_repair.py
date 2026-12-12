@@ -18,7 +18,6 @@ from app.services import audit
 from app.services.notifications.sender import send_runtime_async
 from app.services.notifications.task_notify import DRAMA_NOTIFY_TITLE
 from app.services.invalid_share_links import list_invalid_shareurls
-from app.services.drama_share_autoupdate import resolve_drama_shareurl_update
 from app.services.resource_search import fetch_task_suggestions
 from app.services.share_preview_batch import preview_share_batch
 from app.services.task_share_links import (
@@ -222,6 +221,12 @@ def _try_activate_backup_link(db: Session, task: Task, *, debug: bool) -> tuple[
     return (item, db_changed)
 
 
+def _resolve_115_drama_update(db: Session, task: Task) -> dict:
+    from app.services.drama_share_autoupdate import resolve_drama_shareurl_update
+
+    return resolve_drama_shareurl_update(db, task, respect_toggle=False)
+
+
 def repair_banned_drama_tasks(
     db: Session,
     *,
@@ -306,7 +311,7 @@ def repair_banned_drama_tasks(
                 repaired.append(backup_item)
                 continue
             if str(drive_type) == "115":
-                update_result = resolve_drama_shareurl_update(db, task, respect_toggle=False)
+                update_result = _resolve_115_drama_update(db, task)
                 if bool(update_result.get("db_changed")):
                     db_changed = True
                 if not bool(update_result.get("updated")):
@@ -592,12 +597,7 @@ def repair_banned_drama_tasks(
         lines.append(f"✅《{item.get('taskname')}》 {se}{size_text}{backup_text}\n{item.get('new_shareurl')}")
     content = "🔧自动修复封禁分享链接：\n\n" + "\n\n".join(lines)
     try:
-        send_runtime_async(
-            DRAMA_NOTIFY_TITLE,
-            content,
-            bind=db.get_bind(),
-            job_name="自动换链修复通知",
-        )
+        send_runtime_async(DRAMA_NOTIFY_TITLE, content, event_key="drama_share_repaired", ctx={"count": len(repaired), "summary": content}, bind=db.get_bind(), job_name="自动换链修复通知")
     except Exception as _exc:
         logger.warning("handled exception at services/drama_share_repair.py:595: %s", _exc)
     _audit_repair_items(repaired, actor=audit_actor, source=audit_source)

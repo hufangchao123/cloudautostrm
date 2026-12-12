@@ -8,22 +8,11 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.extensions.runtime.sync_executor_dl302 import Dl302SyncExecutor
 from app.models.sync_execution import SyncExecution
 from app.models.sync_task_lock import SyncTaskLock
-from app.thirdparty.dl302_grpc_client import (
-    cancel_copy_task,
-    get_copy_task,
-    is_transient_grpc_error,
-    list_copy_task_items,
-)
 
 
 logger = logging.getLogger(__name__)
-
-
-def _is_transient_rpc_error(exc: Exception) -> bool:
-    return is_transient_grpc_error(exc)
 
 
 def _load_execution_stats(execution: SyncExecution) -> dict[str, Any]:
@@ -44,83 +33,9 @@ def get_sync_execution_dl302_task_id(execution: SyncExecution) -> str:
 
 
 def refresh_running_sync_execution(db: Session, execution: SyncExecution, *, try_cancel: bool = False) -> bool:
-    if execution is None:
-        return False
-    if str(getattr(execution, "status", "") or "") != "running" or getattr(execution, "finished_at", None) is not None:
-        return False
-
-    dl302_task_id = get_sync_execution_dl302_task_id(execution)
-    if not dl302_task_id:
-        return False
-
-    helper = Dl302SyncExecutor(db=None)
-    try:
-        if try_cancel and getattr(execution, "cancel_requested_at", None) is not None:
-            try:
-                cancel_copy_task(task_id=dl302_task_id)
-            except Exception as exc:
-                logger.warning("sync execution cancel dl302 task failed execution_id=%s task_id=%s err=%s", int(execution.id), dl302_task_id, exc)
-
-        task_resp = get_copy_task(task_id=dl302_task_id)
-    except Exception as exc:
-        if _is_transient_rpc_error(exc):
-            logger.warning(
-                "refresh dl302 sync execution transient rpc error execution_id=%s task_id=%s err=%s",
-                int(execution.id),
-                dl302_task_id,
-                exc,
-            )
-            execution.heartbeat_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            execution.message = dl302_task_id
-            return True
-        logger.warning("refresh dl302 sync execution failed execution_id=%s task_id=%s err=%s", int(execution.id), dl302_task_id, exc)
-        return False
-
-    task_status = str(getattr(task_resp, "status", "") or "").strip() or "pending"
-    total_items = int(getattr(task_resp, "total_items", 0) or 0)
-    items = []
-    if task_status in {"done", "failed", "cancelled"} or total_items <= 256:
-        items_resp = list_copy_task_items(task_id=dl302_task_id)
-        items = list(getattr(items_resp, "items", []) or [])
-    prev_stats = _load_execution_stats(execution)
-    stats = helper._build_stats(task_resp, items, dl302_task_id=dl302_task_id, prev_stats=prev_stats)
-    recent_events = prev_stats.get("recent_events")
-    if isinstance(recent_events, list):
-        stats["recent_events"] = list(recent_events)
-    if items:
-        helper._sync_file_rows(int(execution.id), items, active_only=task_status in {"pending", "running"})
-
-    execution.stage = helper._map_stage(task_status)
-    execution.stats_json = json.dumps(stats, ensure_ascii=False)
-    execution.heartbeat_at = datetime.now(timezone.utc).replace(tzinfo=None)
-
-    if task_status in {"pending", "running"}:
-        execution.status = "running"
-        execution.finished_at = None
-        execution.message = dl302_task_id
-        return True
-
-    if task_status == "done":
-        execution.status = "success"
-        execution.stage = "done"
-        execution.finished_at = execution.finished_at or datetime.now(timezone.utc).replace(tzinfo=None)
-        execution.message = "success"
-        return True
-
-    if task_status == "cancelled":
-        helper._mark_inflight_rows_aborted(int(execution.id))
-        execution.status = "aborted"
-        execution.stage = "aborted"
-        execution.finished_at = execution.finished_at or datetime.now(timezone.utc).replace(tzinfo=None)
-        execution.message = str(getattr(task_resp, "message", "") or "cancelled").strip() or "cancelled"
-        return True
-
-    helper._mark_inflight_rows_aborted(int(execution.id))
-    execution.status = "failed"
-    execution.stage = "error"
-    execution.finished_at = execution.finished_at or datetime.now(timezone.utc).replace(tzinfo=None)
-    execution.message = str(getattr(task_resp, "last_error", "") or getattr(task_resp, "message", "") or "failed").strip() or "failed"
-    return True
+    """内置 Go dl302 已移除；运行中孤儿任务交由调用方按重启/超时统一收敛为 aborted。"""
+    _ = (db, execution, try_cancel)
+    return False
 
 
 def recover_running_sync_executions_on_startup(db: Session) -> int:

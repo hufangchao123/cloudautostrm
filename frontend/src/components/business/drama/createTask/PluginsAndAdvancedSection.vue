@@ -44,7 +44,7 @@ const {
           <div class="flex items-center gap-2">
             <ChevronRight class="h-3.5 w-3.5 text-[hsl(var(--muted-foreground))] transition-transform"
               :class="expandedPlugins.has(plugin.plugin_key) ? 'rotate-90' : ''" />
-            <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ plugin.plugin_key }}</span>
+            <span class="text-sm font-medium text-[hsl(var(--foreground))]">{{ (plugin as any).name || plugin.plugin_key }}</span>
           </div>
           <!-- 启用开关（点击不冒泡） -->
           <div @click.stop>
@@ -103,7 +103,7 @@ const {
         <option value="manual">手动</option>
       </select>
     </div>
-    <div v-if="state.runweek_mode === 'manual'">
+    <div v-if="state.runweek_mode === 'manual'" class="space-y-1.5">
       <label class="field-label">更新日（周几）</label>
       <div class="flex flex-wrap gap-2">
         <button
@@ -119,6 +119,9 @@ const {
           {{ day.label }}
         </button>
       </div>
+      <p class="text-[11px] text-[hsl(var(--muted-foreground))]">
+        未选任何星期 = 每天按全局周期自动巡检
+      </p>
     </div>
     <div>
       <label class="field-label">截止日期</label>
@@ -372,22 +375,22 @@ const {
         </div>
       </div>
 
-      <!-- 排序索引 -->
+      <!-- 排序权重 -->
       <div>
-        <label class="field-label">排序索引 (sort_index)</label>
+        <label class="field-label">排序优先级</label>
         <Input
           :model-value="state.sort_index ?? ''"
           type="number"
-          placeholder="排序优先级"
+          placeholder="数字越小排越前"
           @update:model-value="state.sort_index = $event ? Number($event) : null"
         />
       </div>
 
-      <!-- 起始文件ID -->
+      <!-- 起始文件定位 -->
       <div>
-        <label class="field-label">起始文件ID (startfid)</label>
+        <label class="field-label">起始文件定位</label>
         <div class="flex gap-2">
-          <Input v-model="state.startfid" placeholder="从此fid开始转存" class="flex-1" />
+          <Input v-model="state.startfid" placeholder="仅转存此文件之后的更新（可点右侧选择）" class="flex-1" />
           <Button variant="outline" size="sm" @click="openStartfidPicker" :disabled="!state.shareurl.trim()">
             <FileText class="h-4 w-4 mr-1" />
             选择
@@ -397,7 +400,7 @@ const {
 
       <!-- 更新子目录 -->
       <div>
-        <label class="field-label">更新子目录 (update_subdir)</label>
+        <label class="field-label">仅监控指定子目录</label>
         <Input v-model="state.update_subdir" placeholder="如 Season 1" />
       </div>
 

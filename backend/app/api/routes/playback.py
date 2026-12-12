@@ -52,7 +52,6 @@ def get_records(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    playback_collector.maybe_ingest_playback_log_file(db)
     data = service.list_playback_records(
         db,
         route=route,
@@ -101,7 +100,6 @@ def get_stats(
     db: Session = Depends(get_db),
     current: CurrentUser = Depends(get_current_user),
 ):
-    playback_collector.maybe_ingest_playback_log_file(db)
     return PlaybackStatsOut(**service.get_playback_stats(db, hours=hours, top_n=top_n))
 
 
@@ -113,7 +111,6 @@ def get_analytics(
     current: CurrentUser = Depends(get_current_user),
 ):
     """趋势与热点分析（与 /stats 共享聚合器，默认 7 天窗口）。"""
-    playback_collector.maybe_ingest_playback_log_file(db)
     return PlaybackStatsOut(**service.get_playback_stats(db, hours=hours, top_n=top_n))
 
 
@@ -159,7 +156,6 @@ def get_playback_sessions(
     current: CurrentUser = Depends(get_current_user),
 ):
     """F-053 + L4: 按会话聚合后的 STRM 播放申请日志（1 次播放=1 行）。"""
-    playback_collector.maybe_ingest_playback_log_file(db)
     data = service.list_playback_sessions(
         db,
         drive=drive,
@@ -385,7 +381,7 @@ def post_clear_stream_cache(
                 "freed_bytes": int(disk_res.get("freed_bytes") or 0),
                 "ram_cleared": local_ram,
                 "scope": "local_fallback",
-                "sync_warning": f"播放进程 :8001 同步清理失败（已降级本地清盘）：{mask_secrets(raw_err)[:120]}",
+                "sync_warning": f"Go 数据面同步清理失败（已降级本地清盘）：{mask_secrets(raw_err)[:120]}",
             }
     else:
         result_payload = core_client.clear_stream_cache()
@@ -415,7 +411,6 @@ def get_quality_summary(
     current: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     """T7: 播放质量回流汇总（按作品聚合播放数、4xx/5xx 失败、error_stage、avg_ttfb_ms、缓存命中率与转码占比）。"""
-    playback_collector.maybe_ingest_playback_log_file(db)
     return service.get_playback_quality_summary(db, hours=hours)
 
 
@@ -428,5 +423,4 @@ def get_quality_top(
     current: CurrentUser = Depends(get_current_user),
 ) -> dict[str, Any]:
     """T7: 播放质量异常/慢响应 Top 榜单（支持前端一键去换链）。"""
-    playback_collector.maybe_ingest_playback_log_file(db)
     return service.get_playback_quality_top(db, kind=kind, limit=limit, hours=hours)

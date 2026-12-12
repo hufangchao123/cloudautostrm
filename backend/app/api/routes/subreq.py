@@ -6,7 +6,6 @@ import hmac
 import json
 
 from fastapi import APIRouter, Depends, Header, Query, Request
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_current_user, require_permissions
@@ -219,7 +218,7 @@ def subreq_inbound_webhook(
     if not subreq_service.get_subreq_settings(db).get("enabled", True):
         raise bad_request("SUBREQ_GLOBAL_DISABLED", "订阅请求总开关已关闭")
     ch_key = str(channel or "").strip().lower()
-    ch = db.execute(select(SubreqChannelState).where(SubreqChannelState.channel == ch_key)).scalars().first()
+    ch = subreq_service.get_subreq_channel_by_key(db, ch_key)
     if ch is None:
         raise forbidden("SUBREQ_WEBHOOK_FORBIDDEN", "Webhook 密钥未配置或不匹配")
     cfg = {}

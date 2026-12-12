@@ -81,7 +81,7 @@ const rows = computed(() => {
   if (!s) return []
   return [
     { label: '缓存目录', value: s.cache_dir || '-', mono: true },
-    { label: 'TTL（秒）', value: String(s.ttl_seconds ?? 0) },
+    { label: '缓存有效期（秒）', value: String(s.ttl_seconds ?? 0) },
     { label: '单文件上限', value: formatBytes(s.max_file_bytes) },
     { label: '总容量上限', value: formatBytes(s.max_total_bytes) },
     { label: '文件数', value: String(s.total_files ?? 0) },

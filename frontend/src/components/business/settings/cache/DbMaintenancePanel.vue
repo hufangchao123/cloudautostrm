@@ -27,7 +27,7 @@ const lastResult = ref<SystemMaintenanceCleanupResult | null>(null)
 
 const TABLE_META: Record<string, { label: string; desc: string }> = {
   operation_logs: { label: '运行日志', desc: '全模块运行审计记录（默认保留 90 天）' },
-  monitor_file_records: { label: '整理文件台账', desc: '监控源扫描指纹与入库台账（默认保留 180 天，永久保护 planned）' },
+  monitor_file_records: { label: '整理文件台账', desc: '监控源扫描指纹与入库台账（默认保留 180 天，长期保护 planned）' },
   drive_account_lsdir_cache: { label: '网盘目录缓存', desc: '用于 302 直连与 STRM 生成的目录树快照' },
   playback_records: { label: '播放遥测记录', desc: '302 反代播放申请与延迟遥测流水' },
   tasks: { label: '追剧 / 离线任务', desc: '自动转存与离线下载配置任务' },

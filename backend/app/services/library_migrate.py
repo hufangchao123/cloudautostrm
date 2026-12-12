@@ -45,7 +45,6 @@ from app.services.dl302_strm import DRIVE_TYPE_ROUTE_MAP, iter_safe_strm_files, 
 from app.services.drive_account_lsdir_scan import refresh_drive_account_lsdir_paths
 from app.services.library_delete import detect_scope, delete_work
 from app.services.media_post import refresh as media_refresh
-from app.thirdparty import dl302_grpc_client
 
 logger = logging.getLogger(__name__)
 
@@ -168,24 +167,15 @@ def _list_entries(adapter: Any, path: str) -> list[dict[str, Any]]:
 
 
 def _collect(adapter: Any, work_path: str, *, max_depth: int = 4, max_files: int = 5000) -> tuple[list[dict[str, Any]], int]:
-    """返回 (files, total_bytes)；files 里 rel 是相对 work_path 的路径。"""
-    files: list[dict[str, Any]] = []
-    total = 0
+    """返回 (files, total_bytes)；files 里 rel 是相对 work_path 的路径（复用公共跨盘遍历骨架）。"""
+    from app.services.transfer_pipeline_common import collect_cloud_tree_files
 
-    def walk(path: str, prefix: str, depth: int) -> None:
-        nonlocal total
-        if depth > max_depth or len(files) >= max_files:
-            return
-        for entry in _list_entries(adapter, path):
-            rel = f"{prefix}/{entry['name']}" if prefix else entry["name"]
-            if entry["is_dir"]:
-                walk(_clean(f"{path}/{entry['name']}"), rel, depth + 1)
-            else:
-                files.append({"rel": rel, "size": entry["size"], "fid": entry["fid"]})
-                total += entry["size"]
-
-    walk(_clean(work_path), "", 1)
-    return files, total
+    return collect_cloud_tree_files(
+        lambda p: _list_entries(adapter, p),
+        _clean(work_path),
+        max_depth=max_depth,
+        max_files=max_files,
+    )
 
 
 def _walk_path_fid(adapter: Any, path: str) -> tuple[str | None, bool]:
@@ -1046,41 +1036,10 @@ def submit(
             **{k: detail[k] for k in ("src_path", "dst_path", "src_files", "src_bytes", "dl302_task_id")},
         }
 
-    try:
-        resp = dl302_grpc_client.submit_copy_task(
-            src_drive_type=str(getattr(src_row, "drive_type", "") or ""),
-            src_account=preview["src_account"],
-            src_path=preview["src_path"],
-            dst_drive_type=dst_drive_type,
-            dst_account=preview["dst_account"],
-            dst_path=preview["dst_path"],
-            conflict_policy=detail["conflict_policy"],
-            concurrency=4,
-            auto_wash=False,
-        )
-    except Exception as exc:
-        logger.warning("migrate 提交跨盘复制失败 job=%s: %s", job_id, exc)
-        _update_job(db, job_id, status="failed", summary="入库搬迁提交失败", error=str(exc)[:500], finished=True)
-        raise bad_request("MIGRATE_SUBMIT_FAILED", f"提交跨盘复制失败：{exc}")
-
-    task_id = ""
-    for attr in ("task_id", "taskId", "id"):
-        value = getattr(resp, attr, "")
-        if str(value or "").strip():
-            task_id = str(value).strip()
-            break
-    if not task_id:
-        task = getattr(resp, "task", None)
-        task_id = str(getattr(task, "task_id", "") or getattr(task, "id", "") or "").strip()
-    detail.update({"stage": "copying", "dl302_task_id": task_id})
-    _update_job(db, job_id, detail=detail)
-    return {
-        "ok": True,
-        "job_id": job_id,
-        "dry_run": False,
-        "transfer_backend": "dl302",
-        **{k: detail[k] for k in ("src_path", "dst_path", "src_files", "src_bytes", "dl302_task_id")},
-    }
+    raise bad_request(
+        "MIGRATE_BACKEND_UNAVAILABLE",
+        f"不支持的搬迁后端：{backend}（内置 Go dl302 已移除，请使用 native）",
+    )
 
 
 def _rewrite_dl2_prefix(
@@ -1157,15 +1116,21 @@ def _rewrite_dl2_prefix(
     }
 
 
-def _refresh_emby(db: Session) -> list[dict[str, Any]]:
-    """复用 library_delete 的写法：逐个启用的外部媒体库触发刷新。"""
+def _refresh_emby(db: Session, *, paths: list[str] | None = None) -> list[dict[str, Any]]:
+    """v2.66.0: 严格传局部路径刷新外部媒体库，严禁无 paths 裸调全服 /Library/Refresh。"""
+    clean_paths = [str(p).strip() for p in (paths or []) if str(p or "").strip()]
+    if not clean_paths:
+        return []
+    from app.services.storage_mutation_bus import emit_simple_mutation
+
+    emit_simple_mutation(source="library_migrate", ops=["move"], paths=clean_paths, rebuild_strm=False, refresh_media=False)
     results: list[dict[str, Any]] = []
     targets = db.execute(
         select(ExternalMediaTarget).where(ExternalMediaTarget.enabled.is_(True))
     ).scalars().all()
     for target in targets:
         try:
-            outcome = media_refresh.refresh_target(db, target, trigger="library_migrate")
+            outcome = media_refresh.refresh_target(db, target, paths=clean_paths, trigger="library_migrate")
         except Exception as exc:  # 外部库异常不影响搬迁结果
             logger.warning("migrate 刷新外部媒体库失败 target=%s err=%s", getattr(target, "id", None), exc)
             outcome = {"ok": False, "message": str(exc)}
@@ -1237,7 +1202,8 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
         except Exception as exc:
             logger.warning("migrate 切换 dl2 前缀失败 job=%s: %s", job_id, exc)
             hooks["dl2"] = {"ok": False, "error": str(exc)[:200]}
-        hooks["emby"] = _refresh_emby(db)
+        migrate_refresh_paths = [p for p in (dst_path, str(detail.get("src_path") or "")) if str(p or "").strip()]
+        hooks["emby"] = _refresh_emby(db, paths=migrate_refresh_paths)
     else:
         # D-22: switch_strm=false 时绝不触发全量 STRM 重建或刷库，避免为测试/隔离目录生成死链 .strm
         hooks["strm"] = {"ok": True, "skipped": True, "reason": "switch_strm=false"}
@@ -1284,62 +1250,12 @@ def _run_hooks(db: Session, *, job_id: int, detail: dict[str, Any]) -> dict[str,
 
 
 def refresh_job(db: Session, job_id: int, *, run_hooks: bool = True) -> dict[str, Any]:
+    _ = run_hooks
     row = db.get(OperationLog, job_id)
     if row is None:
         raise bad_request("MIGRATE_JOB_NOT_FOUND", "搬迁任务不存在")
     detail = _job_detail(row)
-    task_id = str(detail.get("dl302_task_id") or "")
-    if not task_id:
-        return {"ok": True, "job_id": job_id, "status": row.status, "detail": detail}
-    if str(row.status or "") in {"success", "failed", "cancelled"}:
-        return {"ok": True, "job_id": job_id, "status": row.status, "detail": detail}
-    try:
-        resp = dl302_grpc_client.get_copy_task(task_id=task_id)
-    except Exception as exc:
-        logger.warning("migrate 查询复制进度失败 job=%s: %s", job_id, exc)
-        return {"ok": False, "job_id": job_id, "status": row.status, "detail": detail, "error": str(exc)[:200]}
-    status = str(getattr(resp, "status", "") or "").lower()
-    total_items = int(getattr(resp, "total_items", 0) or 0)
-    done_items = int(getattr(resp, "done_items", 0) or 0)
-    failed_items = int(getattr(resp, "failed_items", 0) or 0)
-    total_bytes = int(getattr(resp, "total_bytes", 0) or 0)
-    done_bytes = int(getattr(resp, "done_bytes", 0) or 0)
-    last_error = str(getattr(resp, "last_error", "") or "")
-    detail.update(
-        {
-            "dl302_status": status,
-            "total_items": total_items,
-            "done_items": done_items,
-            "failed_items": failed_items,
-            "total_bytes": total_bytes,
-            "done_bytes": done_bytes,
-            "progress": round(done_bytes / total_bytes * 100, 1) if total_bytes else 0.0,
-        }
-    )
-    if status in {"failed", "canceled", "cancelled"} or failed_items:
-        detail["stage"] = "failed"
-        _update_job(
-            db,
-            job_id,
-            status="failed",
-            detail=detail,
-            summary=f"入库搬迁失败：{done_items}/{total_items} 完成，{failed_items} 失败",
-            error=last_error[:500] or "跨盘复制失败",
-            finished=True,
-        )
-        return {"ok": True, "job_id": job_id, "status": "failed", "detail": detail}
-    if status in {"success", "done", "finished"} or (total_items and done_items >= total_items):
-        if bool(detail.get("switch_strm")) and not bool(detail.get("hooks_done")):
-            hooks = _run_hooks(db, job_id=job_id, detail=detail)
-            detail["hooks"] = hooks
-            detail["hooks_done"] = True
-            detail["stage"] = "done"
-        summary = f"入库搬迁完成：{done_items}/{total_items} 个文件，{done_bytes / 1024**3:.2f} GiB"
-        _update_job(db, job_id, status="success", detail=detail, summary=summary, finished=True)
-        return {"ok": True, "job_id": job_id, "status": "success", "detail": detail}
-    detail["stage"] = "copying"
-    _update_job(db, job_id, detail=detail, summary=f"入库搬迁进行中：{done_bytes / 1024**3:.2f}/{total_bytes / 1024**3:.2f} GiB")
-    return {"ok": True, "job_id": job_id, "status": "running", "detail": detail}
+    return {"ok": True, "job_id": job_id, "status": row.status, "detail": detail}
 
 
 def cancel_job(db: Session, job_id: int) -> dict[str, Any]:
@@ -1357,13 +1273,6 @@ def cancel_job(db: Session, job_id: int) -> dict[str, Any]:
         background_job_manager.cancel("library_migrate", f"migrate_{int(job_id)}", message="入库搬迁已取消")
     except Exception as exc:
         logger.debug("cancel library_migrate in background_job_manager ignored job=%s err=%s", job_id, exc)
-    task_id = str(detail.get("dl302_task_id") or "")
-    if task_id:
-        try:
-            dl302_grpc_client.cancel_copy_task(task_id=task_id)
-        except Exception as exc:
-            logger.warning("migrate 取消跨盘复制失败 job=%s: %s", job_id, exc)
-            detail["cancel_error"] = str(exc)[:200]
     detail["stage"] = "cancelled"
     _update_job(db, job_id, status="cancelled", detail=detail, summary="入库搬迁已取消", finished=True)
     return {"ok": True, "job_id": job_id, "status": "cancelled"}

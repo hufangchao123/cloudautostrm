@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.deps import (
@@ -37,7 +36,7 @@ from app.schemas.strm_scrape import (
     StrmScrapeSummaryOut,
 )
 from app.services import audit
-from app.services.strm_scrape import ai_assist, scraper
+from app.services.strm_scrape import ai_assist, item_ops, scraper
 
 router = APIRouter()
 
@@ -313,12 +312,7 @@ def post_batch_lock_items(
     valid_ids = sorted({int(x) for x in payload.item_ids if isinstance(x, int) and x > 0})
     if not valid_ids:
         raise bad_request("STRM_SCRAPE_INVALID_IDS", "请至少勾选 1 个有效的刮削条目")
-    res = db.execute(
-        update(StrmScrapeItem)
-        .where(StrmScrapeItem.id.in_(valid_ids))
-        .values(locked=bool(payload.locked))
-    )
-    updated = int(res.rowcount or 0)
+    updated = item_ops.batch_lock_scrape_items(db, item_ids=valid_ids, locked=bool(payload.locked))
     _audit(
         db,
         current,

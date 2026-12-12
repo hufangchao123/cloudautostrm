@@ -118,8 +118,11 @@ def http_error_handler(request: Request, exc: Exception) -> JSONResponse:
             },
         )
     if is_lock_error(exc):
+        from app.core.net_safety import redact_access_path
+
         method = getattr(request, "method", "-") if request is not None else "-"
-        path = request.url.path if request is not None and getattr(request, "url", None) else "-"
+        raw_path = request.url.path if request is not None and getattr(request, "url", None) else "-"
+        path = redact_access_path(raw_path) or "-"
         provider = _writer_holder_provider
         holder = provider() if provider is not None else None
         holder_desc = (

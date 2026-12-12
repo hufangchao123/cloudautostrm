@@ -1178,7 +1178,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
                 raise RuntimeError(f"光鸭云盘：{err_msg}")
             raise RuntimeError(f"光鸭云盘未返回有效下载直链（fid={fid}, code={code}）")
         headers: Dict[str, str] = {
-            "User-Agent": str(user_agent or self._client.USER_AGENT),
+            "User-Agent": str(self._client.USER_AGENT),
             "Referer": f"{self._client.WEB_ORIGIN}/",
         }
         resolved_size = int(file_size or 0)
@@ -1652,26 +1652,20 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
                     time.sleep(1)
                 if not task_done:
                     raise RuntimeError(f"光鸭异步转存任务超时未完成（task_id={task_id}）")
-            aligned = self.align_saved_fids_from_dir(
-                dest_fid,
-                file_names,
-                before_items=before_items,
-                max_items=1000,
-                timeout_seconds=30,
-                interval_seconds=1,
-                accept_partial_best=True,
-            )
-            return {
-                "code": 0,
-                "message": "success",
-                "data": {
-                    "task_id": task_id or f"guangya_sync_{int(time.time())}",
-                    "save_as_top_fids": aligned,
-                    "_sync": True,
-                },
-            }
+            aligned = self.align_saved_fids_from_dir(dest_fid, file_names, before_items=before_items, max_items=1000, timeout_seconds=30, interval_seconds=1, accept_partial_best=True)
+            return {"code": 0, "message": "success", "data": {"task_id": task_id or f"guangya_sync_{int(time.time())}", "save_as_top_fids": aligned, "_sync": True}}
         except Exception as exc:
             return {"code": 1, "message": str(exc), "data": {}}
+
+    supports_create_share: bool = True
+
+    def create_share(self, fids: List[str], *, expire_days: int = 1, password: str = "") -> Dict[str, Any]:
+        from app.extensions.adapters.drive_share_ops import guangya_create_share
+        return guangya_create_share(self, fids, expire_days=expire_days, password=password)
+
+    def delete_share(self, share_id: str) -> Dict[str, Any]:
+        from app.extensions.adapters.drive_share_ops import guangya_delete_share
+        return guangya_delete_share(self, share_id)
 
     def query_task(self, task_id: str) -> Dict:
         try:

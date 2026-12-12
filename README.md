@@ -6,7 +6,7 @@
 
 **Open-Core 一体化云盘影视自动化中心：10 大网盘追剧转存 · 自适应监控整理 · NFO 刮削 · STRM 生成 · 302 秒播 / WebDAV / CAS 多盘灾备 · AI 运维助手**
 
-[![Version](https://img.shields.io/badge/Version-v2.62.0-15803d?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.0.0-15803d?style=flat-square)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Compiled%20Core-blue?style=flat-square)](./LICENSE)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -22,8 +22,8 @@
 > [!IMPORTANT]
 > ## Open-Core 架构与镜像说明（新用户必读）
 >
-> **cloudautostrm** 采用 **「AGPL-3.0 开源控制面 + 原生编译核心引擎」** 双进程隔离架构：
-> - **✅ 普通用户部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置完整 Cython 原生 `.so` 高性能播放/反代/CAS 核心引擎，**全功能开箱即用、零联网本地运行**。
+> **cloudautostrm** 自 **v3.0.0** 起采用 **「Go 单二进制原生数据面 + AGPL-3.0 开源控制面（双向 UDS）」** 现代 Open-Core 架构：
+> - **✅ 普通用户部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置 Go 原生数据面（`:5115` 入口网关、`/dl2/` 302 & 8 MiB 流代、`:8097` Emby/Jellyfin 透明反代、只读 `/dav/` WebDAV）与纯服务编译核心引擎，**全功能开箱即用、零联网本地运行**。
 > - **🧩 本公开仓库定位**：完整开源外层控制面（`backend/`）、Web 控制台（`frontend/`）与编排脚本（遵循 **AGPL-3.0**）。仓库内 `Dockerfile` 用于构建**纯开源控制面外壳**（不内置播放核心，无核心时 `/dl2/*` 与 `/dav/*` 安全返回 `503 CORE_ENGINE_UNAVAILABLE`，可通过 [docs/CORE_PROTOCOL.md](docs/CORE_PROTOCOL.md) 对接外部核心边车）；**直接用本仓库源码 `docker build` 不带播放核心，日常部署请直接拉取上方官方镜像**。
 
 > [!CAUTION]
@@ -93,7 +93,7 @@ flowchart LR
 
 - **🎬 三种播放接入 & 全平台首播秒开**：支持本地 `/strm` 挂载直连 Emby/Jellyfin/Plex、内置零 API 扫库只读 WebDAV `/dav/`（适配 Infuse / VidHub / Kodi / SenPlayer）、以及默认 `auto` 就绪的 `:8097` 透明 302 反代（配目标即热启、支持 `PlaybackInfo` 0-RTT 与 WebSocket 转发）；内置新入库增量 MediaInfo 预探测（落盘 `*-mediainfo.json`）、3 层片头首段缓存与一键 **302 播放链路 4 阶段探针**。
 - **🔄 智能追剧、高画质等待窗口与自动洗版**：内置多源发现（`CloudSaver` / `PanSou` / `聚影` / `RE0`）、豆瓣/TMDB 榜单与七日追剧周历；支持按剧集/电影/动漫/综艺配置「黄金观影时刻前先等 4K、超时自动兜底」及「后续发现真 4K 自动洗版升级」（4 道安全护栏 + 10 盘先落地校验再安全回收，Web 与 TG Bot 支持一键「⚡ 立刻转存」）。
-- **🗂️ 云盘 & 本地监控整理 + 乱库挽救**：同时托管网盘目录与宿主机 `/media:ro`，经「规则清洗 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别；强制先 `dry_run` 预演再 `apply`，支持按云盘账号自定义冗余区目录并四方联动防误伤；自带「库内重整」一键梳理历史乱库并支持历史整批回滚。
+- **🗂️ 云盘 & 本地监控整理 + 统一无状态解析引擎**：同时托管网盘目录与宿主机 `/media:ro`，由全站唯一无状态 `media_parser/` 引擎（常规影视单遍 Token 状态机 + 动漫/国漫双通道 + 三层路径透明穿透 + 5 级确定性定季 + MPv2 内嵌标签与 `<> >>` 偏移词）驱动「规则解析 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别；强制先 `dry_run` 预演再 `apply`，支持按云盘账号自定义冗余区目录并四方联动防误伤；自带「库内重整」一键梳理历史乱库并支持历史整批回滚。
 - **⚡ CAS 2.0 多盘灾备 & 跨盘搬运**：纯 Python 原生 CAS 引擎统一 `media_replicas` 副本账本与 `.cas` 合并写；各盘按原生算法（`123/189`=MD5、`quark/uc`=MD5+SHA1、`115`=SHA1+128KiB `pre_sha1`、`aliyun`=SHA1+8B `proof_code`、`139`=SHA256）优先复用 `content_hash` 实现同算法零流量秒传（如 `123 ↔ 189` MD5 跨盘零流量秒传与免重算严格去重），支持删片/4K 洗版自动孤儿回收、整库备份纳管与主盘 `403/429/5xx` 全链路透明容灾切源；支持夸克 → 天翼 / 115 / 139 原生流式跨盘同步搬家。
 - **🧲 115 磁力离线 + Telegram / 企业微信 / AI 助手**：支持 Torznab（Prowlarr/Jackett）与 RSS 自动离线并清洗广告视频（绝不误删字幕/NFO）；支持 TG Bot、MTProto 个人号实时抓链、企业微信双向收发以及内置 **AI 智能体（32 项业务工具，删除操作仅限 Web 审批）** 与可视化工作流编排。
 - **🛡️ 全方位安全加固与双库运维**：双进程控制面（`:8000`）与播放面（`:8001`）物理隔离、全 10 盘凭据 Fernet 加密、全 10 盘跨进程 Token 刷新零竞态、三波次错峰开机编排防锁库、11 项系统探针自检、一键导出脱敏诊断包与 SQLite → MySQL 8.0 无损迁移。
@@ -303,14 +303,14 @@ docker build -t cloudautostrm-oss:latest .
 - 🔌 Open-Core 双向回环协议（Core Protocol v1）：[docs/CORE_PROTOCOL.md](docs/CORE_PROTOCOL.md)
 - 🌐 外部边缘播放网关协议（Edge v1）：[docs/EXTERNAL_EDGE_PROTOCOL_V1.md](docs/EXTERNAL_EDGE_PROTOCOL_V1.md)
 
-仓库内置 GitHub Actions 4-Job 质量门禁（`.github/workflows/ci.yml`）：涵盖 `backend-linux-sqlite`（LF 校验、5 道 AST 门禁、单 Alembic 头与全量 `pytest`）、`backend-mysql8-real`（真实 `mysql:8.0` 迁移往返与 7 场景零 Mock 集成）、`frontend-openapi-drift` 与 `docker-build-smoke`；本机可执行 `sh scripts/run_tests.sh` 运行完整门禁。
+仓库内置 GitHub Actions 4-Job 质量门禁（`.github/workflows/ci.yml`）：涵盖 `backend-linux-sqlite`（LF 校验、6+1 道 AST 与结构棘轮门禁、单 Alembic 头与全量 `pytest`）、`backend-mysql8-real`（真实 `mysql:8.0` 迁移往返与 7 场景零 Mock 集成）、`frontend-openapi-drift`（`openapi.json` 零漂移 + Vitest + 构建）与 `docker-build-smoke`；本机可执行 `sh scripts/run_tests.sh` 运行完整门禁。
 
 ```text
 cloudautostrm/
 ├── README.md                 # 项目总览、架构说明、10 盘矩阵与快速上手
 ├── ORIGIN.md                 # 早期历史起点与开源归属说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.62.0 全版本详细变更日志
+├── CHANGELOG.md              # v2.0.0 ~ v2.64.0 全版本详细变更日志
 ├── Dockerfile                # 纯开源控制面构建文件（官方完整镜像由 CI 发布至 GHCR）
 ├── backend/                  # FastAPI 控制面后端源码、Alembic 迁移、门禁脚本与 pytest
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码

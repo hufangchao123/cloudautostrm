@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -54,6 +54,9 @@ class MonitorOrganizePlanItem(Base):
     """计划明细：一行 = 一个文件的整理计划（dry-run 下就是给用户看的计划表）。"""
 
     __tablename__ = "monitor_organize_plan_items"
+    __table_args__ = (
+        Index("ix_monitor_plan_items_run_status", "run_id", "status"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     run_id: Mapped[int] = mapped_column(

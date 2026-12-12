@@ -29,10 +29,7 @@ logger = logging.getLogger(__name__)
 
 AD_FILTER_CONFIG_KEY = "offline_ad_filter"
 
-VIDEO_EXTENSIONS = frozenset({
-    ".mp4", ".mkv", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".webm",
-    ".flv", ".wmv", ".rmvb", ".rm", ".mpg", ".mpeg", ".vob", ".ogv",
-})
+from app.services.media_parser.types import VIDEO_EXTS as VIDEO_EXTENSIONS
 PROTECTED_SIDE_EXTENSIONS = frozenset({
     ".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup", ".idx", ".nfo",
     ".jpg", ".jpeg", ".png", ".webp", ".flac", ".aac", ".mka",

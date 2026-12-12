@@ -225,6 +225,9 @@ def _apply_incremental_strm_ops_body(
     root.mkdir(parents=True, exist_ok=True)
     manifest_path = root / f"{strm._MANIFEST_PREFIX}{mode}.json"
     hashes_path = root / f"{strm._HASHES_PREFIX}{mode}.json"
+    from app.services.dl302_strm_parts import manifest_store as mstore
+
+    legacy_pending = mstore.is_legacy_manifest_pending_migration(root, mode)
 
     # 解析当前账号自定义排除/软删隔离路径（除显式配置为 STRM 扫描根的路径外）
     explicit_scan_bases = {str(s.scan_base_path or "").strip() for s in sources}
@@ -390,21 +393,41 @@ def _apply_incremental_strm_ops_body(
     skipped = 0
 
     with _INCREMENTAL_MANIFEST_LOCK:
-        manifest_set = set(strm._load_manifest(manifest_path))
-        hashes_map = strm._load_hashes_manifest(hashes_path)
-        dirty_manifest = False
+        # v2.66.0: 废除 60-150MB 全文件 JSON 重写，增量事件按 O(Δ) 读写 `strm_manifest_entries`；
+        # 若 Wave 2 旧清单迁移尚未完成（GAP-09），仅只读回退旧 JSON 哈希做去重参考，绝不重刷全文件 JSON。
+        legacy_hashes_ro: dict[str, str] = strm._load_hashes_manifest(hashes_path) if legacy_pending else {}
+        legacy_manifest_ro: set[str] = set(strm._load_manifest(manifest_path)) if legacy_pending else set()
+        pending_db_upserts: list[tuple[str, str, int | None]] = []
+        pending_db_deletes: list[str] = []
 
         def _write_one(safe_rel: str, strm_url: str) -> None:
-            nonlocal added, updated, unchanged, dirty_manifest
+            nonlocal added, updated, unchanged, skipped
             target = (root / Path(*PurePosixPath(safe_rel).parts)).resolve()
             if not is_path_within(target, root, strict_child=True):
                 return
+            if layout == "flat" and target.is_file():
+                from app.services.dl302_strm_parts.flat_guard import should_skip_flat_overwrite_by_priority
+
+                if should_skip_flat_overwrite_by_priority(
+                    db,
+                    account=account,
+                    target=target,
+                    root=root,
+                    mode=mode,
+                    safe_rel=safe_rel,
+                    config=config,
+                    output_subdir=output_subdir,
+                    ext_allowed_fn=_ext_allowed,
+                ):
+                    skipped += 1
+                    return
             desired_hash = strm._hash_strm_url(strm_url)
-            if hashes_map.get(safe_rel) == desired_hash and target.is_file():
+            db_hashes = mstore.get_manifest_url_hashes(db, root_dir=root, mode=mode, rel_paths=[safe_rel])
+            prev_hash = db_hashes.get(safe_rel) if safe_rel in db_hashes else legacy_hashes_ro.get(safe_rel)
+            if prev_hash == desired_hash and target.is_file():
                 unchanged += 1
-                if safe_rel not in manifest_set:
-                    manifest_set.add(safe_rel)
-                    dirty_manifest = True
+                if safe_rel not in db_hashes:
+                    pending_db_upserts.append((safe_rel, desired_hash, int(account.id)))
                 return
             existed = target.is_file()
             try:
@@ -412,9 +435,7 @@ def _apply_incremental_strm_ops_body(
             except OSError as exc:
                 logger.warning("O(1) 增量写入 STRM 失败 path=%s err=%s", safe_rel[:180], exc)
                 return
-            manifest_set.add(safe_rel)
-            hashes_map[safe_rel] = desired_hash
-            dirty_manifest = True
+            pending_db_upserts.append((safe_rel, desired_hash, int(account.id)))
             if existed:
                 updated += 1
             else:
@@ -427,15 +448,10 @@ def _apply_incremental_strm_ops_body(
             changed_dirs.add(pdir or ".")
 
         def _delete_one(safe_rel: str) -> None:
-            nonlocal removed, removed_sidecars, dirty_manifest
+            nonlocal removed, removed_sidecars
             # v2.50.0 (M-06) / v2.55.0: 复用 _delete_managed_file_with_stats 联动清理同名外挂字幕/NFO/海报与单版本空作品文件夹
             deleted, rem_sc = strm._delete_managed_file_with_stats(root, safe_rel)
-            if safe_rel in manifest_set:
-                manifest_set.discard(safe_rel)
-                dirty_manifest = True
-            if safe_rel in hashes_map:
-                hashes_map.pop(safe_rel, None)
-                dirty_manifest = True
+            pending_db_deletes.append(safe_rel)
             if deleted:
                 removed += 1
                 removed_sidecars += int(rem_sc or 0)
@@ -445,8 +461,9 @@ def _apply_incremental_strm_ops_body(
 
         def _delete_dir_prefix(dir_prefix: str) -> None:
             pref = f"{dir_prefix.strip('/')}/"
-            matched = [k for k in list(manifest_set) if k.startswith(pref)]
-            for rel_key in matched:
+            db_matched = mstore.pop_manifest_entries_by_prefix(db, root_dir=root, mode=mode, dir_prefix=dir_prefix)
+            legacy_matched = [k for k in legacy_manifest_ro if k.startswith(pref)] if legacy_manifest_ro else []
+            for rel_key in dict.fromkeys([*db_matched, *legacy_matched]):
                 _delete_one(rel_key)
             # 也兼容磁盘上尚未进 manifest 但位于受控子树下的 .strm
             dir_target = (root / Path(*PurePosixPath(dir_prefix).parts)).resolve()
@@ -457,85 +474,19 @@ def _apply_incremental_strm_ops_body(
                         _delete_one(rel_disk)
 
         def _flat_other_replica_exists(rel_strm_path: str) -> bool:
-            """v2.54.0 / v2.56.0 / M-22: flat 融合副本池保护——剥离 output_subdir、限定媒体扩展名、异常 Fail-Closed。"""
+            """v3.2.1: flat 跨网盘融合副本保护（委托 flat_guard.py，不限 drive_type）。"""
             if layout != "flat":
                 return False
-            try:
-                other_accs = list(
-                    db.scalars(
-                        select(DriveAccount).where(
-                            DriveAccount.drive_type == str(account.drive_type),
-                            DriveAccount.enabled.is_(True),
-                            DriveAccount.id != int(account.id),
-                        )
-                    ).all()
-                )
-                if not other_accs:
-                    return False
-                rel_raw = str(rel_strm_path or "").strip().replace("\\", "/").lstrip("/")
-                # M-22 (1): 剥离本账号 strm_output_subdir 前缀还原真实媒体相对路径
-                norm_sub = str(output_subdir or "").strip().replace("\\", "/").strip("/")
-                if norm_sub:
-                    if rel_raw == norm_sub:
-                        rel_unscoped = ""
-                    elif rel_raw.startswith(norm_sub + "/"):
-                        rel_unscoped = rel_raw[len(norm_sub) + 1 :]
-                    else:
-                        rel_unscoped = rel_raw
-                else:
-                    rel_unscoped = rel_raw
-                rel_clean = "/" + rel_unscoped.lstrip("/")
-                stem_clean = rel_clean[:-5] if rel_clean.lower().endswith(".strm") else rel_clean
-                rel_parent = "/" if "/" not in stem_clean.lstrip("/") else stem_clean.rsplit("/", 1)[0]
-                file_stem = stem_clean.rsplit("/", 1)[-1]
+            from app.services.dl302_strm_parts.flat_guard import flat_other_replica_exists
 
-                for other_acc in other_accs:
-                    other_sub = str(strm.extract_dl302_strm_output_subdir(other_acc) or "").strip().replace("\\", "/").strip("/")
-                    if other_sub != norm_sub:
-                        continue
-                    other_sources = strm.list_account_strm_sources(config, other_acc, include_staging=False)
-                    if not other_sources:
-                        continue
-                    for osrc in other_sources:
-                        ob_norm = _normalize_parent_path(osrc.scan_base_path)
-                        if ob_norm == "/":
-                            parent_part = rel_parent
-                        elif rel_parent == "/":
-                            parent_part = ob_norm
-                        else:
-                            parent_part = _normalize_parent_path(f"{ob_norm}/{rel_parent.lstrip('/')}")
-                        if parent_part == "/":
-                            path_cond = (DriveAccountLsdirCache.full_path.like("/%")) & (
-                                ~DriveAccountLsdirCache.full_path.like("/%/%")
-                            )
-                        else:
-                            esc_p = _escape_like(parent_part)
-                            path_cond = (DriveAccountLsdirCache.full_path.like(f"{esc_p}/%", escape="\\")) & (
-                                ~DriveAccountLsdirCache.full_path.like(f"{esc_p}/%/%", escape="\\")
-                            )
-                        rows = db.execute(
-                            select(DriveAccountLsdirCache.full_path).where(
-                                DriveAccountLsdirCache.account_id == int(other_acc.id),
-                                DriveAccountLsdirCache.is_dir.is_(False),
-                                path_cond,
-                            )
-                        ).all()
-                        for (fp_val,) in rows:
-                            fp_norm = _normalize_parent_path(str(fp_val or ""))
-                            if _normalize_parent_path(posixpath.dirname(fp_norm) or "/") != parent_part:
-                                continue
-                            # M-22 (2): 仅匹配合法视频/媒体扩展名，避免同名 .nfo / .jpg 误当视频副本
-                            if not _ext_allowed(fp_norm, osrc.allowed_exts):
-                                continue
-                            fp_name = fp_norm.rsplit("/", 1)[-1]
-                            fp_stem = fp_name.rsplit(".", 1)[0] if "." in fp_name else fp_name
-                            if fp_stem == file_stem:
-                                return True
-            except Exception as rep_exc:
-                # M-22 (3): Fail-Closed —— 数据库查询失败时保守认定副本可能存在，宁跳过不误删
-                logger.warning("flat replica check failed (fail-closed keep) path=%s err=%s", rel_strm_path, rep_exc)
-                return True
-            return False
+            return flat_other_replica_exists(
+                db,
+                account=account,
+                config=config,
+                output_subdir=output_subdir,
+                rel_strm_path=rel_strm_path,
+                ext_allowed_fn=_ext_allowed,
+            )
 
         def _flat_file_owned_by_account(target: Path, expected_url: str, rel_strm_path: str = "") -> tuple[bool, bool]:
             """B-1 / v2.54.0 / M-22: 返回 (can_delete, has_other_replica)，有其他副本时标记 needs_full_rebuild 刷新锚点。"""
@@ -729,12 +680,10 @@ def _apply_incremental_strm_ops_body(
                             if sc_dir:
                                 sidecar_dirty_dirs.add(sc_dir)
 
-        if dirty_manifest:
-            _atomic_write_text(manifest_path, json.dumps(sorted(manifest_set), ensure_ascii=False, indent=2))
-            try:
-                _atomic_write_text(hashes_path, json.dumps(hashes_map, ensure_ascii=False, separators=(",", ":")))
-            except OSError as exc:
-                logger.warning("O(1) 更新 STRM 哈希快照失败 err=%s", exc)
+        if pending_db_deletes:
+            mstore.delete_manifest_entries(db, root_dir=root, mode=mode, rel_paths=pending_db_deletes)
+        if pending_db_upserts:
+            mstore.upsert_manifest_entries_batch(db, root_dir=root, mode=mode, entries=pending_db_upserts)
 
     # v2.55.0: O(Δ) 同步清理已删 .strm 对应的 StrmScrapeItem 索引，保持 NFO 刮削列表零幽灵残条
     if removed_rels:
@@ -786,3 +735,164 @@ def _apply_incremental_strm_ops_body(
         }
     )
     return base_res
+
+
+def preview_strm_hits_for_cloud_targets(
+    db: Session,
+    *,
+    account_id: int,
+    items: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """v3.3.1 (INV-52 / ROI-2): O(1) 预览待删云盘文件/目录将联动清理的本地 `.strm` 集合（零 rglob、含 flat 副本扣减）。"""
+    from sqlalchemy import func, or_
+    from app.models.strm_manifest_entry import StrmManifestEntry
+    from app.services import dl302_strm as strm
+    from app.services.dl302_strm_parts import manifest_store as mstore
+    from app.services.dl302_strm_parts.flat_guard import flat_other_replica_exists
+
+    empty = {"ok": True, "strm_files": [], "strm_file_count": 0, "strm_rel_paths": []}
+    if not items or not account_id:
+        return empty
+    account = db.get(DriveAccount, int(account_id))
+    if account is None:
+        return empty
+    config = strm.load_effective_strm_config(db)
+    if not bool(config.get("strm_enabled", True)):
+        return empty
+    root_dir = str(config.get("strm_root_dir") or "").strip()
+    if not root_dir:
+        return empty
+    sources = strm.list_account_strm_sources(config, account, include_staging=False)
+    if not sources:
+        return empty
+
+    mode = strm._normalize_strm_mode(config.get("strm_mode"))
+    layout = str(config.get("strm_layout") or "account").strip().lower()
+    if layout not in {"account", "flat"}:
+        layout = "account"
+    output_subdir = strm.extract_dl302_strm_output_subdir(account)
+    account_dir = strm._sanitize_path_segment(str(account.name or "").strip() or f"account-{account.id}")
+    root = Path(root_dir).resolve()
+    root_key = mstore.compute_strm_root_key(root)
+    legacy_pending = mstore.is_legacy_manifest_pending_migration(root, mode)
+    legacy_manifest_ro = set(strm._load_manifest(root / f"{strm._MANIFEST_PREFIX}{mode}.json")) if legacy_pending else set()
+
+    def _safe_rel(raw_key: str) -> str | None:
+        parts = [p for p in PurePosixPath(str(raw_key).replace("\\", "/")).parts if p not in ("", "/", ".", "..")]
+        return str(PurePosixPath(*strm._safe_strm_path_parts(parts))) if parts else None
+
+    file_hash_to_rel: dict[str, str] = {}
+    dir_prefixes: list[str] = []
+    seen_dirs: set[str] = set()
+    for it in items:
+        raw_p = str(it.get("path") or it.get("target_path") or it.get("origin_path") or "").strip()
+        if not raw_p or strm._is_internal_legacy_casx_path(raw_p) or strm.is_staging_path(raw_p):
+            continue
+        norm_full = strm._normalize_relative_media_path(raw_p)
+        if bool(it.get("is_dir")):
+            for src in sources:
+                rel_dir = strm._to_relative_media_path(norm_full, src.scan_base_path)
+                if not rel_dir:
+                    continue
+                scoped = strm._join_relative_output(output_subdir, rel_dir) if output_subdir else rel_dir
+                out_key = scoped if layout == "flat" else strm._join_relative_output(account_dir, scoped)
+                sdir = _safe_rel(out_key)
+                if sdir and sdir not in seen_dirs:
+                    seen_dirs.add(sdir)
+                    dir_prefixes.append(sdir)
+            continue
+        for src in sources:
+            if not _ext_allowed(norm_full, src.allowed_exts) or norm_full.lower().endswith(".cas"):
+                continue
+            rel_media = strm._to_relative_media_path(norm_full, src.scan_base_path)
+            out_rel = strm._normalize_strm_output_relative_path(rel_media)
+            if not rel_media or not out_rel:
+                continue
+            strm_rel = strm._media_path_to_strm_relative_path(out_rel)
+            scoped = strm._join_relative_output(output_subdir, strm_rel) if output_subdir else strm_rel
+            out_key = scoped if layout == "flat" else strm._join_relative_output(account_dir, scoped)
+            srel = _safe_rel(out_key)
+            if srel:
+                file_hash_to_rel[mstore.compute_rel_path_hash(srel)] = srel
+                break
+
+    matched_rels: list[str] = []
+    matched_set: set[str] = set()
+    extra_count = 0
+
+    def _keep_rel(rel_p: str) -> bool:
+        if layout == "flat" and flat_other_replica_exists(
+            db, account=account, config=config, output_subdir=output_subdir, rel_strm_path=rel_p, ext_allowed_fn=_ext_allowed
+        ):
+            return False
+        return True
+
+    if file_hash_to_rel:
+        hashes = list(file_hash_to_rel.keys())
+        found_hashes: set[str] = set()
+        for idx in range(0, len(hashes), 500):
+            rows = db.execute(
+                select(StrmManifestEntry.rel_path_hash, StrmManifestEntry.rel_path).where(
+                    StrmManifestEntry.root_key == root_key,
+                    StrmManifestEntry.mode == mode,
+                    StrmManifestEntry.rel_path_hash.in_(hashes[idx : idx + 500]),
+                )
+            ).all()
+            for rhash, rpath in rows:
+                found_hashes.add(str(rhash))
+                rel_s = str(rpath or file_hash_to_rel.get(str(rhash), "")).strip()
+                if rel_s and rel_s not in matched_set and _keep_rel(rel_s):
+                    matched_set.add(rel_s)
+                    matched_rels.append(rel_s)
+        if legacy_manifest_ro:
+            for rhash, srel in file_hash_to_rel.items():
+                if rhash not in found_hashes and srel in legacy_manifest_ro and srel not in matched_set and _keep_rel(srel):
+                    matched_set.add(srel)
+                    matched_rels.append(srel)
+
+    acc_cond = or_(StrmManifestEntry.account_id == int(account.id), StrmManifestEntry.account_id.is_(None))
+    for dpref in dir_prefixes:
+        clean_pref = dpref.strip("/")
+        if not clean_pref:
+            continue
+        like_pat = f"{_escape_like(clean_pref)}/%"
+        base_where = (
+            StrmManifestEntry.root_key == root_key,
+            StrmManifestEntry.mode == mode,
+            acc_cond,
+            StrmManifestEntry.rel_path.like(like_pat, escape="\\"),
+        )
+        cnt = int(db.execute(select(func.count(StrmManifestEntry.id)).where(*base_where)).scalar() or 0)
+        sample_limit = 500 if layout == "flat" else max(0, 50 - len(matched_rels))
+        rows = db.execute(select(StrmManifestEntry.rel_path).where(*base_where).limit(sample_limit)).scalars().all() if sample_limit > 0 else []
+        if layout == "flat":
+            kept = [str(r) for r in rows if str(r) and str(r) not in matched_set and _keep_rel(str(r))]
+            for r in kept:
+                matched_set.add(r)
+                matched_rels.append(r)
+            if cnt > len(rows):
+                extra_count += max(0, cnt - len(rows))
+        else:
+            new_from_rows = 0
+            for r in rows:
+                rs = str(r or "").strip()
+                if rs and rs not in matched_set:
+                    matched_set.add(rs)
+                    matched_rels.append(rs)
+                    new_from_rows += 1
+            extra_count += max(0, cnt - new_from_rows)
+        if legacy_manifest_ro:
+            pref_slash = f"{clean_pref}/"
+            for lr in legacy_manifest_ro:
+                if lr.startswith(pref_slash) and lr not in matched_set and _keep_rel(lr):
+                    matched_set.add(lr)
+                    matched_rels.append(lr)
+
+    total_count = len(matched_rels) + extra_count
+    samples = matched_rels[:50]
+    return {
+        "ok": True,
+        "strm_files": [str(root / Path(*PurePosixPath(r).parts)) for r in samples],
+        "strm_file_count": total_count,
+        "strm_rel_paths": samples,
+    }

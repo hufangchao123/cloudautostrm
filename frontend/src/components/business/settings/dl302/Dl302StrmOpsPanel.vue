@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { SettingCard } from '@/components/ui/setting-card'
@@ -26,7 +26,10 @@ import StrmDirectoryPreviewCard from '../StrmDirectoryPreviewCard.vue'
 import StrmPlatformMigrateCard from './StrmPlatformMigrateCard.vue'
 import StrmControlCard from './StrmControlCard.vue'
 import StrmSidecarMirrorPanel from './StrmSidecarMirrorPanel.vue'
-import { fetchStrmDeleteSyncStatus, type StrmDeleteSyncStatus } from '@/api/dl302'
+import {
+  fetchStrmDirectoryPreview,
+  type StrmPreviewAccountCacheItem,
+} from '@/api/dl302'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useDl302Context } from './useDl302State'
 
@@ -79,21 +82,34 @@ const {
   strmFullSyncEstimate,
   strmPausing,
   globalSyncState,
+  strmControlCardExpanded,
+  strmFocusTarget,
   handleStrmSync,
   handlePauseStrmSync,
   handlePauseAccountScan,
   formatTime,
 } = useDl302Context()
 
-// 统一可折叠「STRM 总控卡」+ 3 格运维工具箱单开互斥（默认始终收起，把首屏让给生成方式与全量同步）
+// 统一可折叠「STRM 总控卡」+ 3 格运维工具箱单开互斥（默认收起，首次未配前缀/目录时由 StrmControlCard 自动展开一次）
 const controlCardRef = ref<HTMLElement | null>(null)
-const controlCardExpanded = ref(false)
-const deleteSyncStatus = ref<StrmDeleteSyncStatus | null>(null)
-const deleteSyncLoading = ref(false)
+const controlCardExpanded = strmControlCardExpanded
+const accountsCacheItems = ref<StrmPreviewAccountCacheItem[]>([])
+let accountsCacheAbort: AbortController | null = null
 const syncParamsOpen = ref(false)
 const sidecarControlsOpen = ref(false)
 const missedDirsExpanded = ref(false)
 const previewRenderKey = ref(0)
+
+watch(
+  () => strmFocusTarget.value?.seq,
+  () => {
+    if (!strmFocusTarget.value) return
+    controlCardExpanded.value = true
+    void nextTick(() => {
+      controlCardRef.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    })
+  },
+)
 
 function handleControlCardExpandedChange(nextVal: boolean) {
   controlCardExpanded.value = nextVal
@@ -108,29 +124,80 @@ function openControlCard({ scroll = true } = {}) {
   }
 }
 
-async function loadDeleteSyncStatus() {
-  if (deleteSyncLoading.value) return
-  deleteSyncLoading.value = true
+async function loadAccountsCacheSummary() {
+  if (accountsCacheAbort) {
+    accountsCacheAbort.abort()
+    accountsCacheAbort = null
+  }
+  const ctrl = new AbortController()
+  accountsCacheAbort = ctrl
   try {
-    deleteSyncStatus.value = await fetchStrmDeleteSyncStatus()
+    const res = await fetchStrmDirectoryPreview({ accounts_only: true, limit: 10 }, ctrl.signal)
+    if (ctrl.signal.aborted) return
+    accountsCacheItems.value = Array.isArray(res.accounts_cache) ? res.accounts_cache : []
   } catch {
-    // 后台状态条降级忽略，不打断主页面
+    // 非阻断辅助状态，忽略取消或瞬时网络失败
   } finally {
-    deleteSyncLoading.value = false
+    if (accountsCacheAbort === ctrl) accountsCacheAbort = null
   }
 }
 
+const emptyCacheSyncAccounts = computed(() => {
+  const fromPreview = accountsCacheItems.value
+    .filter(
+      (acc) =>
+        acc.supports_302 !== false &&
+        Array.isArray(acc.scan_base_paths) &&
+        acc.scan_base_paths.length > 0 &&
+        (acc.status === 'empty_cache' ||
+          (acc.status !== 'refreshing' &&
+            acc.status !== 'no_scan_path' &&
+            acc.status !== 'unsupported_cookie' &&
+            acc.status !== 'refresh_failed' &&
+            acc.cache_total_entries === 0)),
+    )
+    .map((acc) => ({
+      account_id: acc.account_id,
+      account_name: acc.account_name,
+      drive_type: acc.drive_type,
+    }))
+  if (accountsCacheItems.value.length > 0) return fromPreview
+  return syncEmptyCacheAccounts.value
+    .filter((acc) => Number(acc.account_id || 0) > 0 && Boolean(acc.name))
+    .map((acc) => ({
+      account_id: Number(acc.account_id),
+      account_name: String(acc.name),
+      drive_type: String(acc.drive_type || ''),
+    }))
+})
+
 onMounted(() => {
   if (activeTab.value === 'strm') {
-    void loadDeleteSyncStatus()
+    void loadAccountsCacheSummary()
+  }
+})
+
+onBeforeUnmount(() => {
+  if (accountsCacheAbort) {
+    accountsCacheAbort.abort()
+    accountsCacheAbort = null
   }
 })
 
 watch(
   () => activeTab.value,
   (tab) => {
-    if (tab === 'strm' && !deleteSyncStatus.value) {
-      void loadDeleteSyncStatus()
+    if (tab === 'strm' && accountsCacheItems.value.length === 0) {
+      void loadAccountsCacheSummary()
+    }
+  },
+)
+
+watch(
+  () => [strmSyncJob.value?.job_id, strmSyncJob.value?.finished] as const,
+  ([, finished], [, prevFinished]) => {
+    if (finished && !prevFinished && activeTab.value === 'strm') {
+      void loadAccountsCacheSummary()
     }
   },
 )
@@ -346,10 +413,7 @@ const activeToolMeta = computed(() => {
     <div ref="controlCardRef">
       <StrmControlCard
         :expanded="controlCardExpanded"
-        :delete-sync-status="deleteSyncStatus"
         @update:expanded="handleControlCardExpandedChange"
-        @delete-sync-updated="(st) => { deleteSyncStatus = st }"
-        @refresh-delete-sync="loadDeleteSyncStatus"
       />
     </div>
 
@@ -640,8 +704,8 @@ const activeToolMeta = computed(() => {
 
           <!-- 可折叠的高级同步参数（账号 / 间隔 / 并发 / 静态归档 / 全量清孤儿统一收口，默认隐藏） -->
           <div v-if="syncParamsOpen" class="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.2)] p-3 space-y-3">
-            <div class="grid gap-2.5 sm:grid-cols-3">
-              <label class="space-y-1">
+            <div class="grid gap-2.5" :class="strmSyncAccounts.length < 2 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'">
+              <label v-if="strmSyncAccounts.length < 2" class="space-y-1">
                 <span class="block text-[11px] font-medium text-[hsl(var(--foreground))]">同步账号范围</span>
                 <select
                   v-model="strmSyncAccountId"
@@ -834,30 +898,60 @@ const activeToolMeta = computed(() => {
         </div>
 
         <template #footer>
-          <div class="flex w-full flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-2">
-              <Button size="sm" :disabled="!canWrite || strmSyncing" @click="handleStrmSync('full')">
-                <RefreshCw class="mr-1 h-4 w-4" :class="strmSyncing ? 'animate-spin' : ''" />
-                全量同步
-              </Button>
-              <Button size="sm" variant="outline" :disabled="!canWrite || strmSyncing" @click="handleStrmSync('incremental')">
-                <Zap class="mr-1 h-4 w-4" />
-                增量同步
-              </Button>
-            </div>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted)/0.55)] hover:text-[hsl(var(--foreground))] cursor-pointer"
-              @click="syncParamsOpen = !syncParamsOpen"
+          <div class="w-full space-y-2.5">
+            <div
+              v-if="strmSyncAccounts.length >= 2"
+              class="flex w-full flex-wrap items-center gap-2 rounded-xl border border-[hsl(var(--border)/0.8)] bg-[hsl(var(--muted)/0.25)] px-3 py-2 text-xs"
             >
-              <SlidersHorizontal class="h-3.5 w-3.5" />
-              <span>同步参数</span>
-              <span class="rounded-full bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px]">
-                {{ strmSyncAccountId ? '单账号' : '全盘' }} · {{ strmScanConcurrency }} 线程
-              </span>
-              <ChevronDown v-if="syncParamsOpen" class="h-3.5 w-3.5" />
-              <ChevronRight v-else class="h-3.5 w-3.5" />
-            </button>
+              <span class="shrink-0 font-medium text-[hsl(var(--foreground))]">同步账号范围</span>
+              <select
+                v-model="strmSyncAccountId"
+                :disabled="!canWrite || strmSyncing"
+                class="h-8 min-w-[220px] flex-1 rounded-md border border-[hsl(var(--input))] bg-[hsl(var(--background))] px-2.5 text-xs text-[hsl(var(--foreground))] sm:max-w-sm"
+              >
+                <option value="">全部已配目录账号（未填目录的播放号自动跳过）</option>
+                <option v-for="acc in strmSyncAccounts" :key="acc.id" :value="String(acc.id)">
+                  {{ acc.name }} ({{ acc.drive_type }})
+                </option>
+              </select>
+            </div>
+            <div class="flex w-full flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <Button size="sm" :disabled="!canWrite || strmSyncing" @click="handleStrmSync('full')">
+                  <RefreshCw class="mr-1 h-4 w-4" :class="strmSyncing ? 'animate-spin' : ''" />
+                  全量同步
+                </Button>
+                <Button size="sm" variant="outline" :disabled="!canWrite || strmSyncing" @click="handleStrmSync('incremental')">
+                  <Zap class="mr-1 h-4 w-4" />
+                  增量同步
+                </Button>
+                <Button
+                  v-for="acc in emptyCacheSyncAccounts"
+                  :key="`empty-${acc.account_id}`"
+                  size="sm"
+                  variant="outline"
+                  class="border-sky-500/45 bg-sky-500/10 text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                  :disabled="!canWrite || strmSyncing"
+                  @click="handleStrmSync('full', acc.account_id)"
+                >
+                  <Zap class="mr-1 h-3.5 w-3.5" />
+                  仅同步新账号（{{ acc.account_name }}）
+                </Button>
+              </div>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-[hsl(var(--muted-foreground))] transition hover:bg-[hsl(var(--muted)/0.55)] hover:text-[hsl(var(--foreground))] cursor-pointer"
+                @click="syncParamsOpen = !syncParamsOpen"
+              >
+                <SlidersHorizontal class="h-3.5 w-3.5" />
+                <span>同步参数</span>
+                <span class="rounded-full bg-[hsl(var(--muted))] px-1.5 py-0.5 text-[10px]">
+                  {{ strmSyncAccountId ? '单账号' : '全盘' }} · {{ strmScanConcurrency }} 线程
+                </span>
+                <ChevronDown v-if="syncParamsOpen" class="h-3.5 w-3.5" />
+                <ChevronRight v-else class="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </template>
       </SettingCard>

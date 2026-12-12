@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '@/components/ui/BaseModal.vue'
 import { ref, watch, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
@@ -94,7 +95,7 @@ const cleaningAllNative = ref(false)
 
 const selectedList = computed(() => files.value.filter((f) => selectedFids.value.has(f.fid)))
 
-// R2-151: 当前即将执行的删除是否为不可恢复的永久删除
+// R2-151: 当前即将执行的删除是否为不可恢复的彻底删除
 const effectivePermanent = computed(() => {
   const sem = trashPreview.value?.delete_semantics || deleteSemantics.value
   const willSoft = trashPreview.value ? Boolean(trashPreview.value.will_soft_delete) && !forcePermanent.value : softDeleteEnabled.value && !forcePermanent.value
@@ -117,7 +118,7 @@ const effectiveSoftDelete = computed(() => {
 const primaryDeleteLabel = computed(() => {
   if (softDeleteEnabled.value) return '软删至隔离区'
   if (deleteSemantics.value === 'recycle') return '移入回收站'
-  return '永久删除'
+  return '彻底删除'
 })
 
 const trashTabDisabled = computed(() => !supportsRecycle.value && !softDeleteEnabled.value && !trashSupported.value)
@@ -242,7 +243,7 @@ async function executeConfirmedTrash() {
     const top = pathStack.value[pathStack.value.length - 1]
     await loadFiles(top.path, top.fid)
   } catch (e: any) {
-    toast.error(e?.message || (effectivePermanent.value ? '永久删除失败' : '删除失败'))
+    toast.error(e?.message || (effectivePermanent.value ? '彻底删除失败' : '删除失败'))
   } finally {
     executingTrash.value = false
   }
@@ -295,7 +296,7 @@ async function handleCleanNativeItem(item: DriveTrashEntry) {
   if (!props.accountId || !item.record_id) return
   const ok = await confirmDialog({
     title: `确认彻底删除「${item.name}」？`,
-    description: '将从网盘官方原生回收站永久清除该条目，操作不可恢复（不影响 /_回收 软删隔离区）。',
+    description: '将从网盘官方原生回收站彻底清除该条目，操作不可恢复（不影响 /_回收 软删隔离区）。',
     confirmText: '彻底删除',
     variant: 'destructive',
   })
@@ -319,7 +320,7 @@ async function handleCleanAllNative() {
   if (!props.accountId || cleaningAllNative.value) return
   const ok = await confirmDialog({
     title: `确认清空「${props.accountName}」官方回收站？`,
-    description: '清空后该账号网盘官方回收站内的全部条目将永久删除且不可恢复；如需找回请先前往网盘客户端还原。',
+    description: '清空后该账号网盘官方回收站内的全部条目将被彻底删除且不可恢复；如需找回请先前往网盘客户端还原。',
     confirmText: '确认清空',
     variant: 'destructive',
   })
@@ -364,16 +365,20 @@ watch(activeTab, (tab) => {
 })
 
 watch(forcePermanent, () => {
-  // 切换为永久删除时强制重置勾选，要求用户再次显式确认（R2-151）
+  // 切换为彻底删除时强制重置勾选，要求用户再次显式确认（R2-151）
   confirmChecked.value = false
 })
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="open" class="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-6">
-      <div class="absolute inset-0 bg-black/60" @click="emit('close')" />
-      <div class="modal-surface relative z-10 flex h-[82dvh] w-full max-w-3xl flex-col overflow-hidden">
+  <BaseModal
+      :open="Boolean(open)"
+      hide-header
+      width="max-w-3xl"
+      z-class="z-[100]"
+      content-class="h-[82dvh]"
+      @close="emit('close')"
+    >
         <!-- Header -->
         <div class="modal-bar flex items-center justify-between border-b border-[hsl(var(--border))] px-5 py-3.5">
           <div class="flex items-center gap-2 min-w-0">
@@ -387,7 +392,7 @@ watch(forcePermanent, () => {
               variant="outline"
               class="border-rose-500/40 bg-rose-500/10 text-[10px] text-rose-600 dark:text-rose-300"
             >
-              {{ softDeleteEnabled ? '软删保护' : '永久删除' }}
+              {{ softDeleteEnabled ? '软删保护' : '彻底删除' }}
             </Badge>
           </div>
           <button type="button" class="icon-action h-8 w-8" aria-label="关闭窗口" @click="emit('close')">
@@ -492,7 +497,7 @@ watch(forcePermanent, () => {
               <div class="min-w-0 flex-1 space-y-1">
                 <div class="font-semibold">
                   <template v-if="effectivePermanent">
-                    警告：此操作将永久删除以下 {{ trashPreview.targets.length }} 个项目（不可恢复）
+                    警告：此操作将彻底删除以下 {{ trashPreview.targets.length }} 个项目（不可恢复）
                   </template>
                   <template v-else>
                     {{ trashPreview.message }}
@@ -509,11 +514,11 @@ watch(forcePermanent, () => {
               </div>
             </div>
 
-            <!-- 软删除账号支持切换为强制永久删除（默认关闭） -->
+            <!-- 软删除账号支持切换为强制彻底删除（默认关闭） -->
             <div v-if="trashPreview.soft_delete_available" class="flex items-center gap-2 text-[11px] text-[hsl(var(--muted-foreground))]">
               <label class="inline-flex items-center gap-1.5 cursor-pointer">
                 <input v-model="forcePermanent" type="checkbox" class="h-3.5 w-3.5 rounded accent-rose-600" />
-                <span>跳过软删隔离区，直接永久删除（不可恢复）</span>
+                <span>跳过软删隔离区，直接彻底删除（不可恢复）</span>
               </label>
             </div>
 
@@ -526,7 +531,7 @@ watch(forcePermanent, () => {
                   :class="effectivePermanent ? 'accent-rose-600' : 'accent-amber-600'"
                 />
                 <span v-if="effectivePermanent" class="font-medium text-rose-700 dark:text-rose-300">
-                  我已核对列表，确认<strong>永久删除</strong>（不可恢复，操作将写入运行日志）
+                  我已核对列表，确认<strong>彻底删除</strong>（不可恢复，操作将写入运行日志）
                 </span>
                 <span v-else-if="effectiveSoftDelete">
                   我已核对列表，确认软删移入隔离区 /_回收（保留 {{ trashPreview.keep_days || 30 }} 天，操作将写入运行日志）
@@ -545,7 +550,7 @@ watch(forcePermanent, () => {
                   @click="executeConfirmedTrash"
                 >
                   <Loader2 v-if="executingTrash" class="mr-1 h-3 w-3 animate-spin" />
-                  {{ effectivePermanent ? '永久删除' : effectiveSoftDelete ? '确认软删除' : '确认移入回收站' }}
+                  {{ effectivePermanent ? '彻底删除' : effectiveSoftDelete ? '确认软删除' : '确认移入回收站' }}
                 </Button>
               </div>
             </div>
@@ -672,7 +677,7 @@ watch(forcePermanent, () => {
               v-else-if="trashSource === 'native' && !trashRestorable"
               class="mb-3 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300"
             >
-              {{ trashMessage || '当前为网盘官方原生回收站：清空后永久不可恢复；面板仅支持查看与彻底清空，如需还原请前往官方客户端。' }}
+              {{ trashMessage || '当前为网盘官方原生回收站：清空后彻底不可恢复；面板仅支持查看与彻底清空，如需还原请前往官方客户端。' }}
             </div>
             <div v-if="trashLoading" class="flex items-center justify-center py-12">
               <Loader2 class="h-5 w-5 animate-spin text-[hsl(var(--muted-foreground))]" />
@@ -733,7 +738,5 @@ watch(forcePermanent, () => {
             </div>
           </div>
         </template>
-      </div>
-    </div>
-  </Teleport>
+      </BaseModal>
 </template>

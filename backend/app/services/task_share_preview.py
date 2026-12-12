@@ -19,22 +19,19 @@ from app.extensions.runtime.guessit_fallback import guessit_media_target
 from app.extensions.runtime.magic_rename import MagicRename
 from app.schemas.task_browse import SharePreviewIn, SharePreviewItemOut, SharePreviewOut
 from app.services.magic_regex import get_enabled_magic_regex_map
+from app.services.media_parser import (
+    ARCHIVE_EXTS as _ARCHIVE_EXTS,
+    DirEpisodeSummary,
+    VIDEO_EXTS_WITH_CAS as _VIDEO_EXTS,
+    extract_existing_dest_episodes,
+    summarize_directory_episodes,
+)
 from app.services.monitor_organize.identify_normalizers import should_unwrap_single_wrapper_dir
 from app.services.task_drama_ops import get_active_account, pick_default_account_name
 from app.services.tmdb_cache import get_tmdb_detail_cached
 from app.services.tmdb_settings import get_or_create_tmdb_setting, get_tmdb_runtime_config
 
 logger = logging.getLogger(__name__)
-
-_VIDEO_EXTS = frozenset(
-    {
-        ".3g2", ".3gp", ".asf", ".mp4", ".mkv", ".avi", ".divx", ".f4v", ".flv",
-        ".m4v", ".m2t", ".m2ts", ".mk3d", ".mov", ".mp2ts", ".mpeg", ".mpg", ".mts",
-        ".ogm", ".ogv", ".qt", ".rm", ".rmvb", ".tp", ".trp", ".ts", ".vob",
-        ".webm", ".wmv", ".xvid", ".iso", ".cas",
-    }
-)
-_ARCHIVE_EXTS = frozenset({".zip", ".rar", ".7z"})
 
 
 def _is_archive_name(name: str) -> bool:
@@ -349,6 +346,9 @@ def _evaluate_preview_item(
     tmdb_meta: _TmdbPreviewMeta,
     allow_archives: bool = False,
     dir_auto_mode: str = "none",
+    effective_dir_path: str = "",
+    dir_summary: DirEpisodeSummary | None = None,
+    existing_dest_episodes: frozenset[tuple[int, int]] | None = None,
 ) -> dict | None:
     fid = pick_fid(raw)
     file_name = pick_name(raw)
@@ -479,6 +479,9 @@ def _evaluate_preview_item(
                     variety_extra_keywords=tmdb_meta.variety_extra_keywords,
                     global_identify_rules=list(tmdb_meta.global_identify_rules) if tmdb_meta.global_identify_rules else None,
                     trace_tag="preview",
+                    parent_dir=effective_dir_path,
+                    dir_summary=dir_summary,
+                    existing_dest_episodes=existing_dest_episodes,
                 )
                 or file_name
             )
@@ -526,6 +529,20 @@ def _dedupe_preview_rename_conflicts(preview_list: list[dict], *, ignore_ext: bo
         if f.get("file_name_re"):
             f["file_name_saved"] = "重命名冲突（保留最大）"
             f["file_name_re"] = None
+
+
+def _compose_preview_dir_path(data: dict[str, Any], payload: SharePreviewIn) -> str:
+    """叠加分享标题与前端透传的 dir_path，生成完整路径上下文供 media_parser 5 级定季消费。"""
+    share_title = str(
+        (data.get("title") if isinstance(data, dict) else None)
+        or (data.get("share_title") if isinstance(data, dict) else None)
+        or ""
+    ).replace("\\", "/").strip("/")
+    rel_dir = str(getattr(payload, "dir_path", None) or "").replace("\\", "/").strip("/")
+    if share_title and rel_dir:
+        first_seg = rel_dir.split("/", 1)[0].strip()
+        return rel_dir if first_seg.lower() == share_title.lower() else f"{share_title}/{rel_dir}"
+    return rel_dir or share_title or str(payload.taskname or "").strip()
 
 
 def preview_share_link(payload: SharePreviewIn, db: Session) -> SharePreviewOut:
@@ -606,6 +623,19 @@ def preview_share_link(payload: SharePreviewIn, db: Session) -> SharePreviewOut:
     )
     dir_auto_mode = "unwrap" if auto_unwrap_single else ("recurse" if auto_recurse_dirs else "none")
 
+    # 红队 P1-4 硬防线：在对 raw_items[:payload.max_items] 切片之前，先对当前目录全量视频条目
+    # 轻量扫描算出完整 dir_ep_set / dir_max_ep，彻底消除 >200 文件预览与转存翻季！
+    effective_dir_path = _compose_preview_dir_path(data if isinstance(data, dict) else {}, payload)
+    all_dir_video_names = [
+        pick_name(r) for r in root_files_raw if _is_video_name(pick_name(r))
+    ]
+    dir_summary = (
+        summarize_directory_episodes(all_dir_video_names, parent_dir=effective_dir_path)
+        if all_dir_video_names
+        else None
+    )
+    existing_dest_episodes = extract_existing_dest_episodes(dir_filename_list)
+
     start_ts, fid_keep = _compute_startfid_bounds(raw_items, startfid)
     preview_list: list[dict] = []
     for raw in raw_items[: payload.max_items]:
@@ -626,6 +656,9 @@ def preview_share_link(payload: SharePreviewIn, db: Session) -> SharePreviewOut:
             tmdb_meta=tmdb_meta,
             allow_archives=allow_archives,
             dir_auto_mode=dir_auto_mode,
+            effective_dir_path=effective_dir_path,
+            dir_summary=dir_summary,
+            existing_dest_episodes=existing_dest_episodes,
         )
         if evaluated is not None:
             preview_list.append(evaluated)
