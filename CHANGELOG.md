@@ -4,6 +4,31 @@
 
 ---
 
+## [v3.5.6] - 2026-12-23（结构与耦合减负及稳定性专项 · 循环依赖清零 · 凭据与缓存单一权威 · Go 三入口统一安全门禁 · 慢流跨进程 CAS 与安全降级 · 规划与执行解耦）
+
+> **数据库迁移**：新增单一 Expand-only Alembic Head **`20261226_v356_account_cooldown_leases`**（新增 `routing_drive_fences`、`routing_account_cooldowns`、`routing_slow_verdict_receipts` 三表；降级前先合并回写未过期更严冷却约束至 `dl2_slow_stream_state_v1` 并回读复核，合并失败直接中止降级，`routing_account_cooldowns` 置于最后删除以兼容 MySQL 隐式 DDL 提交与半删中断恢复；`APP_VERSION = v3.5.6`，OpenAPI `v3.5.6` / `630` 路径 + `openapi.gen.ts` 零漂移；PWA `sw.js` `cloudautostrm-shell-v3.5.6-r1`）。  
+> **版本定位**：零新增业务功能的纯**结构与耦合减负及稳定性专项**（Python 6 组与前端 1 组循环依赖全部清零；非权威凭据写入口 `20 → 0`；适配器缓存业务直调 `20 → 0`；Python 超大函数 `116 → 71`、Go 超大函数 `11 → 6`、Go 超大文件 `6 → 2`、前端 `useDl302State.ts` `2753 → 372` 行；含新增对抗/属性/释放门禁测试）。
+
+- **Wave C3** `drama_share_autoupdate.py` 拆薄（`_search_candidates` 160L / `resolve_drama_shareurl_update` 61L），主链切换/跨盘备源/单集入队/磁力兜底 4 类写计划统一收口过自动换链绑定锁与目标护栏；实行「事务外远端转存 HTTP → 重读刷新任务核验 → 短事务提交」，隔离调用方事务与并发手动换链锁，父任务冲突同步取消在途磁力子任务，并补齐丢回执/并发改绑定/进程中断对账及关闭全量重建下的旧版平铺任务兼容验证。
+
+- **Wave C2** `monitor_organize/runner.py` 拆薄（`apply_item_override` 151L / `run_task` 149L），全仓彻底清零 `db.info["wash_receipt"]` 隐式侧信道并在后台线程显式重建 `writer_scope()` + `admit_organize`；分离纯规划快照与执行前二次核验，区分变更前与跨路径对象同一性校验，并发覆写行锁保护 `apply_intent` 回执与崩溃对账恢复。
+
+- **Wave C1** `dl302_strm.py` 核心引擎拆薄（`2669 → 998` 行，`rebuild_dl302_strm` 127L / `reconcile_orphan_strm_files` 84L / `run_strm_sync` 174L），流式 5,000 条写入与全遍历后孤儿对账严格分离，加固 `AND` 孤儿删除硬红线与外部文件防误纳管护栏；消除 `platform_migrate_parts` 最后 1 组顶层循环依赖（全后端 588 服务模块顶层环 `6 → 0`）。
+
+- **Wave C4** 前端 `useDl302State.ts` 按后端真相源拆薄为 4 个独立领域模块（`2753 → 372` 行，冻结 165 项 Context 契约）；新增显式认证桥接与会话代次隔离，清零前端运行时循环依赖（`1 → 0`）；统一全链路 `reqSeq` / `AbortController` / 7 种终态停轮询与未加载配置防覆盖护栏。
+
+- **Wave B3** 统一 Go 三入口（`/dl2/`、`:8097`、`/dav/`）两阶段 `FinalOutputGate` 授权与代理准入，覆盖 `HEAD`、全部替换源并封堵空 `BootID` 跳过分支，热缓存出链零 DNS 检查，Go 超大函数从 `11` 个降至 `6` 个、超大文件从 `6` 个降至 `2` 个。
+
+- **Wave B2 & 缓存防污染收口** 开源壳 `CacheInvalidationBus` 收口适配器缓存直调（`20 → 0`，`NO_SHELL_IMPORT_CORE=0`），解除 5 组后端循环依赖并将 `uds_control_service.py` 拆薄至 `945L`；普通路径改名/移动仅驱逐 `LinkCache`（`clear_derived=false`），文件内容替换与账号凭据/权限/归属/代理变更强制清空 `HeadCache`、`BlockCache`、`pbCache` 与代理连接池（`clear_derived=true`）；补齐乱序延迟旧快照拒绝（`409`）及四类缓存（含 `BlockCache` 异步落盘队列）失效后在途旧请求反写拦截实测。
+
+- **Wave B1 账号凭据单一权威** 全部 9 文件 20 处非权威 `DriveAccount.config_json` 写入口清零收口至 `CredentialAuthority` 与 `TokenRotationCommitter`（AST 门禁 `NO_DIRECT_ACCOUNT_CONFIG_WRITE=0`），删除阿里/迅雷本地文件写盘死旁路，保留单调防重放墓碑确保旧凭据无法在重启或回退后复活。
+
+- **Wave A 慢流跨进程原子 CAS 与长流字节一致性** 慢流冷却迁入独立原子表并通过 `routing_drive_fences` 保护最后健康号（双库 16 线程并发压测仅冷却 1 号、旧裁决重放幂等、事务断连回滚零残留）；滚动窗口中段切源强制核验 64 位 SHA-256、总大小与非压缩 `206 Content-Range`，失败即清洁断连防字节拼接污染；新增 `cloud_vps` 边缘屏蔽枚举 `blocked_by_origin_mode` 与 `/api/dl2/edge/dashboard` 显式模型；发布流水线对 `*-rc.*` 候选镜像锚定包内 `BUILD_TAG` 以支持验收后零重建直接晋升相同摘要。
+
+---
+
+---
+
 ## [v3.5.5] - 2026-12-22（慢速自动故障转移 Phase 1 · 123 冷却子号直切健康号 · VidHub 假红 502 双端修复 · 检查更新切源 · 压测基准与体验打磨）
 
 > **数据库迁移**：**0 DDL**，延续单一 Alembic Head **`20261225_edge_node_independent_proxy_quota`**（`APP_VERSION = v3.5.5`，PWA `sw.js` `cloudautostrm-shell-v3.5.5-r1`）。
