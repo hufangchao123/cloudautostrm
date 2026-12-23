@@ -60,11 +60,11 @@
 ---
 
 > [!IMPORTANT]
-> ## Open-Core 架构与镜像说明（新用户必读）
+> ## 镜像形态与归档说明（新用户必读）
 >
-> **cloudautostrm** 采用 **「AGPL-3.0 开源控制面 + 原生编译核心引擎」** 双进程隔离架构：
-> - **✅ 普通用户部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置完整 Cython 原生 `.so` 高性能播放/反代/CAS 核心引擎，**全功能开箱即用、零联网本地运行**。
-> - **🧩 本公开仓库定位**：完整开源外层控制面（`backend/`）、Web 控制台（`frontend/`）与编排脚本（遵循 **AGPL-3.0**）。仓库内 `Dockerfile` 用于构建**纯开源控制面外壳**（不内置播放核心，无核心时 `/dl2/*` 与 `/dav/*` 安全返回 `503 CORE_ENGINE_UNAVAILABLE`，可通过 [docs/CORE_PROTOCOL.md](docs/CORE_PROTOCOL.md) 对接外部核心边车）；**直接用本仓库源码 `docker build` 不带播放核心，日常部署请直接拉取上方官方镜像**。
+> **cloudautostrm v3.x** 采用 **「Go 单二进制原生数据面 + Python 控制面」** 双向 UDS 隔离架构：
+> - **✅ 日常部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置完整 Go 原生数据面、嵌入式 Go STRM 引擎、多盘分流/防风控、CAS 2.0、音乐流 STRM 与 PT 联动插件，**全功能开箱即用、零联网本地运行**。
+> - **📦 本公开仓库定位**：源码归档停留在 **`v2.62.0`（v2 最终开源版，遵循 AGPL-3.0）**，同时保留现网所需的签名规则文件（`rules/*.signed.json`）并持续同步 `v3.x` 纯文字版本更新日志（`CHANGELOG.md` / `README.md`）。**切勿使用本仓库归档源码直接 `docker build` 部署最新版，请直接拉取上方官方镜像**。
 
 > [!CAUTION]
 > 请合理设置定时任务与网盘扫描频率，避免高频请求触发网盘官方风控；所有网盘凭据均在本地容器内采用 Fernet 加密存储，切勿在公开网络裸露未鉴权端口；升级容器前务必保留 `./data`（含 `app.db` 与加密主密钥 `secrets.json`）。
@@ -100,14 +100,13 @@
 
 ```mermaid
 flowchart LR
-    Client["Emby / Jellyfin / Infuse / 浏览器"] --> Nginx["Nginx 入口 :5115"]
-    Nginx -- "/api/* & WebUI" --> Control["Control 进程 :8000<br/>调度 / 扫盘 / 整理 / STRM / CAS / AI"]
-    Nginx -- "/dl2/* · /dl/* · /dav/* · /api/dl2/*" --> Playback["Playback 进程 :8001<br/>真 302 / 窗口流式反代 / 负缓存 / CAS 切源"]
-    Client -. "可选 :8097 透明反代 (默认 auto)" .-> RevProxy["Reverse Proxy :8097<br/>PlaybackInfo 0-RTT + 302 劫持 + WS"]
-    Edge["可选外部边缘网关 (Edge v1.1)"] -. "HMAC-SHA256 /api/dl2/edge/*" .-> Playback
+    Client["Emby / Jellyfin / Infuse / 音乐播放器"] --> Dataplane["Go 原生数据面 :5115<br/>入口网关 · /dl2/ 真 302 & 64 路流代 · /dav/ · 嵌入式 Go STRM 引擎"]
+    Dataplane <-- "双向 UDS (/run/cloudautostrm)" --> Control["Python 控制面 (FastAPI + 编译核心)<br/>多盘分流 / 无主链追剧 / PT 联动保种 / 音乐流 STRM / 整理 / CAS 2.0 / AI"]
+    Client -. "可选 :8097 透明反代 (默认 auto)" .-> RevProxy["Go 透明反代 :8097<br/>PlaybackInfo 0-RTT + 302 劫持 + WS"]
+    RevProxy <-- "UDS" --> Control
+    Edge["可选外部边缘网关 (StrmEdge v1.3)"] -. "HMAC-SHA256 /api/dl2/edge/*" .-> Dataplane
     Control --> DB[("SQLite / MySQL 8.0")]
-    Playback --> DB
-    Control --> STRM[("/strm 本地 STRM + NFO/字幕")]
+    Control --> STRM[("/strm 影视与独立音乐 STRM + NFO/字幕/歌词")]
 ```
 
 ---
@@ -268,6 +267,32 @@ services:
       - ./strm:/strm
 ```
 > 已有 SQLite 历史数据？启动 MySQL 版容器后可一键无损迁移：`docker exec -it cloudautostrm /app/migrate-to-mysql.sh --dry-run` → `docker exec -it cloudautostrm /app/migrate-to-mysql.sh -y`。
+
+### 可选组件：外部边缘云网关 `StrmEdge v1.3`（跨机 / 云端中转卸载）
+
+需将夸克 / UC / 115 / 光鸭等播放流量卸载到外部大宽带服务器（VPS）时，可按需部署双架构边缘网关镜像 `ghcr.io/hufangchao123/strmedge:latest`（内置 8 MiB 自动滚动窗口，支持每个节点独立带宽与并发配额，小宽带主站可纯边缘托管）。容器内以非 root 用户 **`UID/GID 10001`** 运行，首次启动前请先执行 `mkdir -p ./data && chown -R 10001:10001 ./data`：
+
+```yaml
+services:
+  strmedge:
+    image: ghcr.io/hufangchao123/strmedge:latest
+    container_name: strmedge
+    restart: unless-stopped
+    ports:
+      - "8097:8097"   # Emby / Jellyfin 透明 302 播放与中转代理端口（给播放器/Emby 客户端连接）
+      - "8098:8098"   # StrmEdge 管理后台网页 + 缓存失效回调（Webhook）端口（建议仅对受信任网络放行）
+    environment:
+      TZ: Asia/Shanghai
+      STRMEDGE_PROXY_ADDR: ":8097"
+      STRMEDGE_ADMIN_ADDR: ":8098"
+      STRMEDGE_ADMIN_TOKEN: "请替换为强口令_用于登录8098管理后台"
+      # 可选：粘贴主站「外部边缘云网关」生成的一次性配对码，首启自动完成配对
+      # STRMEDGE_PAIR_TOKEN: ""
+    volumes:
+      - ./data:/data
+```
+
+> **快速配对 3 步**：① 在主站管理台 **「网盘 → 分流与风控 / 外部边缘云网关 → 新增配对节点」** 生成一次性配对码；② 打开 `http://<边缘服务器IP>:8098` 用上方口令登录并粘贴配对码完成接入；③ 播放器 / Emby 客户端连接 `http://<边缘服务器IP>:8097` 即可走边缘高速拉流。
 
 ### 核心环境变量速查
 
