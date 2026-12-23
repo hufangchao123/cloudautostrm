@@ -1,3 +1,12 @@
+<!-- ARCHIVE_NOTICE_V2_FINAL -->
+> **版本发布说明**：本公开仓库源码归档停留在 **`v2.62.0`（v2 最终开源版）**。自 **`v3.x`** 起项目不再公开源码，官方持续通过 GHCR 提供编译版多架构 Docker 镜像（`linux/amd64` + `linux/arm64`），所有用户可继续直接拉取使用最新版本：
+>
+> ```bash
+> docker pull ghcr.io/hufangchao123/cloudautostrm:latest
+> ```
+>
+> 官网与部署文档：<https://www.hfchfc.top/> · 交流群：<https://t.me/cloudautostrm>
+
 <div align="center">
 
 <img src="docs/images/logo.png" alt="cloudautostrm logo" width="92" />
