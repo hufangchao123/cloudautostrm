@@ -1,11 +1,15 @@
 <!-- ARCHIVE_NOTICE_V2_FINAL -->
-> **版本发布说明**：本公开仓库源码归档停留在 **`v2.62.0`（v2 最终开源版）**。自 **`v3.x`** 起项目不再公开源码，官方持续通过 GHCR 提供编译版多架构 Docker 镜像（`linux/amd64` + `linux/arm64`），所有用户可继续直接拉取使用最新版本：
+> [!NOTE]
+> **版本发布与镜像拉取说明**：本公开仓库源码归档停留在 **`v2.62.0`（v2 最终开源版）**，自 **`v3.x`** 起不再公开源码。官方持续通过 GHCR 发布编译版多架构完整镜像（`linux/amd64` + `linux/arm64`，当前最新正式版 **`v3.5.5`**），所有用户可直接拉取使用最新完整功能；后续每次正式发版均会在此仓库同步纯文字更新说明：
 >
 > ```bash
 > docker pull ghcr.io/hufangchao123/cloudautostrm:latest
+> # 国内加速镜像源（任选其一）：
+> # docker pull ghcr.nju.edu.cn/hufangchao123/cloudautostrm:latest
+> # docker pull ghcr.m.daocloud.io/hufangchao123/cloudautostrm:latest
 > ```
 >
-> 官网与部署文档：<https://www.hfchfc.top/> · 交流群：<https://t.me/cloudautostrm>
+> 🌐 **官网与详细文档**：<https://www.hfchfc.top/> ｜ 💬 **官方交流群**：<https://t.me/cloudautostrm>
 
 <div align="center">
 
@@ -13,18 +17,45 @@
 
 # cloudautostrm
 
-**Open-Core 一体化云盘影视自动化中心：10 大网盘追剧转存 · 自适应监控整理 · NFO 刮削 · STRM 生成 · 302 秒播 / WebDAV / CAS 多盘灾备 · AI 运维助手**
+**一体化多网盘影视与音乐自动化中心：10 大网盘原生托管 · 多盘/同盘子号分流与防风控 · 无主链动态追剧 · PT 联动追剧与保种 · 音乐流 STRM 插件 · Go 原生 302 秒播 / 64 路流式 / StrmEdge 边缘网关 · CAS 2.0 多盘灾备 · AI 运维助手**
 
-[![Version](https://img.shields.io/badge/Version-v2.62.0-15803d?style=flat-square)](./CHANGELOG.md)
-[![License](https://img.shields.io/badge/License-AGPL--3.0%20(Shell)%20%2B%20Compiled%20Core-blue?style=flat-square)](./LICENSE)
+[![Latest Image](https://img.shields.io/badge/Latest%20Image-v3.5.5-15803d?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
+[![Source Archive](https://img.shields.io/badge/Source%20Archive-v2.62.0-475569?style=flat-square)](./CHANGELOG.md)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
 [![Telegram Group](https://img.shields.io/badge/Telegram-%E4%BA%A4%E6%B5%81%E7%BE%A4%20%40cloudautostrm-229ED9?style=flat-square&logo=telegram&logoColor=white)](https://t.me/cloudautostrm)
 
 🌐 **官方主页与交互式详细教程（Wiki）**：**[https://www.hfchfc.top/](https://www.hfchfc.top/)**（备用：[https://hfchfc.top/](https://hfchfc.top/)） ｜ 💬 **官方交流群**：**[https://t.me/cloudautostrm](https://t.me/cloudautostrm)**  
-📖 **仓库完整功能手册**：**[docs/WIKI.md](docs/WIKI.md)** ｜ 📋 **版本迭代日志**：**[CHANGELOG.md](CHANGELOG.md)**
+📖 **历史归档功能手册（v2）**：**[docs/WIKI.md](docs/WIKI.md)** ｜ 📋 **版本迭代日志**：**[CHANGELOG.md](CHANGELOG.md)**
 
 </div>
+
+---
+
+## 🚀 官方最新镜像核心功能一览（v3.x）
+
+**cloudautostrm** 面向个人与家庭影音库打造，可将 **115、天翼、夸克、UC、移动、123、阿里、百度、光鸭、迅雷** 等 10 大网盘（及 Pro 扩展 **OpenList** 海外/边缘网盘）无缝接入 **Emby / Jellyfin / Plex / Infuse / VidHub / 飞牛影视** 与主流音乐播放器：
+
+- **⚖️ 多盘多账号分流与防风控工作台（同盘子号 + 跨盘分流）**
+  - **同盘子号分流**：支持主号存片、多子号分担播放，提供**按顺序 / 按比例 / 自动选 / 固定账号 / 按流量均衡**五种分配策略，支持同盘自动复制、子号互传与冷却子号自动跳过切换；
+  - **跨盘分流**：多盘存有同片时支持**仅故障兜底 / 仅外网分流 / 优先跨盘分流**，自动借用其他网盘副本替原盘减压；
+  - **风控保护与边缘卸载**：内置 115 单出口与换地址等待防风控、慢速源自动检测与故障切换（默认仅观察，Pro 支持自动切号）、按网盘可选「直连受限时自动借中转兜底」，并可配对外部边缘云网关 **StrmEdge**（独立节点带宽与并发配额，小宽带主站可纯边缘中转）。
+- **⚡ Go 原生数据面 · 嵌入式 STRM 引擎 & 真 302 / 64 路流式播放**
+  - Go 单二进制原生数据面与 Python 控制面双向隔离（控制面重启不中断在途连接），内嵌面向大规模云端媒体库的 **Go STRM 引擎**（流式游标不整树常驻内存、强制落盘校验与断崖防清空保护）；
+  - 支持真 302/307 直连跳转（跳转后的视频正文不经主站中转）、8 MiB 滚动窗口最高 64 路流式代理、片头首段缓存、MediaInfo 预探测、只读 WebDAV `/dav/` 与 `:8097` 透明反代。
+- **🔄 无主链动态追剧 & 5 层分享识别**
+  - 全自动托管追更无需死绑单条主链（7 天活跃目录优先、乱序防漏集、多版本/合集精准计数），集成多源聚合搜剧、豆瓣/TMDB 榜单、七日追剧周历、「先等 4K、超时自动兜底」与后续自动洗版升级。
+- **🧲 PT 联动追剧、下载与保种（内置扩展插件）**
+  - 支持 **RSS / Torznab（Prowlarr / Jackett）搜种**、**PT 追剧订阅联动**与 **qBittorrent 分类推种**；
+  - 支持同卷硬链保种入库、实时查看下载/保种队列与分享率，并提供先预演核验硬链状态再执行的**达标安全自动退种**（内置 H&R 最小保种时长保护）；同时支持 115 磁力/RSS 自动离线与广告文件清洗。
+- **🎵 音乐流 STRM 插件（内置扩展插件）**
+  - 直接从网盘创建**独立音乐 STRM 媒体库**（与影视目录物理隔离、互不干扰），同步歌曲、歌词（`.lrc`）与专辑封面，带断崖防清空保护，原生适配 Navidrome / Emby / Jellyfin / Plex 等音乐播放端。
+- **🗂️ 监控整理、库内重整 & 扩展工具箱**
+  - 统一托管云盘与宿主机本地目录，经「规则解析 → TMDB → AI 兜底」三阶识别，强制先预演再执行，支持伴随字幕无损回滚与历史乱库一键重整；
+  - 内置**站点每日自动签到**（聚影 / RE0 / HDHive 多账号）与**媒体库健康巡检周报**（只读排查重复片、低码率、无字幕、无封面与命名规范）。
+- **🛡️ CAS 2.0 多盘零流量秒传灾备 & AI 运维助手**
+  - 按各网盘原生哈希实现同算法跨盘零流量秒传备份、主盘故障透明切源与**零删最后活副本保护**；
+  - 联动 Telegram Bot / 个人号抓链、企业微信与内置 **AI 运维助手**（自然语言查日志、巡检与整理预演，高危删除仅限 Web 人工审批）；支持 SQLite / MySQL 8.0 双数据库与一键无损迁移。
 
 ---
 
