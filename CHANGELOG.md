@@ -4,6 +4,34 @@
 
 ---
 
+## [v3.5.8] - 2026-12-24（追剧搜源与云解压闭环 · 聚影/资源站自定义限速 · 入库剧照图文通知 · 单目录定向更新）
+
+> **数据库迁移**：0 DDL，延续单一 Expand-only Alembic Head **`20261227_v357_drama_archive`**；`APP_VERSION = v3.5.8`，OpenAPI `v3.5.8` / `631` 路径 + `openapi.gen.ts` 零漂移；PWA `sw.js` `cloudautostrm-shell-v3.5.8-r1`；配套 **`StrmEdge v1.3.3`** 向后兼容。
+
+- **资源搜索验链三态化（`BUG-SEARCH-VERIFY-ARCHIVE-AND-UNKNOWN`）**：
+  - 后端 `share_preview_outcome.py` 识别防和谐分卷压缩包合集（`archive_count > 0`）为有效压缩包资源，不再误按「0 视频空链」拦截（纯空/无视频无压缩包的僵尸链仍严格拦截）；
+  - 前端 `ResourceSearchDialog.vue` 严格区分三态：确认有效显示绿勾、含压缩包或多版本子目录未扫全显示琥珀色提示并**允许正常勾选与预览选目录**、仅确认失效（`status === 'invalid'`）才画红叉禁选并沉底统计。
+
+- **云解压后自动重建已核验分集槽位（`BUG-UNARCHIVE-SLOT-V2`）**：
+  - 自动云解压（`auto_unarchive`）提取真实视频并清理原 `.zip/.rar/.7z` 压缩包后，自动清除残留的旧压缩包 `ambiguous` 槽位并用刷新后的真实视频文件（绑定真实 `fid`）重建 `verified` 分集记录；
+  - 避免全集已解压入库却卡在「进度待核验」且无法触发「完结自动删除」；同时支持在后续分享链失效（`shareurl_ban`）前，若本地目录已核验完结全集亦可正常完成收尾。
+
+- **资源搜索站点自定义限速与聚影官方风控契约适配（`UX-SEARCH-RATELIMIT`）**：
+  - 0 改库表（存现有站点配置 JSON）：聚影、RE0 等需鉴权资源站支持在页面自定义「每分钟上限 / 每小时上限（填 `0` 不设小时硬顶）/ 同时最多请求数 / 最小请求间隔（秒）」，留空继承默认安全值并明牌展示当前生效规则；
+  - 聚影专项适配官方风控契约：提供「自动识别 / 仅个人 Key（60 次/分·并发 1）/ 自有 AppID（30 次/分·600 次/时·并发 1）/ 共享他人 AppID（15 次/分·并发 1）」档位，两种模式均默认锁并发 `1` 防并发拒绝白扣额度；严格遵守 `429 Retry-After` / `api_key_cooldown` 持久冷却，命中 `403 api_key_disabled` 立即持久化熔断停调并提示前往聚影个人首页申诉（更新凭据保存后自动解除）。
+
+- **媒体入库 / 追剧剧照图文卡片通知（`UX-NOTIFY-RICHCARD`）**：
+  - 0 改库表：通知设置新增「媒体入库附带剧照图文卡片（Telegram / 企业微信）」总开关（默认关闭确保存量纯文本零变化），开启后自动复用现有 TMDB 缓存的 16:9 横版背景图（无则降级海报）与精简剧情简介；
+  - 企业微信应用/群机器人发送 `news` 图文卡片（优先拼接已配 TMDB 图片反代域名）、Telegram 通过安全出站拉取（SSRF 校验 + 大小/超时上限）或复用本地剧照以 `sendPhoto` 直传，超字数或任一环节失败自动回退纯文本绝不丢通知。
+
+- **官方单子目录定向刷新缓存 + 定向增量生成 STRM（`UX-STRM-TARGET`）**：
+  - 新增标准长 I/O 安全接口 `POST /api/dl302/strm/targeted-refresh`（支持 `account_id` / `account_name` + 非根 `target_path`，严格拒绝根目录与越界范围、默认 `prune_orphans=false` 禁删孤儿，仅执行指定子目录缓存刷新、增量写 STRM 与局部刷 Emby，绝不触发全库扫盘）；
+  - 在「文件管理」网盘子目录与「STRM 同步」控制卡同步提供一键「单目录定向更新」入口，满足大库日常快速入库与外部求片脚本调用。
+
+---
+
+---
+
 ## [v3.5.7] - 2026-12-24（全面转向 Pro 授权版 · 单盘精细分流与边缘抗限速专项 · 社区 4 项关键修复）
 
 > **数据库迁移**：新增单一 Expand-only Alembic Head **`20261227_v357_drama_archive`**（新增独立无外键表 `archived_drama_execution_files` 用于在追剧完结自动删任务前归档转存整理明细，支持 SQLite + MySQL 8.0 双库幂等升降级与零元数据差异；`APP_VERSION = v3.5.7`，OpenAPI `v3.5.7` / `630` 路径 + `openapi.gen.ts` 零漂移；PWA `sw.js` `cloudautostrm-shell-v3.5.7-r1`；配套 **`StrmEdge v1.3.3`**）。  
