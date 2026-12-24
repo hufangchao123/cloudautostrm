@@ -63,7 +63,7 @@
 > ## 镜像形态与归档说明（新用户必读）
 >
 > **cloudautostrm v3.x** 采用 **「Go 单二进制原生数据面 + Python 控制面」** 双向 UDS 隔离架构：
-> - **✅ 日常部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置完整 Go 原生数据面、嵌入式 Go STRM 引擎、多盘分流/防风控、CAS 2.0、音乐流 STRM 与 PT 联动插件，**v3.5.8 起全面转向全功能 Pro 授权版（内置 14 天离线宽限期）**。
+> - **✅ 日常部署请直接拉取官方完整镜像**：`ghcr.io/hufangchao123/cloudautostrm:latest`（同时提供 `linux/amd64` 与 `linux/arm64`，国内支持南大 / DaoCloud 加速源）。内置完整 Go 原生数据面、嵌入式 Go STRM 引擎、多盘分流/防风控、CAS 2.0、音乐流 STRM 与 PT 联动插件，**v3.5.7 起全面转向全功能 Pro 授权版（内置 14 天离线宽限期）**。
 > - **📦 本公开仓库定位**：源码归档停留在 **`v2.62.0`（v2 最终开源版，遵循 AGPL-3.0）**，同时保留现网所需的签名规则文件（`rules/*.signed.json`）并持续同步 `v3.x` 纯文字版本更新日志（`CHANGELOG.md` / `README.md`）。**切勿使用本仓库归档源码直接 `docker build` 部署最新版，请直接拉取上方官方镜像**。
 
 > [!CAUTION]
