@@ -1,6 +1,6 @@
 <!-- ARCHIVE_NOTICE_V2_FINAL -->
 > [!NOTE]
-> **版本发布与镜像拉取说明**：本公开仓库源码归档停留在 **`v2.62.0`（v2 最终开源版）**，自 **`v3.x`** 起不再公开源码。官方持续通过 GHCR 发布编译版多架构完整镜像（`linux/amd64` + `linux/arm64`，当前最新正式版 **`v3.5.10`**），所有用户可直接拉取使用最新完整功能；后续每次正式发版均会在此仓库同步纯文字更新说明：
+> **版本发布与镜像拉取说明**：本公开仓库源码归档停留在 **`v2.62.0`（v2 最终开源版）**，自 **`v3.x`** 起不再公开源码。官方持续通过 GHCR 发布编译版多架构完整镜像（`linux/amd64` + `linux/arm64`，当前最新正式版 **`v3.6.0`**），所有用户可直接拉取使用最新完整功能；后续每次正式发版均会在此仓库同步纯文字更新说明：
 >
 > ```bash
 > docker pull ghcr.io/hufangchao123/cloudautostrm:latest
@@ -19,7 +19,7 @@
 
 **一体化多网盘影视与音乐自动化中心：10 大网盘原生托管 · 多盘/同盘子号分流与防风控 · 无主链动态追剧 · PT 联动追剧与保种 · 音乐流 STRM 插件 · Go 原生 302 秒播 / 64 路流式 / StrmEdge 边缘网关 · CAS 2.0 多盘灾备 · AI 运维助手**
 
-[![Latest Image](https://img.shields.io/badge/Latest%20Image-v3.5.10-15803d?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
+[![Latest Image](https://img.shields.io/badge/Latest%20Image-v3.6.0-15803d?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Source Archive](https://img.shields.io/badge/Source%20Archive-v2.62.0-475569?style=flat-square)](./CHANGELOG.md)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
