@@ -4,6 +4,21 @@
 
 ---
 
+## v3.6.4 (2026-12-26)
+
+> **数据库迁移**：0 新增 DDL，延续单一 Expand-only Alembic Head **`20261228_v360_edge_relay_offload`**；`APP_VERSION = v3.6.4`，OpenAPI `v3.6.4` / `636` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.6.4-r1`；配套 **`StrmEdge v1.5.0`**（向后兼容 `StrmEdge v1.4.1`）。
+
+- **PB 级大网盘多路径「静态冻结目录」与动静分离自动跳过**：
+  - 账号「静态冻结目录（`static_lsdir_cache_path`）」向后兼容升级为多路径支持（单目录用户零签名失效），支持在网盘账号弹窗中直接平铺点选多个固定合集目录（即使嵌套在 `/Emby` 等常规动态目录下，常规/定时/全量/快扫均自动将全部嵌套静态子树写入 `excluded_subtrees` 跳过不反复递归扫描，且零双扫）；
+  - 静态冻结目录默认零后台循环扫盘：115 生活事件（`delta_115`）全量覆盖多静态目录自动感知手动变动，整理/追剧内部写入按目录增量刷新，非 115 网盘在官方应用手动加片后可经「网盘 → STRM 同步」单目录定向更新或「文件管理」定向刷新并生成 STRM；同步打通 STRM 剪枝防误删、定向根保护、缓存冷热分层、删除保护、CAS 与低频轻探针对多静态目录的完整支持。
+
+- **运行中扫盘实时可控（一键停止 / 停止并清断点）与容器重启续扫开关**：
+  - 新增 `POST /api/drive-accounts/{account_id}/lsdir-cache/stop` 与 `POST /api/drive-accounts/lsdir-cache/stop-by-target`（细粒度 `drive_account:write` 鉴权与审计日志 `drive_account.lsdir_stop`），支持一键「停止（保留断点）」或「停止并清断点（同时清空排队项与历史/115 扁平断点，内置代际防复活屏障杜绝在途任务退出回写断点）」；
+  - 运维与日志中心「进行中」任务列表（移动端卡片 + 桌面端表格）直出「停止」与「停止并清断点」按钮，并将网盘扫盘任务名称由内部数字编号（如 `账号 #30`）替换为真实中文账号名；账号卡片同步识别手动停止态徽章；
+  - 新增账号级 **「容器重启后自动续扫未完成断点」**（`lsdir_auto_resume_on_startup`，默认开启保兼容，PB 级大库可按需关闭避免每次重启自动续扫数小时，且严格隔离出站凭据序列化与 KV 反序列化）。
+
+---
+
 ## v3.6.3 (2026-12-26)
 
 > **数据库迁移**：0 新增 DDL，延续单一 Expand-only Alembic Head **`20261228_v360_edge_relay_offload`**；`APP_VERSION = v3.6.3`，OpenAPI `v3.6.3` / `634` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.6.3-r2`；配套 **`StrmEdge v1.5.0`**（向后兼容 `StrmEdge v1.4.1`）。
