@@ -4,6 +4,39 @@
 
 ---
 
+## [v3.6.1] - 2026-12-25（综艺 6 位日期集号隔离 · 搜索源逐源独立代理与防封 · 123 防限速体检 · 天翼 189 密码登录防风控 · TG 整理交互升级 · Pro 授权与开源壳门禁全线加固）
+
+> **数据库迁移**：0 新增 DDL，延续单一 Expand-only Alembic Head **`20261228_v360_edge_relay_offload`**；`APP_VERSION = v3.6.1`，OpenAPI `v3.6.1` / `632` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 1 核心共 **55 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.6.1-r1`；配套 **`StrmEdge v1.4.1`**（新增 123 显式代理模式 `vip-download-cdn` 安全单跳兼容，并完全向后兼容 `StrmEdge v1.4.0`）。
+
+- **追剧综艺 6 位日期编码集号隔离与精准槽位去重（`DRAMA-VARIETY-DATE-ORDINAL-ISOLATION`）**：
+  - 彻底隔离综艺 4/6 位日期编码集号（如 `S01E121501.第20261215期`）与 TMDB 顺序集号（`1..20`），按 `air_date` 精准映射回真实 TMDB 集号，不再让日期大数压死后续正片（如《后会友期》12-24 第 11 期上/下）；
+  - 同步兼容防和谐拆字文件夹名、细化媒体库 6 位分部槽位（上/中/下/衍生）去重键与受保护分集高画质重抓防误判。
+
+- **资源搜索源逐源独立代理、熔断隔离与防封签到**：
+  - 聚影、RE0、CloudSaver、盘搜（PanSou）、Torznab、磁力 RSS 等搜索源全面支持独立代理配置（遵循全局 / 强制直连 / 自定义独立代理），并修复预提交读与延迟 `429` 竞态及继承全局代理切换后的签到熔断污染；
+  - 新增并强化搜索源熔断周期重置与凭据级 `403` 禁用保护，避免误伤健康代理与有效账号。
+
+- **天翼 189 密码登录防风控（对齐 OpenList `189pc` 协议）**：
+  - 新增账号级密码登录熔断器 `cloud189_login_guard`（首次失败冷却、严重风控长锁、凭据变更或手动重置即时解锁）；
+  - 对齐 `APP_ID=9317140619` / `7.2.4.0`、稳定 10 位 `user-finger`、`DEVICEID` 保留与轮换、`password+epd` 双字段提交，消除成功登录后静默二次密码登录；
+  - 熔断判定前置至 Cookie HTTP 校验之前且双向对称支持 `SSON`/`ssoncookie` 单别名旋转（覆盖旧 `cookiejar`），`loginSubmit.do` 强制单次提交零底层重试（`429`/`503`/超时仅发 1 次 POST），防止后台死循环触发 189 风控锁号。
+
+- **123 防限速体检、零本机中转边缘护栏与 Emby 反代安全前置**：
+  - 新增 `GET /api/dl302/ratelimit-healthcheck` 123/115 防限速体检，识别 IntroSkip/全库高频扫描风险并给出白话整改建议；
+  - 「分流与风控」工作台新增零本机中转（`max_proxy=0`）时的边缘中转就绪度实时校验与直达引导，防止未开启中转卸载或未填 `:8097` 公网地址导致冷播回落失败；
+  - 前置加固 Emby 反代字幕路径约束、Emby Connect 越权拦截与登录名输出转义；配套 **`StrmEdge v1.4.1`** 支持 123 显式代理模式下的 CDN 安全单跳转发与同机 `docker-publish.yml` 独立临时摘要目录防并发碰撞。
+
+- **Telegram 整理交互体验与 `429` 全长冷却保护**：
+  - 支持 TG 整理任务原地刷新进度卡片与 TMDB 精确 ID/年份直达；
+  - 严格保留服务端完整正数 `retry_after` 冷却截止时间（去除 86,400 秒人为截断），并在 `start()` 与底层发送/编辑辅助函数全面拦截冷却期内请求，杜绝触发二次限流。
+
+- **Pro 授权状态机与开源壳（`Dockerfile.oss`）全链路安全加固**：
+  - 封堵 `CORE_FORCE_ABSENT` 生产环境变量绕过（仅测试模式且非 `.so` 扩展生效，并在容器入口显式 `unset`）；Edge M2M 心跳/解析/数据面严格 Fail-Closed，未授权状态下仅允许纯禁用/删除边缘节点清理（严格 `StrictBool` + `extra="forbid"`），运行时快照按授权态掩码 `edge_relay_offload_enabled`；
+  - 补齐路由工作台 4 个只读接口 Pro 门禁、被动过期自动停摆全部长驻守护（TG Bot / MTProto / 115 实时守护 / 副本维护守护与变更订阅器，配独立代际 `stop_event` 防超时重影线程）及重激活自动自愈，离线心跳同步推送 Go 数据面刷新；
+  - 收口 `/api/license/rules-bundle/*` 热更新策略与内置规则回退、`server_url` 凭据脱敏；前端 `/api/license/status` 异常时严格 **Fail-Closed**（附重试恢复横幅且防 403 递归跳转），同时完整解锁开源壳（`pro_only_mode=false`）在控制面与备份/恢复页的合法操作且保持 Pro 专属插件调度隔离。
+
+---
+
 ## [v3.6.0] - 2026-12-24（主站中转自动交给边缘节点池 · 追剧 4 项生产自愈 · 所选目录定向刷新刮削索引 · 云解压全产物落盘核验）
 
 > **数据库迁移**：新增单一 Expand-only Alembic 迁移修订 **`20261228_v360_edge_relay_offload`**（`edge_gateway_nodes` 新增 `relay_offload_enabled` / `relay_public_base_url` / `relay_priority`，支持 SQLite & MySQL 8.0 双库幂等升降级与 `Base.metadata` 零差异）；`APP_VERSION = v3.6.0`，OpenAPI `v3.6.0` / `631` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 1 核心共 **55 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.6.0-r1`；配套 **`StrmEdge v1.4.0`**（新增 `/relay/v1/` 签名拉流中转端点，完全向后兼容 `StrmEdge v1.3.4` 旧版节点）。
