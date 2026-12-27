@@ -4,6 +4,181 @@
 
 ---
 
+## v3.8.0 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.8.0`，OpenAPI `v3.8.0` / `646` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.8.0-r1`；配套 **`StrmEdge v1.8.0`**。
+
+- **PT 站点原生令牌与常用站一键接入（无需折腾第三方索引器）**：
+  - **支持 5 大常见站点一键预设与 3 种原生协议**：PT 下载与保种插件在保留 RSS 与 Torznab 的基础上，新增 **馒头 M-Team 个人令牌（`mteam_api`，`kp.m-team.cc` 自动定向官方 `api.m-team.cc` 并严格白名单防凭据外泄）**、**Rousi Pro 令牌（`rousi_api`）** 与 **通用 PT 站 Cookie / Passkey（`nexusphp`，一键预设库非 Kufei、麒麟 HDKylin、蟹黄堡 CrabPT）**；
+  - **配额保护与全链路脱敏**：馒头 `genDlToken` 仅在候选通过画质/优惠/去重筛选且真正推送至 qBittorrent 时才按需签发，搜索与预览零消耗；新增 `cookie` / `passkey` 加密存储、界面留空沿用与 `backup_restore` 声明式备份自动脱敏，跨源 302 下载种子自动剥离全部认证请求头。
+
+- **订阅中心一键「通知 PT 下载」与详细下载通知卡片**：
+  - **订阅联动 PT 自动寻种与推种**：新增 `POST /api/pt-qb/subscriptions/dispatch` 并在订阅中心页头、手机端与桌面端每条订阅行新增「通知 PT 下载」弹窗，支持一键按片名/别名/TMDB ID（严格区分电影与剧集命名空间）与季号立即可查推种或同步写入 PT 长期订阅（权限与任务执行 `task:run` 1:1 对齐）；
+  - **结构化下载开始通知卡片**：PT 推种通知升级为包含「站点、质量、大小、种子名、发布时间、做种数、促销（零下载量优惠 / 2xFree）、Hit&Run、描述（副标题）」的清晰卡片，放宽单条通知脱敏长度上限防止长种子名截断后半段信息。
+
+- **系统诊断页通道与来源全面中文化**：
+  - 诊断与运行状态页的外网通道与来源列表新增 `cache_governance → 缓存空间巡检`、`capacity:* → 网盘空间巡检` 等中文展示，消除页面残留英文内部标识。
+
+---
+
+## v3.7.7 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.7.7`，OpenAPI `v3.7.7` / `645` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.7.7-r1`；配套 **`StrmEdge v1.8.0`**。
+
+- **自动选盘与整理后追剧任务媒体库入库确认同步修复**：
+  - **修复 Emby 已入库但追剧卡片仍显示「已转存待入库」**：`drama_gap_fill_library.py` 批量预取 STRM 清单与刮削台账时，此前仅按 `task.account_name` 查账号并仅匹配 `/转存目录/...` 原始 `savepath`，导致「自动选盘（`account_name=None`）」及「已由监控整理移入 `/媒体库/...`」的追剧任务均命中 0 条 STRM 清单，即使 Emby 已收到入库通知仍长期停留在 `已转存待入库 / 等待媒体库确认`；现已按已核验 V2 槽位解析自动选盘所属账号并纳入整理后媒体库剧集目录前缀（仍严格校验同 `account_id` + 精确 `[tmdbid=...]`，未生成 STRM 或异作品绝不误确认），整理入库并生成 STRM 后追剧卡片即时同步为「已追平」。
+
+- **手机端底部悬浮导航栏紧凑化打磨**：
+  - **居中自适应胶囊（告别拉满屏宽）**：将 `MobileNav.vue` 底部导航从通栏拉伸改为居中自适应悬浮胶囊（5 项总宽约 `260px`、高度 `52px`、未选中项 `40px`、选中项贴合图标与文字不再拉长至 `132px`），左右保留充足呼吸留白并同步收口弹出子菜单贴合间距。
+
+---
+
+## v3.7.6 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.7.6`，OpenAPI `v3.7.6` / `645` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.7.6-r1`；配套 **`StrmEdge v1.8.0`**。
+
+- **监控整理 SQLite 自死锁修复与空间告警防刷屏**：
+  - **彻底根治 SQLite `BEGIN IMMEDIATE` 锁死（`monitor_organize`）**：修复监控整理执行器与中断恢复器在持有外层 SQLite 写事务期间二次打开独立连接申请 `BEGIN IMMEDIATE`（远程写前校验与释放写租约）导致的 `database is locked` 自死锁，保障光鸭/夸克等追剧转存后的影片正常移入媒体库，不再卡死在「已转存待入库 / 已跳过」；
+  - **终结空间未知告警刷屏**：缓存空间告警策略默认关闭无操作价值的「空间未知」推送（`notify_unknown = False`）；手动开启或命中其他空间提醒时自动附带具体网盘账号名，同一巡检周期内多账号同渠道的未知告警合并为 1 条汇总提醒，并补齐通知聚合窗口的整批状态结清，避免每 6 小时连发多条匿名重复消息。
+
+- **追剧自动选盘质量优先、边缘假死加速切换与全站细节打磨**：
+  - **电影高画质优先与多盘零截断**：自动寻源对电影任务启用「画质优先于更新时间」与按网盘优先级作为同档平分加权（剧集继续优先追最新集），多网盘（≥4 盘）自动探测不再截断靠后网盘的高画质候选；新建追剧弹窗支持点击已选画质再次取消、主卡片直接查看与快切「保存网盘」、明牌展示自动寻源的网盘优先级顺序与电影/剧集匹配规则；
+  - **边缘中转节点假死加速避让**：边缘中转心跳新鲜窗口从 180 秒收紧至 105 秒（连续错过 2 次心跳即主动避让健康节点或回退直连/本机中转），缩短单节点假死导致的缓冲等待，离线告警阈值继续保留 180 秒；
+  - **全站界面协调与日志中文化**：移除首页顶栏重复的「自定义排版」按钮并恢复移动端右下角浮动入口；将顶栏「? 手册」融入右侧圆形图标操作区与全站视觉统一；给添加/编辑网盘弹窗的「使用其他登录方式」「常用设置」「高级设置与排查」增加醒目色标与图标标识；STRM 断点续扫遗漏原因全面转为大白话中文（消除 `partial_scan_failed_dirs=` 等英文内部码）。
+
+---
+
+## v3.7.5 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.7.5`，OpenAPI `v3.7.5` / `645` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.7.5-r1`；配套 **`StrmEdge v1.8.0`**（严格保留 `edge-v1.2`/`edge-v1.3` 四象限兼容）。
+
+- **单次请求多跳无感切号与首包 403/503/429 秒切**：
+  - **单请求累计排错遍历最多 4 个候选**：Go 数据面新增 `failover_hops.go`，在单次播放请求内跨主号、子号与已核验跨盘副本累计 `ExcludeAccountIDs` 自动接力（最多 4 候选），告别“需要手动点重试 2 次才能播”的割裂体验；严守单号/末跳免 4s 误杀（仅存在备用候选时启用 4s 快速建连超时）、单号 403 续签保活、以及 `404`/`400`/`416`/SSRF/客户端取消零盲试红线；
+  - **3 秒早期慢流即切与防误判免疫**：默认开启慢速自动切换（`slow_stream_failover_mode="enforce"`，继续受专业版授权与最后健康号硬保护，严禁对单盘最后健康号施加整号 900s 软冷却）；支持连续 3 秒低于阈值提前无感切号，并严格免疫 `< 2 MiB` 片头探测、用户 `MaxMbps` 限速配额、播放器暂停与客户端背压，零误杀；
+  - **动态负载均衡防单号吃满限速**：新增内存态零库 I/O `load_tracker.py`（在途流租约 + 5 分钟滑窗流量 + 吞吐 EWMA 软降权 `0.35×`），在非 115 多号专业版池默认动态分摊并发流量，避免单号被连续打满触发 500 KB/s 限速；100% 保留显式 `priority`、标准版、备号 `weight=0`、以及 115 单号家宽 `sticky_ip` 亲和保护；
+  - **StrmEdge v1.8.0 同出口 115 429 跨号联防**：主站与边缘协同新增 `failover_reason="upstream_rate_limit"` 与增量能力协商（`relay_multihop_v1`、`early_slow_v1`），同出口 115 触发 429 后跨中转与直代模式一律禁连坐同出口 115 兄妹号并优先切向已核验健康跨盘副本。
+
+---
+
+## v3.7.4 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.7.4`，OpenAPI `v3.7.4` / `645` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.7.4-r1`；配套 **`StrmEdge v1.7.0`**。
+
+- **零 UI 加法底盘防退化与 9 项全平台红队 P1 收口**：
+  - **10 大网盘脏协议属性化测试与 4 大实机协议回执兼容修复**：新增 45 条 10 盘脏协议与 Hypothesis 属性测试，收口阿里云盘令牌轮换代次校验、夸克 `unarchive` 禁用幂等重试（`idempotent=False`）、跨网盘改名部分失败自动回滚与统一错误边界；同步根据现网 10 盘实机自检，修复夸克/UC `/account/info` 返回 `code="OK"`、115 接口返回整数 `state=1`、光鸭 OIDC `/userinfo` 返回 `status="ACTIVE"` 被过严判定为登录失败的问题，并修复探测失败时网盘页仍弹绿色「连接正常」提示；
+  - **Go 原生数据面并发与取消解耦加固**：新增 `:8097` 反代上游假死看门狗、115 中转亲和性防跨节点漂移、并发限流与 UDS/缓存压力测试（Linux `-race` 零竞态）；
+  - **追剧离线/磁力、移动端防滑走与日志中文收口**：补齐离线下载批量写锁与快照隔离（防 AB-BA 死锁与旧快照误操作）、磁力回退子文件失败清理；新增 375px 手机端静态防挤压守卫（修复 11 处窄屏布局及主内容区左右滑动整页偏出 `overflow-x-clip`）与 Playwright 双视口黄金路径扩展，并消除 STRM 增量同步日志英文 `trigger=/mode=` 与「其他操作」残余。
+
+---
+
+## v3.7.3 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.7.3`，OpenAPI `v3.7.3` / `645` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.7.3-r1`；配套 **`StrmEdge v1.7.0`**。
+
+- **全站界面大减法与内置智能预设（零新增弹窗/页面/开关）**：
+  - **追剧创建与编辑收口**：收敛追剧表单层级（`TaskBasics.vue` + 内置 `taskPresets.ts`），移除冗余高级开关与专业术语；后端引入严格稀疏局部更新（`config_patch.py` / `task_share_links.py` / `naming_settings.py`），确保旧用户存量高级配置在编辑保存时零静默篡改与零丢失；
+  - **整理、重命名与工作流减法**：收敛监控整理与手动整理版本预设（`versionPresets.ts`）、简化转存与重命名设置页并去除工作流页面冗余术语；新增 4 项标准化错误码登记（`BACKUP_INSUFFICIENT_STORAGE` / `NAMING_TEMPLATES_CHANGED` / `TASK_CONFIG_INVALID` / `TASK_PATCH_AMBIGUOUS`）。
+
+- **512 MiB 流式大备份恢复与内存有界防护**：
+  - **流式分块落盘与 HTTP 507 磁盘防护**：重构 `backup_upload.py` / `backup_form.py` / `backup_restore_parts/archive.py`，支持最高 512 MiB 备份包流式分块上传（峰值常驻内存增量仅约 `+3 MiB`）、防 ZIP 炸弹校验与磁盘空间不足时快速返回 `HTTP 507` 保护线上库；同步补齐前后端 `backupLimits.ts` 上限提示一致。
+
+---
+
+## v3.7.2 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.7.2`，OpenAPI `v3.7.2` / `645` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.7.2-r1`；配套 **`StrmEdge v1.7.0`**。
+
+- **10 大网盘异常视图与批量操作安全收口（`v3.7.2-B`）**：
+  - **异常账号零遗漏**：自动停用与掉线账号纳入「全部异常」筛选视图，不再静默隐身；切换筛选条件时自动清空隐藏选中项，批量停用前明确列出待停用账号清单，防止误操作；
+  - **真实缓存时间与多号快捷操作**：网盘账号列表改显真实目录缓存更新时间（`lsdir_updated_at`）；`>=12` 账号紧凑表格模式补齐快捷操作按钮；115 生活事件回溯窗口支持 7 天回溯。
+
+- **懒人运维草稿测试与 WebDAV / 边缘节点防踩坑**：
+  - **未保存草稿直测与分区保存**：Telegram 与通知渠道「发送测试」支持直接携带未保存草稿参数验证而不污染已生效配置；通知与渠道设置支持分区独立保存；
+  - **零静默落盘与并发配对保护**：WebDAV 连通性自检不再静默保存全局配置；StrmEdge 节点配对流程加固并发防护与状态重置，防止认错节点；同步打磨 STRM 运维、PT/qB、插件与媒体库健康卡片交互细节。
+
+- **发布治理双仓联防（`promote-latest.yml`）**：
+  - 修复双仓 `promote-latest.yml` 配对版本号留空时末尾短路语句导致退出码 `1` 的假红问题；升级 `:latest` 零重建晋升门禁，强制校验同一份双仓 4 象限兼容性验收清单并实时核验对端 GHCR 多架构摘要。
+
+---
+
+## v3.7.0 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.7.0`，OpenAPI `v3.7.0` / `645` 路径（新增 9 条 `/api/dl302/cache-governance/*` 治理接口）+ `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.7.0-r1`；配套 **`StrmEdge v1.7.0`**。
+
+- **白名单驱动的缓存空间告警与「先预览、后清理」全链路治理**：
+  - **保护清单优先（绝非粗暴 LRU）**：新增 `cache_policy.py` / `cache_capacity.py` / `cache_alerts.py` / `cache_local.py` / `cache_cleanup.py` 与 `/api/dl302/cache-governance/*` 接口，严格区分可再生缓存与业务核心数据；本地执行仅允许在 `O_NOFOLLOW` / `dir_fd` / `inode` 强校验下清理过期可再生海报/图片与无引用过期 TMDB 缓存（400 批次分片防 SQLite 999 变量上限），遇磁盘满载（`ENOSPC`）宁可拒绝新缓存写入也零碰业务库；实机 Linux 4 MiB tmpfs 满盘、POSIX 软链接防越界、双清理器并发与 Go↔Python 混合租约 5 场景混沌测试全绿；
+  - **115/多盘空间防误删护栏与配额记账收口**：新增 `cache_115.py` 持久化 CAS 写入预留（含唯一预留 ID/时间戳、原子发布配额过户防双计、与 `force=True` 审计放弃路径解开不确定写阻塞），云盘侧清理默认仅预览不远端删源，严守不删原片与不自动删除保护。
+
+- **Go 原生数据面播放租约与跨面生命周期守护**：
+  - **世代绑定播放租约（`ReplicaLeaseRegistry`）**：新增 `core-go/internal/stream/replica_lease.go` 与 `backend/app/core/cache_read_leases.py`，严格在 `Admission.AdmitDelivery` 放行后才申领播放租约，代理播放按 5 分钟心跳过期 + 30 分钟优雅续期窗口（`PROXY_GRACE_MS`）自动守护在播副本不被清理，直链/边缘分发共享 6 小时世代钉住窗口；
+  - **UDS 瞬断有界重试队列与优雅关停**：Go 端释放 RPC 失败自动进入有界内存重试队列（上限 256 条、退避 7 次、`Proxy.Shutdown` 优雅取消无 goroutine 泄漏），全包通过 Linux `-race` 验证；
+  - **备份恢复保护态与工作台可视化**：备份恢复保留活跃租约与预留保护态；前端新增居中毛玻璃空间告警卡、预览确认弹窗与安全目录登记弹窗（遵循 `z-[90]` → `z-[95]` 层级阶梯与全站大白话文案）。
+
+---
+
+## v3.6.9 (2026-12-27)
+
+> **数据库迁移**：新增单一非破坏性索引迁移 **`20261229_v369_pb_indexes`**（基于 `20261229_v367_b1`，为 `playback_records`、`drive_account_lsdir_cache`、`monitor_organize_plan_items` 新增 5 组复合查询索引，SQLite / MySQL 8.0 严格模式零漂移，实测支持降级回退 `v3.6.8` 镜像保数据与幂等二次升级）；`APP_VERSION = v3.6.9`，OpenAPI `v3.6.9` / `636` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.6.9-r1`；配套 **`StrmEdge v1.7.0`**。
+
+- **PB 级 115 大库低内存扫盘、百万级播放记录索引提速与 Go 零超大文件**：
+  - **PB 级 115 极速首扫内存压降（`<155 MiB` RSS）**：新增 `checkpoint_chunks.py` / `disk_key_index.py` / `disk_scan_tables.py`，大目录扫描队列与增量断点按分片外置落盘，50,000 目录增量断点仅写入变更分片（`~75 KiB` 增量 vs `~6.4 MiB` 全量）；
+  - **百万级播放记录与文件记录查询加速**：`20261229_v369_pb_indexes` 新增 `ix_pb_time_sid` / `ix_pb_drive_time_sid` / `ix_pb_sid_time` 等复合索引，显著降低 `GET /api/playback/records` 与统计窗口扫描耗时；
+  - **Go 数据面结构治理**：拆分 `revproxy/handler.go` 与 `stream/proxy.go` 为职责清晰的子文件，Go 超大文件计数归零（`2 -> 0`），通过 Linux 全包 + `licensetest` `-race` 零竞态验证。
+
+- **前端全站大白话易用性、3 层网盘登录简化与移动端适配修复**：
+  - **3 层渐进式网盘账号登录**：简化 10 大网盘登录流程（首选扫码/快捷登录 → 凭据核验 → 折叠高级项），同步修复 `DriveAccount` 表单竞态与 3 项账号管理缺陷；
+  - **移动端与运行态文案精修**：修复 375px 手机端「播放与 302」卡片与筛选栏挤压变形；将实时任务监控中的原始内部英文名（`strm_sync:_run_loop`、`STRM 重建（independent / startup.recover_static_lsdir.full）`、`build_tree`）统一中文化为大白话（`STRM 后台自动重建`、`STRM 重建（独立模式 · 开机断点续扫恢复）`、`生成目录树`）；全面补齐 32 个异步组件的 `reqSeq` / `onBeforeUnmount` 竞态防线与三端值一致校验。
+
+- **新手首次引导、内置手册重排、30 秒播放排障与追剧/整理承诺对齐（提前并入 `v3.7.1-B` & `v3.7.2-A`）**：
+  - **首次运行 Pro 引导 + 顶部 `? 手册` 入口 + 30 秒播放排障向导**：优化首次部署向导与顶部直达手册按钮，按场景拆分重排内置帮助手册（全部 69 个锚点校验通过），并在播放中心提供 30 秒分步排障引导与严格探针校验；
+  - **追剧承诺对齐、定向补缺与整理防误伤加固**：补齐追剧创建/编辑源策略与任务预览对齐、新增缺集定向补搜弹窗（`GapSearchDialog`）并保留 `episode_weekdays` / `update_weekdays` 完整透传；加固监控整理批量操作的混合账号拦截、冗余区超时上限分页与行锁复核保护。
+
+---
+
+## v3.6.8 (2026-12-27)
+
+> **数据库迁移**：新增单一 Expand-only 幂等双库迁移 **`20261229_v367_b1`**（基于 `20261228_v360_edge_relay_offload`，SQLite / MySQL 8.0 严格模式零漂移，支持 Expand-Only 降级回退 `v3.6.7` 保数据与幂等二次升级）；`APP_VERSION = v3.6.8`，OpenAPI `v3.6.8` / `636` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.6.8-r1`；配套 **`StrmEdge v1.7.0`**。
+
+- **10 大网盘适配器稳定性与防掉线全面加固**：
+  - **凭据安全轮换与防旧令牌复活**：新增 `rotation.py` / `account_cookies.py` / `initialization.py` / `adapter_errors.py`，统一 10 家网盘的令牌刷新持久化回执、单调代次守卫与错误分类（严格区分瞬断网络异常与真实认证失效，杜绝偶发抖动自动停用健康账号）；移动 139 仅在落库确认后刷新内存 Cookie；
+  - **列表/分页 Fail-Closed 与光鸭禁分享自愈**：全盘阻断缺核心键或 `data: null` 伪造空列表；光鸭 `create_share` 识别 `rejectedCount` 全量拦截后立即清理空分享并标记终态 `share_blocked_by_provider`（终止无意义重试循环），同时统一 HTTP `401`/`403`/`429`/`503` 错误分类并保留 `404` v1→v2 接口回退。
+
+- **MySQL 8.0 并发事务与五大子系统深度硬化**：
+  - **Expand-Only 精确标识与双库并发**：迁移 `20261229_v367_b1` 扩展 `monitor_file_records` / `strm_scrape_items` / `agent_turn_states` / `pt_qb_completion_receipts` 精确排序规则（MySQL `utf8mb4_0900_bin`）与代次/摘要防碰撞，实测真实 MySQL 8.0 8 线程唯一键竞态、6 线程行锁并发、`v3.6.7` 旧镜像回退保数据与二次升级幂等；
+  - **整理 / 刮削 / WebDAV / AI 助手 / 通知调度收口**：加固监控整理事务边界与伴随字幕恢复（`upgrade` 统一 `coexist`）、STRM 刮削长路径溢出保护、WebDAV 事务提交后失效缓存、AI 助手多审批并发认领与模型不可用时自动收口防会话卡死（`CLAIMED`→`COMPLETED`）、通知时间窗与 PT/qB 完结回执持久化。
+
+- **全自动追剧一条龙与实机播放分流 5 项体验优化**：
+  - **追剧全链路 P0/P1 加固**：补齐内置搜源、识别规划、跨盘转存、归档与入库后置钩子 26 场景零 Mock 回归；
+  - **实机验证 5 项播放与分流修复**：
+    1. **115 单账号锁家宽 IP 自动避开冲突边缘**：当 115 单账号已有家宽出口曝光且观众切 4G/5G 时，混合模式自动排除冲突边缘节点并平滑回落本机中转（同家宽 IP、零异地风控），纯边缘模式直接主站快速返回 `503 recent_ip_history` 不再做注定失败的 302 移交；同步对齐单条影片路由推演器缓存未命中判定；
+    2. **`:8097` 实播进度自动确认 302 播放**：经 `:8097` 收到有效 `progress_meter`（`bytes_sent > 0`）后自动将 302 记录升级为「已收到播放反馈」，并优化纯 302 未收反馈提示文案；
+    3. **账号名与选号抽屉可读性修复**：放行 `115`、`123`、`189`、`139` 等短纯数字网盘账号名展示，播放明细接口补齐参与账号名映射（抽屉直显跳过子号真实名称而非「账号 1」），并精准区分「仅有当前主号可用」与「子号无法接手」。
+
+---
+
+## v3.6.7 (2026-12-26)
+
+> **数据库迁移**：0 新增 DDL，延续单一 Expand-only Alembic Head **`20261228_v360_edge_relay_offload`**；`APP_VERSION = v3.6.7`，OpenAPI `v3.6.7` / `636` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.6.7-r1`；配套 **`StrmEdge v1.7.0`**（4 象限实机兼容矩阵 32/32 全绿，向后兼容 `StrmEdge v1.6.0`）。
+
+- **全链路播放分流架构统一（Single RoutePlan Authority · 12 场景 × 108 变体黄金契约）**：
+  - **控制面与数据面统一裁决契约**：新增 `route_plan.py`、`route_plan_comparator.py`、`routing_reasons.py` 与 Go 对等 `core-go/internal/config/{route_plan,routing_reasons_gen}.go`、`internal/stream/{route_plan,route_execution}.go`，以 `shared/routing_golden_truth.json`（108 组黄金真值表）与 `shared/routing_wire.schema.json` 锁定 Python、Go 与前端对三模式、账号选号、跨盘核验与回退策略的唯一语义，消除双端各自推导带来的口径偏差；
+  - **严格跨盘核验与全链路安全闭环**：跨盘切号强制核验同片内容指纹（`proof="sha256"`，拒绝无校验拼接），`/dl2/cas/` 冻结主号后切备保留原 `ContentOwnerID` 并通过 Go `RoutePlan.Validate()`；`/dl2/auto/` 与 `/dl2/cas/` 全面接入真实 `PlanContext` 与按账号 `origin_allowed` 裁决；
+  - **混合模式、纯边缘与 115 / 123 / 夸克核心边界根治**：
+    - 混合模式（`home_nas` / `cloud_vps_proxy`）完整支持边缘节点卸载、主站满载溢出与 `DirectRetry` 边缘不可用时平滑回落本机中转（不再误报 503），纯边缘（`cloud_vps`）1 路单槽位在播观众 Seek 豁免、同级并发节点锁内复验与夸克/UC `auto` 无边缘时平滑退回 302（同时保留 `:8097` HTTPS 混合内容强制中转与夸克/UC 8 MiB 滚动窗口续传）；
+    - 115 签链 `429` 彻底禁止借临时中转轮询同盘他号，115 边缘节点绑定全链路严格执行；
+    - 123 `auto_on_50006` 多号池兄妹号签链失败或连续撞 `50006` 后，原账号同号紧急恢复保持作用域与防重放单次消费闭环；
+    - 热缓存复验保留完整内容哈希/画质/版本与凭据代次，活动播放续签窗口按实际直链寿命自适应延展（彻底避免 20–30 分钟长直链首次续签前误判过期）；
+    - 补齐 WebDAV `/dav/` 预算拦截回执、`:8097` 虚拟 `/dl2/auto/` 与 `/dl2/cas/` 晋升及 0 字节客户端取消（`499`）归因隔离。
+
+- **三模式统一分流工作台与实播逐路决策解释**：
+  - **统一「基础模式 + 边缘中转」三模式选择器**：收敛历史分散的部署档位与边缘开关，提供清晰的大白话模式说明、未保存草稿联动预演以及历史异常配置（如 `home_nas` 遗留 `direct_only`）一键修复；
+  - **实时播放记录与演练台大白话解释抽屉（`RoutingDecisionDrawer`）**：记录每次实播与拦截的 `decision_id` 与逐账号/逐边缘节点判定原因（含全部 12 项 Go 边缘中转原因码与常见原始限速/冻结码中文翻译），实时记录与推演台共享统一解释引擎，精准展示出流账号与原片主号且零程序员黑话；
+  - **发版流水线第 9 道硬门（双仓串行锁 + 零重建 `:latest` 晋升）**：`docker-publish.yml` 与 `promote-latest.yml` 共用全局串行锁、Tag 发布仅产出不可变版本镜像不触碰 `:latest`，并引入带乐观摘要 CAS 与单调版本号 Fail-Closed 校验的零重建 `:latest` 晋升门禁。
+
+---
+
+---
+
 ## v3.6.6 (2026-12-26)
 
 > **数据库迁移**：0 新增 DDL，延续单一 Expand-only Alembic Head **`20261228_v360_edge_relay_offload`**；`APP_VERSION = v3.6.6`，OpenAPI `v3.6.6` / `636` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 54 服务 + 4 授权门禁 + 1 核心共 **59 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.6.6-r1`；配套 **`StrmEdge v1.6.0`**（向后兼容 `StrmEdge v1.5.0` / `v1.4.1`）。
