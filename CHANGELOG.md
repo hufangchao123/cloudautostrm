@@ -4,6 +4,22 @@
 
 ---
 
+## v3.8.3 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；优化历史 `20261229_v367_b1` 在 MySQL 8.0 大库上的跨代升级耗时；`APP_VERSION = v3.8.3`，OpenAPI `v3.8.3` / `646` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.8.3-r1`；配套 **`StrmEdge v1.8.0`**。
+
+- **MySQL 8.0 大库跨代迁移大幅加速（零数据/结构变更）**：
+  - `20261229_v367_b1.py` 将 `monitor_file_records`、`media_ingest_lineage` 与 `strm_scrape_items` 的多次单列 `ALTER TABLE` 合并为每表 1 次 `ALTER TABLE ... MODIFY COLUMN ...`（表拷贝次数减少 67%）；
+  - `_generations` 与 `_paths` 在 MySQL 下改用 10,000 行分块原生批量 `UPDATE`（`REPLACE(UUID(), '-', '')` 与 `UNHEX(SHA2(rel_path, 256))`，溢出尾行保留 Python 精确回退），大库数十万条记录由数分钟缩短至秒级，并补充 `[1/4]~[4/4]` 分阶段迁移进度日志。
+- **PT 开始下载 / 下载完成通知附带 TMDB 横幅海报图 & 新建站点防误刷**：
+  - `pt_download_started` / `pt_download_completed` 接入原生富媒体图文卡片（开启「富媒体剧照卡片」且命中 TMDB 缓存时，企业微信图文卡片与 Telegram 图片消息自动附带横幅海报并保留完整站点/质量/大小/促销/Hit&Run 明细，未命中平滑回退文字卡片）；
+  - 前端新增 PT 站点源默认关闭「参与定时推种」（`rss_auto_push = false`），避免新绑定站点被动拉取首页未订阅新种（存量站点配置原样保留）；
+  - 手机端底部悬浮导航微调至适中尺寸（最大宽 `324px`、高 `58px`、图标 `20px`、触控区 `46×44px`），兼顾紧凑悬浮观感与拇指舒适点击。
+
+---
+
+---
+
 ## v3.8.2 (2026-12-27)
 
 > **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.8.2`，OpenAPI `v3.8.2` / `646` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.8.2-r1`；配套 **`StrmEdge v1.8.0`**。
