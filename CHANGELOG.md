@@ -4,6 +4,33 @@
 
 ---
 
+## v3.8.2 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.8.2`，OpenAPI `v3.8.2` / `646` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.8.2-r1`；配套 **`StrmEdge v1.8.0`**。
+
+- **首页与豆瓣 / TMDB 海报墙一键「通知 PT 下载」**：
+  - 新增 `usePosterPtDispatch` 组合式钩子，按需仅在已开启「PT 下载与保种」插件且具备执行权限时显示，未开启 PT 插件的用户界面零变化；
+  - 支持在首页「正在热播」海报悬停栏、「影视发现」豆瓣 / TMDB 海报卡片及作品详情弹窗中一键弹出「通知 PT 订阅下载」，自动带入片名、类型（电影/剧集/动漫/纪录片）与 TMDB 编号，弹窗叠放于详情窗之上采用规范 `z-[90]` 层级；
+  - 新增 `v382PosterPtDispatch.spec.ts` 回归测试覆盖分类推断、未开插件隐藏门禁、TMDB 人物过滤、自定义弹窗层级与页面集成契约。
+- **馒头 M-Team 与 Rousi Pro 实机协议热修**：
+  - 馒头 `mteam_api` 镜像自动定向升级为官方在役域名 `https://api.m-team.io`（同时白名单支持 `https://api2.m-team.cc` 等官方 HTTPS 域名），解决旧 `api.m-team.cc` DNS 解析失效触发「目标地址不符合出网策略」报错的问题，并补充标准 `User-Agent` 与业务非零 `code` 校验；
+  - Rousi Pro `rousi_api` 完整兼容真实返回结构 `data.torrents`、嵌套 `promotion` 优惠对象（准确识别 `Free` / `2xFree` / `50%` 与未生效促销）及详情接口 `GET /api/v1/torrents/{id}` 返回的签名 `download_url`，同时保留旧接口回退兼容；
+  - 新增单 PT 站点「使用系统代理」开关（`use_proxy`）与「系统设置 → 出站代理 → PT 站点」作用域，可按站点分别启用代理（如海外/CF 站点开代理、国内 Cookie 站点保持直连，且不影响本地 qBittorrent 直连）。
+
+---
+
+## v3.8.1 (2026-12-27)
+
+> **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.8.1`，OpenAPI `v3.8.1` / `646` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.8.1-r1`；配套 **`StrmEdge v1.8.0`**。
+
+- **夸克 / UC 网盘播放 502 紧急热修（TV 令牌自动续期 + 网页下载回执兼容）**：
+  - **修复夸克 / UC TV 令牌过期返回 `HTTP 400 + errno=11001` 未自动续期导致播放 `502`**：`alibaba_web_tv_base.py` 现解析 TV 接口 `HTTP 400` 响应体并将 `errno=11001`（「Access Token无效」）识别为令牌过期，自动调用 `refresh_token` 完成令牌刷新并重放取直链（继续保留 `HTTP 403/404/429/5xx` 不盲刷不降级保护）；当 `auto` 模式下 TV 刷新令牌亦彻底失效且账号保留有效网页 Cookie 时，平滑回退网页 PC 直链播放不中断；
+  - **修复夸克 / UC 网页回退下载误拒正常文件 `status: 1`**：`_web_download_entry` 不再对文件元数据项套用 HTTP 信封 `status == 200` 校验（正常文件在夸克/UC 真实回执中 `status` 为 `1`），同步保留对 `ban: true`、异常 `code/errno` 与空直链的严格拦截。
+
+---
+
+---
+
 ## v3.8.0 (2026-12-27)
 
 > **数据库迁移**：0 新增 DDL，延续单一非破坏性 Alembic Head **`20261229_v369_pb_indexes`**（SQLite / MySQL 8.0 严格模式零漂移）；`APP_VERSION = v3.8.0`，OpenAPI `v3.8.0` / `646` 路径 + `openapi.gen.ts` 零漂移；Open-Core 编入 55 服务 + 4 授权门禁 + 1 核心共 **60 个 `.so`**；PWA `sw.js` `cloudautostrm-shell-v3.8.0-r1`；配套 **`StrmEdge v1.8.0`**。
