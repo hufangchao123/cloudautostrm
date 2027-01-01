@@ -17,7 +17,7 @@
 
 # cloudautostrm
 
-**一体化多网盘影视与音乐自动化中心：10 大网盘原生托管 · 多盘/同盘子号分流与防风控 · 无主链动态追剧 · PT 联动追剧与保种 · 音乐流 STRM 插件 · Go 原生 302 秒播 / 64 路流式 / StrmEdge 边缘网关 · CAS 2.0 多盘灾备 · AI 运维助手**
+**一体化多网盘影视与音乐自动化中心：10 大网盘原生托管 · 多盘/同盘子号分流与防风控 · 无主链动态追剧 · PT 联动追剧与保种 · 音乐流 STRM 插件 · Go 原生 302 秒播 / 64 路流式 / StrmEdge 边缘网关 · 网盘链接与 CAS 共享资源池 · CAS 2.0 多盘灾备 · AI 运维助手**
 
 [![Latest Image](https://img.shields.io/badge/Latest%20Image-v3.8.28-15803d?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Source Archive](https://img.shields.io/badge/Source%20Archive-v2.62.0-475569?style=flat-square)](./CHANGELOG.md)
@@ -53,6 +53,11 @@
 - **🗂️ 监控整理、库内重整 & 扩展工具箱**
   - 统一托管云盘与宿主机本地目录，经「规则解析 → TMDB → AI 兜底」三阶识别，强制先预演再执行，支持伴随字幕无损回滚与历史乱库一键重整；
   - 内置**站点每日自动签到**（聚影 / RE0 / HDHive 多账号）与**媒体库健康巡检周报**（只读排查重复片、低码率、无字幕、无封面与命名规范）。
+- **🌐 网盘链接与 CAS 共享资源池（共享资源池与 CAS 协同 · CAP v1.1）**
+  - **按 TMDB 精准聚合全网盘链接**：绕开搜源命名不规范、谐音拆字与标题党，支持单季/多季合集精确匹配与匿名坏链过滤；
+  - **脱敏 CAS 秒传种子共享**：只共享不可逆物理多哈希、分辨率/编码/HDR/音轨/字幕等影音规格与分网盘实时存活矩阵，**严密剥离并拒收一切私盘账号、Cookie、文件 ID 与个人路径**，支持摘要浏览与按集精准秒传补漏；
+  - **纯元数据三件套（支持 `metadata_only` 独立模式）**：提供不可逆物理指纹反查、谐音拆字别名库与匿名坏链黑名单；
+  - **自建轻量化节点 + 防刷反投毒**：配套独立零 CGO Go 服务端 `cloudautostrm-pool`（SQLite WAL + 5 标签中文管理台），内置邀请令牌鉴权、双令牌背书转正、异剧虚标熔断与日配额贡献提额；主站在「系统设置 → 插件扩展 → 共享资源池与 CAS 协同」默认关闭、按需启用接入。
 - **🛡️ CAS 2.0 多盘零流量秒传灾备 & AI 运维助手**
   - 按各网盘原生哈希实现同算法跨盘零流量秒传备份、主盘故障透明切源与**零删最后活副本保护**；
   - 联动 Telegram Bot / 个人号抓链、企业微信与内置 **AI 运维助手**（自然语言查日志、巡检与整理预演，高危删除仅限 Web 人工审批）；支持 SQLite / MySQL 8.0 双数据库与一键无损迁移。
@@ -105,6 +110,7 @@ flowchart LR
     Client -. "可选 :8097 透明反代 (默认 auto)" .-> RevProxy["Go 透明反代 :8097<br/>PlaybackInfo 0-RTT + 302 劫持 + WS"]
     RevProxy <-- "UDS" --> Control
     Edge["可选外部边缘网关 (StrmEdge v1.9.0)"] -. "HMAC-SHA256 /api/dl2/edge/*" .-> Dataplane
+    Pool["可选共享资源池 (cloudautostrm-pool · CAP v1.1)"] -. "按 TMDB 查链 / 脱敏 CAS 种子 / 元数据" .-> Control
     Control --> DB[("SQLite / MySQL 8.0")]
     Control --> STRM[("/strm 影视与独立音乐 STRM + NFO/字幕/歌词")]
 ```
@@ -133,7 +139,7 @@ flowchart LR
 - **🎬 三种播放接入 & 全平台首播秒开**：支持本地 `/strm` 挂载直连 Emby/Jellyfin/Plex、内置零 API 扫库只读 WebDAV `/dav/`（适配 Infuse / VidHub / Kodi / SenPlayer）、以及默认 `auto` 就绪的 `:8097` 透明 302 反代（配目标即热启、支持 `PlaybackInfo` 0-RTT 与 WebSocket 转发）；内置新入库增量 MediaInfo 预探测（落盘 `*-mediainfo.json`）、3 层片头首段缓存与一键 **302 播放链路 4 阶段探针**。
 - **🔄 智能追剧、高画质等待窗口与自动洗版**：内置多源发现（`CloudSaver` / `PanSou` / `聚影` / `RE0`）、豆瓣/TMDB 榜单与七日追剧周历；支持按剧集/电影/动漫/综艺配置「黄金观影时刻前先等 4K、超时自动兜底」及「后续发现真 4K 自动洗版升级」（4 道安全护栏 + 10 盘先落地校验再安全回收，Web 与 TG Bot 支持一键「⚡ 立刻转存」）。
 - **🗂️ 云盘 & 本地监控整理 + 乱库挽救**：同时托管网盘目录与宿主机 `/media:ro`，经「规则清洗 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别；强制先 `dry_run` 预演再 `apply`，支持按云盘账号自定义冗余区目录并四方联动防误伤；自带「库内重整」一键梳理历史乱库并支持历史整批回滚。
-- **⚡ CAS 2.0 多盘灾备 & 跨盘搬运**：纯 Python 原生 CAS 引擎统一 `media_replicas` 副本账本与 `.cas` 合并写；各盘按原生算法（`123/189`=MD5、`quark/uc`=MD5+SHA1、`115`=SHA1+128KiB `pre_sha1`、`aliyun`=SHA1+8B `proof_code`、`139`=SHA256）优先复用 `content_hash` 实现同算法零流量秒传（如 `123 ↔ 189` MD5 跨盘零流量秒传与免重算严格去重），支持删片/4K 洗版自动孤儿回收、整库备份纳管与主盘 `403/429/5xx` 全链路透明容灾切源；支持夸克 → 天翼 / 115 / 139 原生流式跨盘同步搬家。
+- **⚡ CAS 2.0 多盘灾备 & 跨盘搬运**：纯 Python 原生 CAS 引擎统一 `media_replicas` 副本账本与 `.cas` 合并写；各盘按原生算法（`123/189`=MD5、`quark/uc`=MD5+SHA1、`115`=SHA1+128KiB `pre_sha1`、`aliyun`=SHA1+8B `proof_code`、`139`=SHA256）优先复用 `content_hash` 实现同算法零流量秒传（如 `123 ↔ 189` MD5 跨盘零流量秒传与免重算严格去重），支持删片/4K 洗版自动孤儿回收、整库备份纳管与主盘 `403/429/5xx` 全链路透明容灾切源；支持夸克 → 天翼 / 115 / 139 原生流式跨盘同步搬家（天翼屏蔽库按需单文件自动洗码），并支持接入**网盘链接与 CAS 共享资源池（CAP v1.1）**按 TMDB 查链与按集拉取脱敏 CAS 种子秒传补漏。
 - **🧲 115 磁力离线 + Telegram / 企业微信 / AI 助手**：支持 Torznab（Prowlarr/Jackett）与 RSS 自动离线并清洗广告视频（绝不误删字幕/NFO）；支持 TG Bot、MTProto 个人号实时抓链、企业微信双向收发以及内置 **AI 智能体（38 项业务工具，删除操作仅限 Web 审批）** 与可视化工作流编排。
 - **🛡️ 全方位安全加固与双库运维**：双进程控制面（`:8000`）与播放面（`:8001`）物理隔离、全 10 盘凭据 Fernet 加密、全 10 盘跨进程 Token 刷新零竞态、三波次错峰开机编排防锁库、11 项系统探针自检、一键导出脱敏诊断包与 SQLite → MySQL 8.0 无损迁移。
 
