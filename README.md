@@ -1,6 +1,6 @@
 <!-- ARCHIVE_NOTICE_V2_FINAL -->
 > [!NOTE]
-> **版本发布与镜像拉取说明**：本公开仓库源码归档停留在 **`v2.62.0`（v2 最终开源版）**，自 **`v3.x`** 起不再公开源码。官方持续通过 GHCR 发布编译版多架构完整镜像（`linux/amd64` + `linux/arm64`，当前最新正式版 **`v3.8.14`**），所有用户可直接拉取使用最新完整功能；后续每次正式发版均会在此仓库同步纯文字更新说明：
+> **版本发布与镜像拉取说明**：本公开仓库源码归档停留在 **`v2.62.0`（v2 最终开源版）**，自 **`v3.x`** 起不再公开源码。官方持续通过 GHCR 发布编译版多架构完整镜像（`linux/amd64` + `linux/arm64`，当前最新正式版 **`v3.8.28`**），所有用户可直接拉取使用最新完整功能；后续每次正式发版均会在此仓库同步纯文字更新说明：
 >
 > ```bash
 > docker pull ghcr.io/hufangchao123/cloudautostrm:latest
@@ -19,7 +19,7 @@
 
 **一体化多网盘影视与音乐自动化中心：10 大网盘原生托管 · 多盘/同盘子号分流与防风控 · 无主链动态追剧 · PT 联动追剧与保种 · 音乐流 STRM 插件 · Go 原生 302 秒播 / 64 路流式 / StrmEdge 边缘网关 · CAS 2.0 多盘灾备 · AI 运维助手**
 
-[![Latest Image](https://img.shields.io/badge/Latest%20Image-v3.8.14-15803d?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
+[![Latest Image](https://img.shields.io/badge/Latest%20Image-v3.8.28-15803d?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Source Archive](https://img.shields.io/badge/Source%20Archive-v2.62.0-475569?style=flat-square)](./CHANGELOG.md)
 [![Multi-Arch](https://img.shields.io/badge/Docker-linux%2Famd64%20%7C%20linux%2Farm64-0f766e?style=flat-square)](https://github.com/hufangchao123/cloudautostrm/pkgs/container/cloudautostrm)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-hfchfc.top-111315?style=flat-square&logo=googlechrome&logoColor=white)](https://www.hfchfc.top/)
@@ -104,7 +104,7 @@ flowchart LR
     Dataplane <-- "双向 UDS (/run/cloudautostrm)" --> Control["Python 控制面 (FastAPI + 编译核心)<br/>多盘分流 / 无主链追剧 / PT 联动保种 / 音乐流 STRM / 整理 / CAS 2.0 / AI"]
     Client -. "可选 :8097 透明反代 (默认 auto)" .-> RevProxy["Go 透明反代 :8097<br/>PlaybackInfo 0-RTT + 302 劫持 + WS"]
     RevProxy <-- "UDS" --> Control
-    Edge["可选外部边缘网关 (StrmEdge v1.3)"] -. "HMAC-SHA256 /api/dl2/edge/*" .-> Dataplane
+    Edge["可选外部边缘网关 (StrmEdge v1.9.0)"] -. "HMAC-SHA256 /api/dl2/edge/*" .-> Dataplane
     Control --> DB[("SQLite / MySQL 8.0")]
     Control --> STRM[("/strm 影视与独立音乐 STRM + NFO/字幕/歌词")]
 ```
@@ -125,7 +125,7 @@ flowchart LR
 | **123 云盘** | ❌ | 短信 / 账密 / 开放平台 V2 | ✅ **真 302** | 开放平台 V2 游标直列 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持开放平台密钥按文件 ID 直取直链 |
 | **阿里云盘** | ❌ | App 扫码 / 开放平台 | ✅ **真 302** | 目录时间戳 + 官方文件检索 | **双向秒传**（可作源盘备份，也可接收秒传） | 支持跨进程令牌刷新锁，防止多任务互踢掉线 |
 | **百度网盘** | ✅ | 扫码 / Cookie | ✅ **8 MiB 服务端流式代理**（需开中转，无直连 302） | 二级目录分治列举 | 暂不支持秒传 | 需显式启用 STRM 与本机中转，小带宽纯 302 严格拦截 |
-| **光鸭云盘** | ❌ | 手机短信 / 令牌 | ✅ **真 302 / 8 MiB 流代**（可切换） | 标准目录缓存 | **仅作备份源**（支持供其他盘读取备份） | 支持 302/307 直连跳转（媒体正文不经主站中转）与 `ms=1024` 自动切 8 MiB 窗口代理 |
+| **光鸭云盘** | ❌ | 手机短信 / 令牌 | ✅ **真 302 / 8 MiB 流代**（可切换） | 标准目录缓存 | **双向秒传**（免下载取 MD5+GCID，支持源盘与目标盘） | 支持 302/307 直连跳转、全档低速检测切备号与限速 24h 防加重保护 |
 | **迅雷云盘** | ❌ | 扫码 / 令牌 | ✅ **8 MiB 服务端流式代理**（需开中转，无直连 302） | 标准目录缓存 | 暂不支持秒传 | 需显式启用 STRM 与本机中转，支持跨进程令牌刷新锁 |
 
 ### 2. 六大核心自动化板块
@@ -134,7 +134,7 @@ flowchart LR
 - **🔄 智能追剧、高画质等待窗口与自动洗版**：内置多源发现（`CloudSaver` / `PanSou` / `聚影` / `RE0`）、豆瓣/TMDB 榜单与七日追剧周历；支持按剧集/电影/动漫/综艺配置「黄金观影时刻前先等 4K、超时自动兜底」及「后续发现真 4K 自动洗版升级」（4 道安全护栏 + 10 盘先落地校验再安全回收，Web 与 TG Bot 支持一键「⚡ 立刻转存」）。
 - **🗂️ 云盘 & 本地监控整理 + 乱库挽救**：同时托管网盘目录与宿主机 `/media:ro`，经「规则清洗 → TMDB 匹配（90 天缓存）→ AI 兜底」三阶识别；强制先 `dry_run` 预演再 `apply`，支持按云盘账号自定义冗余区目录并四方联动防误伤；自带「库内重整」一键梳理历史乱库并支持历史整批回滚。
 - **⚡ CAS 2.0 多盘灾备 & 跨盘搬运**：纯 Python 原生 CAS 引擎统一 `media_replicas` 副本账本与 `.cas` 合并写；各盘按原生算法（`123/189`=MD5、`quark/uc`=MD5+SHA1、`115`=SHA1+128KiB `pre_sha1`、`aliyun`=SHA1+8B `proof_code`、`139`=SHA256）优先复用 `content_hash` 实现同算法零流量秒传（如 `123 ↔ 189` MD5 跨盘零流量秒传与免重算严格去重），支持删片/4K 洗版自动孤儿回收、整库备份纳管与主盘 `403/429/5xx` 全链路透明容灾切源；支持夸克 → 天翼 / 115 / 139 原生流式跨盘同步搬家。
-- **🧲 115 磁力离线 + Telegram / 企业微信 / AI 助手**：支持 Torznab（Prowlarr/Jackett）与 RSS 自动离线并清洗广告视频（绝不误删字幕/NFO）；支持 TG Bot、MTProto 个人号实时抓链、企业微信双向收发以及内置 **AI 智能体（32 项业务工具，删除操作仅限 Web 审批）** 与可视化工作流编排。
+- **🧲 115 磁力离线 + Telegram / 企业微信 / AI 助手**：支持 Torznab（Prowlarr/Jackett）与 RSS 自动离线并清洗广告视频（绝不误删字幕/NFO）；支持 TG Bot、MTProto 个人号实时抓链、企业微信双向收发以及内置 **AI 智能体（38 项业务工具，删除操作仅限 Web 审批）** 与可视化工作流编排。
 - **🛡️ 全方位安全加固与双库运维**：双进程控制面（`:8000`）与播放面（`:8001`）物理隔离、全 10 盘凭据 Fernet 加密、全 10 盘跨进程 Token 刷新零竞态、三波次错峰开机编排防锁库、11 项系统探针自检、一键导出脱敏诊断包与 SQLite → MySQL 8.0 无损迁移。
 
 ---
@@ -268,9 +268,9 @@ services:
 ```
 > 已有 SQLite 历史数据？启动 MySQL 版容器后可一键无损迁移：`docker exec -it cloudautostrm /app/migrate-to-mysql.sh --dry-run` → `docker exec -it cloudautostrm /app/migrate-to-mysql.sh -y`。
 
-### 可选组件：外部边缘云网关 `StrmEdge v1.3`（跨机 / 云端中转卸载）
+### 可选组件：外部边缘云网关 `StrmEdge v1.9.0`（跨机 / 云端中转卸载）
 
-需将夸克 / UC / 115 / 光鸭等播放流量卸载到外部大宽带服务器（VPS）时，可按需部署双架构边缘网关镜像 `ghcr.io/hufangchao123/strmedge:latest`（内置 8 MiB 自动滚动窗口，支持每个节点独立带宽与并发配额，小宽带主站可纯边缘托管）。容器内以非 root 用户 **`UID/GID 10001`** 运行，首次启动前请先执行 `mkdir -p ./data && chown -R 10001:10001 ./data`：
+需将夸克 / UC / 115 / 光鸭等播放流量卸载到外部大宽带服务器（VPS）时，可按需部署双架构边缘网关镜像 `ghcr.io/hufangchao123/strmedge:latest`（内置 8 MiB 自动滚动窗口，支持每个节点独立带宽与并发配额及边缘双路径代算指纹，小宽带主站可纯边缘托管）。容器内以非 root 用户 **`UID/GID 10001`** 运行，首次启动前请先执行 `mkdir -p ./data && chown -R 10001:10001 ./data`：
 
 ```yaml
 services:
@@ -375,7 +375,7 @@ cloudautostrm/
 ├── README.md                 # 项目总览、架构说明、10 盘矩阵与快速上手
 ├── ORIGIN.md                 # 早期历史起点与开源归属说明
 ├── LICENSE                   # GNU Affero General Public License v3.0 (AGPL-3.0)
-├── CHANGELOG.md              # v2.0.0 ~ v2.62.0 全版本详细变更日志
+├── CHANGELOG.md              # 全版本详细变更日志（含 v2.x 归档与 v3.x 纯文字更新说明）
 ├── Dockerfile                # 纯开源控制面构建文件（官方完整镜像由 CI 发布至 GHCR）
 ├── backend/                  # FastAPI 控制面后端源码、Alembic 迁移、门禁脚本与 pytest
 ├── frontend/                 # Vue 3 + Tailwind CSS + Radix-Vue 管理控制台源码
@@ -384,4 +384,4 @@ cloudautostrm/
 └── scripts/                  # 部署、隔离验证与防泄露公开同步脚本
 ```
 
-本项目严格遵循 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 开源发布（早期历史起点归属见 [`ORIGIN.md`](./ORIGIN.md)）；官方完整镜像内含的独立编译核心引擎随官方镜像**开箱即用、零联网本地运行**。本项目仅供个人技术学习与家庭个人媒体库整理研究，严禁用于商业盈利或侵权用途。
+本项目严格遵循 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 开源发布（早期历史起点归属见 [`ORIGIN.md`](./ORIGIN.md)）；官方完整镜像内含独立编译核心引擎（`v3.5.7` 起采用全功能 Pro 授权模式，激活后享 14 天离线宽限）。本项目仅供个人技术学习与家庭个人媒体库整理研究，严禁用于商业盈利或侵权用途。
