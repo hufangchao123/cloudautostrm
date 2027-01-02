@@ -4,6 +4,25 @@
 
 ---
 
+## v3.8.31 (2027-01-02)
+
+- **短剧/中文/父目录同名封面伴随镜像、115 风控码大白话解锁与整理防卡死快修（`V3831-UX-QUICKWINS`）**。
+  - **中文封面与父目录同名封面镜像 + 零字节占位彻底修复**：伴随文件镜像放行 9 类中文主干名（`封面`/`海报`/`缩略图`/`横版海报`/`竖版海报`/`剧照`/`主海报`/`背景`/`背景图` 及带后缀名）与父目录归一化同名图片（如 `/短剧/绝世龙王/绝世龙王.jpg`）；伴随下载全路径强守「唯一 `.part` → 非空与基本完整性校验 → 原子 `os.replace` → 异常清理」，遇到历史或外部异常遗留的 0 字节空占位文件时自动重下覆盖不再静默跳过。
+  - **115 风控码 `911` / `990020` / `590031` 显式识别与解锁指引**：新增 `cloud115_risk_codes.py`，将 `911` 与 `990020` 准确归类为 `risk_verify`（绝不误判登录过期或清除 Cookie），其中 `911` 明确给出大白话指引「仅浏览目录不会弹出滑块，请打开 115 手机 App 随便点播任意一个视频逼出滑块验证并完成解锁」；`590031` 归类 `rate_limit` 并自动暂避保护；同步接入转存、分享检测与错误人话化链路，防止误标分享失效。
+  - **显式 `{tmdb-xxx}` 季数越界校验、`attached_pic` 伪视频流过滤与单集探测降级**：即便目录带有显式 `{tmdb-xxx}` 标记，识别季号超出 TMDB 总季数（非 S00 特别篇）时自动转入「待确认」防写错季目录；媒体头探测自动排除内嵌封面伪视频流（`attached_pic`），单集探测异常或超时自动降级回文件名识别，确保同目录队列不阻塞、不丢集。
+  - **Go `:8097` 反代真实客户端 IP 透传核查与低内存 Btrfs NAS 部署提示**：统一 HTTP、播放信息与 WebSocket 的可信代理与真实客户端 IP 透传逻辑（含 `TestV3831ForwardedClientIP` 五场景并发回归）；部署文档与官网避坑指引补充小内存 NAS 优先使用 `ext4` 或关闭 Btrfs 数据目录 CoW 提示。
+- **Telegram 频道监控精准筛选、PT 规则干跑测试盒、追剧批量补缺与整理季集修正（`V3831-FILTER-RULE-UX`）**。
+  - **Telegram 频道监控年份区间/正则屏蔽与搜索抽风本地回退**：`GET/PUT /api/telegram/user-monitor/config` 与监控页新增可选 `min_year`、`max_year`、`exclude_regex`（未标年份不误杀、非法正则即时拦截）；当 Telegram 服务端频道搜索索引抽风返回空或瞬态异常时，自动有界拉取最近最多 120 条消息做本地匹配回退并标记 `fallback_used=true`。
+  - **PT 规则「干跑测试盒」、单订阅独立洗版与「仅签到/辅种」站点明牌**：新增只读零写库零外网的 `POST /api/pt-qb/rules/dry-run` 与居中测试盒弹窗，可一次性粘贴最多 30 条种子标题逐条查看大白话通过/拦截明细；PT 站点新增 `checkin_seeding_only` 开关（自动 RSS/定时订阅自动跳过，保留手动搜索与测试）；PT 追剧订阅新增 `allow_quality_upgrade` 三态覆盖（跟随全局 / 关闭该剧自动洗版 / 允许高画质洗版）。
+  - **追剧缺集一键批量补全搜索**：新增 `POST /api/tasks/batch-gap-fill` 与追剧任务页「一键补缺搜源」弹窗，先只读预览当前存在已播缺集的追剧任务列表，再一键批量排入后台异步补全搜源队列。
+  - **监控整理单条卡死中止跳过与批量「季集修正」**：新增 `POST .../items/{item_id}/abort`（支持单条中止并跳过卡滞/待确认条目且安全收尾活跃 Run，保护已执行条目与已发出写操作的恢复凭证）与 `POST .../items/adjust-season-episode`（支持合季 `merge_season`、按集号拆季 `split_season` 与集号整体偏移 `episode_offset`，整批校验绝不产出 `E00`/负集号，重算目标路径并自动人工锁定）。
+- **百 T 大库指定目录局部重扫、实时百分比进度与共享资源池防脏大包守卫（`V3831-BIGLIB-POOL`）**。
+  - **指定分类子目录局部重扫与百分比进度**：`POST /api/drive-accounts/{account_id}/lsdir-cache/refresh` 支持可选 `target_path` / `sub_path`（严格 Fail-Closed 越界校验，仅刷新并清理目标子树缓存，绝不误清同账号其他兄弟分类目录；可选 `trigger_strm_sync=true` 仅按 500 条分批增量写入局部 STRM）；`GET /api/drive-accounts/lsdir-cache/status` 与 STRM 同步作业统一输出 `scope_mode`（`partial`/`full`）、`target_path`、`progress_percent`（运行中严格钳制 `0..99%`，完成后 `100%`）、`dirs_done`/`dirs_total`、`files_scanned`/`baseline_files`，网盘账号卡片与 STRM 后台扫描栏直观可见局部重扫路径与百分比。
+  - **配套共享资源池 `cloudautostrm-pool` 防大包污染与待复核体验升级**：剧集贡献（`cas_seed`/`share_link`/`fingerprint`）接入异常超大集号与同季突刺守卫（命中自动转 `conflicted` 防脏大包污染，即使高信誉节点也不直接放行）；同时完善池端待复核体验（记录冲突双方归属详情、CAS 归属分歧先落 `有冲突` 不误熔断扣分、支持按作品批量核准/删除与浅色主题配色对齐）。
+- **升级说明**。无需数据库迁移，沿用单一非破坏性迁移 Alembic Head `20270102_v3830_account_identity_4d`；Open-Core 维持 59 服务 + 4 授权门禁 + 1 核心共 64 `.so`；兼容 `StrmEdge v1.9.0` / `v1.8.0`；PWA 缓存更新为 `cloudautostrm-shell-v3.8.31-r1`。OpenAPI `v3.8.31` 共 685 条路径。
+
+---
+
 ## v3.8.30 (2027-01-02)
 
 - **光鸭首次冷播同步免下载秒传 + 播放路线大白话说明**。
